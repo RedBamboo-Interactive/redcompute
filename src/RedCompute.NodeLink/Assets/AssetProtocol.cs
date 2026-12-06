@@ -12,12 +12,16 @@ public static class AssetOps
     public const string Write = "write";
     public const string Delete = "delete";
 
+    /// <summary>1 to 4 whole blocks of a stored file, each checked against the block list the node kept (S8 large media M1).</summary>
+    public const string Range = "range";
+
     /// <summary>The grant verb an operation needs; null for an unknown operation.</summary>
     public static string? VerbFor(string? op) => op switch
     {
         Read => AssetGrant.ReadVerb,
         Write => AssetGrant.WriteVerb,
         Delete => AssetGrant.DeleteVerb,
+        Range => AssetGrant.RangeVerb,
         _ => null,
     };
 }
@@ -34,6 +38,12 @@ public static class AssetOps
 /// writing it to a temporary file, then the whole file against the grant, publishes it and closes with
 /// <see cref="AssetWriteTrailer"/> <c>{bytes, sha256, blockSize, blockListRoot}</c> as it computed them.</item>
 /// <item><b>delete</b>: the server half-closes at once; the node closes with <c>{"deleted": bool}</c>.</item>
+/// <item><b>range</b> (S8 large media M1, only on a link that negotiated <c>asset.store.range.v1</c>):
+/// the meta has the read's four members, and the grant also carries <c>blockSize</c>, <c>blockListRoot</c>,
+/// <c>firstBlock</c> and <c>blockCount</c>. The server half-closes at once; the node checks the block list it kept
+/// against the grant's root, then sends each block only after it hashed to its list entry, then CLOSE with the
+/// <see cref="ForwardTrailer"/> of the bytes sent. A bad block is a RESET <see cref="AssetErrors.IntegrityMismatch"/>
+/// (message <c>block &lt;index&gt;</c>) before any byte of it.</item>
 /// </list>
 /// Any refusal is a RESET with an <see cref="AssetErrors"/> code and no content byte. A fresh channel and grant per
 /// attempt; no path is ever sent.
@@ -45,6 +55,9 @@ public sealed record AssetOpen(string Op, string AssetId, string OperationId, As
     public static AssetOpen ForWrite(AssetGrant grant) =>
         new(AssetOps.Write, grant.AssetId, grant.OperationId, grant, grant.BlockSize, grant.BlockListRoot);
 
+    /// <summary>A range's OPEN: the read's members; the block fields travel inside the grant only.</summary>
+    public static AssetOpen ForRange(AssetGrant grant) => new(AssetOps.Range, grant.AssetId, grant.OperationId, grant);
+
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     private static readonly string[] GrantMembers =
@@ -52,6 +65,8 @@ public sealed record AssetOpen(string Op, string AssetId, string OperationId, As
          "sha256", "jti", "notBefore", "expiresAt", "signature"];
 
     private static readonly string[] BlockMembers = ["blockSize", "blockListRoot"];
+
+    private static readonly string[] RangeMembers = ["blockSize", "blockListRoot", "firstBlock", "blockCount"];
 
     public JsonObject ToMeta()
     {
@@ -72,13 +87,20 @@ public sealed record AssetOpen(string Op, string AssetId, string OperationId, As
     {
         try
         {
-            // A write carries the block list's size and root, beside the request and inside the grant; nothing else does.
+            // A write carries the block list's size and root, beside the request and inside the grant; a range carries
+            // them and its blocks inside the grant only; nothing else carries any.
             if (meta is null || Text(meta["assetOp"]) is not { } op || AssetOps.VerbFor(op) is null) return null;
             var blocks = op == AssetOps.Write;
+            string[] grantExtra = op switch
+            {
+                AssetOps.Write => BlockMembers,
+                AssetOps.Range => RangeMembers,
+                _ => [],
+            };
             if (meta.Count != (blocks ? 6 : 4)
                 || Text(meta["assetId"]) is not { } assetId || Text(meta["operationId"]) is not { } operationId
-                || meta["grant"] is not JsonObject grant || grant.Count != GrantMembers.Length + (blocks ? 2 : 0)
-                || !GrantMembers.All(name => grant.ContainsKey(name)) || blocks && !BlockMembers.All(name => grant.ContainsKey(name)))
+                || meta["grant"] is not JsonObject grant || grant.Count != GrantMembers.Length + grantExtra.Length
+                || !GrantMembers.All(name => grant.ContainsKey(name)) || !grantExtra.All(name => grant.ContainsKey(name)))
                 return null;
             long? blockSize = null;
             string? blockListRoot = null;
@@ -92,7 +114,7 @@ public sealed record AssetOpen(string Op, string AssetId, string OperationId, As
             }
             foreach (var (name, value) in grant)
             {
-                var number = name is "generation" or "size" or "notBefore" or "expiresAt" or "blockSize";
+                var number = name is "generation" or "size" or "notBefore" or "expiresAt" or "blockSize" or "firstBlock" or "blockCount";
                 if (value is not JsonValue member || member.GetValueKind() != (number ? JsonValueKind.Number : JsonValueKind.String))
                     return null;
             }
