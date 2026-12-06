@@ -23,7 +23,10 @@ public sealed record AssetGrantBinding(string NodeId, string LeafInstallId, stri
 /// location generation, size, SHA-256), a single-use <see cref="Jti"/> and a lifetime of at most
 /// <see cref="MaxLifetimeSeconds"/>. A delete grant carries size 0 and the SHA-256 of no bytes. A write grant also binds
 /// the block list (<see cref="AssetBlocks"/>): <see cref="BlockSize"/> (1 MiB) and <see cref="BlockListRoot"/>, signed
-/// with the rest; a read or delete grant carries neither (its signed bytes are what they were before the list).
+/// with the rest; a read or delete grant carries neither (its signed bytes are what they were before the list). A range
+/// grant (S8 large media M1) binds the list too, and the blocks it opens: <see cref="FirstBlock"/> and
+/// <see cref="BlockCount"/> (1 to <see cref="MaxRangeBlocks"/> whole blocks inside the file), signed and written only
+/// when present, so the signed bytes of a read, write or delete grant are byte-identical to what they were before.
 /// <para>
 /// Domain separation: the signed bytes are <see cref="Domain"/> and a newline, then the JSON of the fields, so they
 /// never equal what <see cref="SessionRuntimeGrant"/> signs with the same key (a JSON object, first byte <c>{</c>), and
@@ -47,12 +50,18 @@ public sealed record AssetGrant(
     long ExpiresAt,
     string Signature,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? BlockSize = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? BlockListRoot = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? BlockListRoot = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? FirstBlock = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? BlockCount = null)
 {
     public const string Domain = "leaf.node-link.asset-grant.v1";
     public const string ReadVerb = "asset.read.v1";
     public const string WriteVerb = "asset.write.v1";
     public const string DeleteVerb = "asset.delete.v1";
+    public const string RangeVerb = "asset.range.v1";
+
+    /// <summary>The most blocks one range grant opens (design 2.2: 4 MiB per range request).</summary>
+    public const int MaxRangeBlocks = 4;
     public const int MaxLifetimeSeconds = 60;
 
     /// <summary>Tolerated difference between the controller's clock and the node's, on <see cref="NotBefore"/> only.</summary>
@@ -64,23 +73,23 @@ public sealed record AssetGrant(
     /// <summary>The SHA-256 of no bytes: what a delete grant binds.</summary>
     public const string EmptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-    public static bool IsVerb(string? verb) => verb is ReadVerb or WriteVerb or DeleteVerb;
+    public static bool IsVerb(string? verb) => verb is ReadVerb or WriteVerb or DeleteVerb or RangeVerb;
 
     /// <summary>Signs a grant for <paramref name="verb"/> with the controller key. For RedCompute's asset routes, and the tests' controller.</summary>
     public static AssetGrant Issue(NoiseKeyPair controller, AssetGrantBinding binding, string verb, string operationId, string assetId,
         long generation, long size, string sha256, string jti, DateTimeOffset notBefore, DateTimeOffset expiresAt,
-        long? blockSize = null, string? blockListRoot = null)
+        long? blockSize = null, string? blockListRoot = null, long? firstBlock = null, long? blockCount = null)
     {
         var grant = new AssetGrant(verb, binding.LeafInstallId, binding.ControllerKeyId, binding.LinkSessionId,
             binding.NodeId, operationId, assetId, generation, size, sha256, jti, notBefore.ToUnixTimeSeconds(),
-            expiresAt.ToUnixTimeSeconds(), "", blockSize, blockListRoot);
+            expiresAt.ToUnixTimeSeconds(), "", blockSize, blockListRoot, firstBlock, blockCount);
         if (!grant.HasValidFields() || grant.ExpiresAt - grant.NotBefore is <= 0 or > MaxLifetimeSeconds)
             throw new ArgumentException("Invalid asset grant fields.");
         return grant with { Signature = NodeLinkKeyInfo.Base64Url(controller.SignControllerGrant(grant.SigningBytes(Domain))) };
     }
 
     /// <summary>
-    /// Null when this grant is a valid grant (any of the three verbs) for <paramref name="binding"/> signed by <paramref name="pinnedControllerKey"/>
+    /// Null when this grant is a valid grant (any of the four verbs) for <paramref name="binding"/> signed by <paramref name="pinnedControllerKey"/>
     /// at <paramref name="now"/>, else the <see cref="AssetErrors"/> code that refuses it. The signature is checked
     /// before any field is compared, so an unsigned grant never learns which field was wrong.
     /// </summary>
@@ -122,16 +131,23 @@ public sealed record AssetGrant(
     internal byte[] SigningBytes(string domain)
     {
         var fields = JsonSerializer.SerializeToUtf8Bytes(new SignedFields(domain, Verb, LeafInstallId, ControllerKeyId, LinkSessionId,
-            NodeId, OperationId, AssetId, Generation, Size, Sha256, Jti, NotBefore, ExpiresAt, BlockSize, BlockListRoot));
+            NodeId, OperationId, AssetId, Generation, Size, Sha256, Jti, NotBefore, ExpiresAt, BlockSize, BlockListRoot, FirstBlock,
+            BlockCount));
         return [.. Encoding.ASCII.GetBytes(domain + "\n"), .. fields];
     }
 
     private bool HasValidFields() =>
         IsField(Verb) && IsField(LeafInstallId) && IsField(ControllerKeyId) && IsField(LinkSessionId) && IsField(NodeId)
         && IsField(OperationId) && IsField(AssetId) && IsField(Jti) && Generation >= 0 && IsVerb(Verb)
-        && (Verb == DeleteVerb ? Size == 0 && Sha256 == EmptySha256 : Size is >= 0 and <= MaxBytes)
+        && (Verb == DeleteVerb ? Size == 0 && Sha256 == EmptySha256 : Verb == RangeVerb ? Size is >= 1 and <= MaxBytes : Size is >= 0 and <= MaxBytes)
         && AssetIds.IsSha256(Sha256) && Signature is not null
-        && (Verb == WriteVerb ? BlockSize == AssetBlocks.BlockSize && AssetIds.IsSha256(BlockListRoot) : BlockSize is null && BlockListRoot is null);
+        && (Verb is WriteVerb or RangeVerb ? BlockSize == AssetBlocks.BlockSize && AssetIds.IsSha256(BlockListRoot) : BlockSize is null && BlockListRoot is null)
+        && (Verb == RangeVerb ? IsRange(FirstBlock, BlockCount, Size) : FirstBlock is null && BlockCount is null);
+
+    /// <summary>1 to <see cref="MaxRangeBlocks"/> whole blocks, all inside a file of <paramref name="size"/> bytes.</summary>
+    private static bool IsRange(long? firstBlock, long? blockCount, long size) =>
+        firstBlock is { } first && blockCount is { } count && first >= 0 && count is >= 1 and <= MaxRangeBlocks
+        && first <= AssetBlocks.Count(size) - count;
 
     /// <summary>Any identifier: printable, at most 256 characters. The asset id's own grammar is the node's next check.</summary>
     private static bool IsField(string? value) =>
@@ -143,7 +159,9 @@ public sealed record AssetGrant(
         string LinkSessionId, string NodeId, string OperationId, string AssetId, long Generation, long Size, string Sha256,
         string Jti, long NotBefore, long ExpiresAt,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? BlockSize,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? BlockListRoot);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? BlockListRoot,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? FirstBlock,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? BlockCount);
 }
 
 /// <summary>The asset ids a node accepts (S8 R1): the kernel's strict file-name grammar.</summary>
@@ -221,8 +239,11 @@ public static class AssetErrors
     /// <summary>The store holds no such asset, or its file is gone.</summary>
     public const string Missing = "asset_missing";
 
-    /// <summary>Two operations are already in flight on this node.</summary>
+    /// <summary>Two bulk operations (read, write, delete), or four ranges, are already in flight on this node.</summary>
     public const string Busy = "asset_busy";
+
+    /// <summary>A range of a file the node stored without keeping its block list (written before large-media M1).</summary>
+    public const string BlockListMissing = "asset_block_list_missing";
 
     /// <summary>The file could not be read.</summary>
     public const string ReadFailed = "asset_read_failed";
