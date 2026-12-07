@@ -25,10 +25,12 @@ public static class AgentIdentity
          LinkFeatures.RuntimeV1, LinkFeatures.ForwardHttpV1, LinkFeatures.ForwardWsV1];
 
     /// <summary>
-    /// The hello's features for this dial: <see cref="Features"/>, plus <see cref="LinkFeatures.AssetStoreV1"/> only while
-    /// the node's owner allowed this Leaf's files here (<c>leaf-node storage enable</c>). A node that never did lists exactly what it did.
+    /// The hello's features for this dial: <see cref="Features"/>, plus <see cref="LinkFeatures.AssetStoreV1"/> and
+    /// <see cref="LinkFeatures.AssetStoreRangeV1"/> only while the node's owner allowed this Leaf's files here
+    /// (<c>leaf-node storage enable</c>). A node that never did lists exactly what it did.
     /// </summary>
-    public static IReadOnlyList<string> FeaturesFor(bool assetStore) => assetStore ? [.. Features, LinkFeatures.AssetStoreV1] : Features;
+    public static IReadOnlyList<string> FeaturesFor(bool assetStore) =>
+        assetStore ? [.. Features, LinkFeatures.AssetStoreV1, LinkFeatures.AssetStoreRangeV1] : Features;
 
     private static string ReadVersion()
     {

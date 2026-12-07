@@ -100,6 +100,9 @@ public sealed class AssetStoreHost
             throw new LinkChannelResetException(LinkErrorCodes.ClassNotSupported, $"This link did not negotiate {LinkFeatures.AssetStoreV1}.");
         var open = AssetOpen.Parse(info.Meta);
         if (open is null) throw Refuse(session, null, AssetErrors.BadRequest, "The OPEN is not exactly an asset operation request.");
+        // A range is its own feature: refused like an un-negotiated asset operation, before anything is checked or spent.
+        if (open.Op == AssetOps.Range && !session.HasFeature(LinkFeatures.AssetStoreRangeV1))
+            throw new LinkChannelResetException(LinkErrorCodes.ClassNotSupported, $"This link did not negotiate {LinkFeatures.AssetStoreRangeV1}.");
 
         var pairing = _pairing();
         if (pairing is null) throw Refuse(session, open, AssetErrors.Disabled, "No active pairing.");
@@ -118,7 +121,8 @@ public sealed class AssetStoreHost
             throw Refuse(session, open, AssetErrors.GrantMismatch, $"A {open.Grant.Verb} grant does not open a {open.Op}.");
         if (open.AssetId != open.Grant.AssetId || open.OperationId != open.Grant.OperationId)
             throw Refuse(session, open, AssetErrors.GrantMismatch, "The request names another asset or operation than its grant.");
-        if (open.BlockSize != open.Grant.BlockSize || open.BlockListRoot != open.Grant.BlockListRoot)
+        // A write names its block list beside the grant too; a range only inside it (its OPEN carries no block member).
+        if (open.Op != AssetOps.Range && (open.BlockSize != open.Grant.BlockSize || open.BlockListRoot != open.Grant.BlockListRoot))
             throw Refuse(session, open, AssetErrors.GrantMismatch, "The request names another block list than its grant.");
 
         if (Interlocked.Increment(ref _active) > MaxConcurrent)
@@ -135,8 +139,14 @@ public sealed class AssetStoreHost
         {
             AssetOps.Read => new ReadExchange(this, pairing.NodeId, open, session.LinkSessionId),
             AssetOps.Write => new WriteExchange(this, pairing.NodeId, open, session.LinkSessionId),
-            _ => new DeleteExchange(this, pairing.NodeId, open, session.LinkSessionId),
+            AssetOps.Delete => new DeleteExchange(this, pairing.NodeId, open, session.LinkSessionId),
+            _ => null!,
         };
+        if (exchange is null)
+        {
+            Interlocked.Decrement(ref _active);
+            throw Refuse(session, open, AssetErrors.BadRequest, $"This node does not serve an asset {open.Op} yet.");
+        }
         return new ChannelAcceptance(exchange);
     }
 

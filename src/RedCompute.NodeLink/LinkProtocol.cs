@@ -68,6 +68,14 @@ public static class LinkFeatures
     /// (<c>leaf-node storage enable</c>); the server lists it only while the Leaf's owner turned node storage on.
     /// </summary>
     public const string AssetStoreV1 = "asset.store.v1";
+
+    /// <summary>
+    /// S8 large media M1: the <c>range</c> operation of <see cref="AssetStoreV1"/>, 1 to 4 whole 1 MiB blocks of a stored
+    /// file, each checked against the block list the node kept at write. A node lists it under exactly the condition
+    /// that lists <see cref="AssetStoreV1"/> (its store enabled); the server lists it only while armed (M2). A range OPEN
+    /// on a link that did not negotiate it is refused like an un-negotiated asset operation.
+    /// </summary>
+    public const string AssetStoreRangeV1 = "asset.store.range.v1";
 }
 
 public sealed record AgentInfo(string Version, string Os, string Arch);
