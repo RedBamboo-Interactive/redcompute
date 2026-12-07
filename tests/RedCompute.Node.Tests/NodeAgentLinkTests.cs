@@ -218,7 +218,10 @@ internal sealed class LinkedAgent : IAsyncDisposable
         });
         var agent = new NodeAgent(env);
         var run = agent.RunAsync(ct);
-        await Wait.UntilAsync(() => server.IsOnline(NodeAgentLinkTests.NodeId), "the link");
+        // The server can attach before the client consumes its welcome. Both ends must
+        // be ready for callers that act immediately on the client's session.
+        await Wait.UntilAsync(() => server.IsOnline(NodeAgentLinkTests.NodeId)
+            && agent.Client?.Session is { IsAttached: true }, "both ends of the link");
         return new LinkedAgent(agent, server, side, run, () => Volatile.Read(ref dials));
     }
 

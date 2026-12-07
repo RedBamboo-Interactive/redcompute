@@ -55,10 +55,11 @@ public sealed class RevocationVerdictTests
         }
     }
 
-    private static LinkPair Pair(ForgingPath path, E2eKeys? keys)
+    private static LinkPair Pair(ForgingPath path, E2eKeys? keys, LinkOptions? options = null)
     {
         LinkPair? pair = null;
         pair = new LinkPair(
+            options: options,
             clientSecure: keys?.ClientSecure(NodeId),
             serverSecure: keys?.ServerSecure,
             dial: _ => path.DialAsync(t => pair!.Server.RunAsync(t, NodeId, CancellationToken.None)),
@@ -78,7 +79,9 @@ public sealed class RevocationVerdictTests
     {
         using var keys = new E2eKeys();
         var path = new ForgingPath();
-        await using var pair = Pair(path, keys);
+        // This test drives the disconnect itself. Use the normal handshake and liveness
+        // budgets so the accelerated fixture clocks do not introduce extra reconnects.
+        await using var pair = Pair(path, keys, new LinkOptions());
         var statuses = Record(pair.Client);
         pair.Start();
         await pair.OnlineAsync();

@@ -27,6 +27,7 @@ namespace RedCompute.App.Tests;
 /// /status, /nodes and /health answer from the status poll's last readings (<see cref="ProviderStatusCache"/>):
 /// no provider is asked inside the request, so a stopped provider whose probe takes two seconds cannot slow them.
 /// </summary>
+[Collection(ProviderStatusPollCollection.Name)]
 public sealed class ProviderStatusPollTests : IAsyncLifetime
 {
     private const string NodeZero = "node_01JCZ0000000000000000POLL";
@@ -96,10 +97,9 @@ public sealed class ProviderStatusPollTests : IAsyncLifetime
             using var response = await _client.GetAsync(route);
             clock.Stop();
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal(before, (_up.Calls, _down.Calls));
             Assert.True(clock.ElapsedMilliseconds < 50, $"{route} took {clock.ElapsedMilliseconds} ms");
         }
-
-        Assert.Equal(before, (_up.Calls, _down.Calls));
     }
 
     [Fact]
@@ -328,4 +328,12 @@ public sealed class ProviderStatusPollTests : IAsyncLifetime
         public Task<JobResult?> ExecuteAsync(JobRequest request, CancellationToken ct = default) => Task.FromResult<JobResult?>(null);
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
+}
+
+// The timing assertion measures a real loopback request. Run it clear of the
+// other collections' request bursts and process-wide GC.
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class ProviderStatusPollCollection
+{
+    public const string Name = "Provider status polling";
 }
