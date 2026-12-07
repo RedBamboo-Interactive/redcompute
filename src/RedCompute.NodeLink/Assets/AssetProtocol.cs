@@ -167,10 +167,16 @@ public sealed class AssetReplayGuard(TimeProvider? time = null, int capacity = 4
     }
 }
 
-/// <summary>An asset operation that ended without its result: the node's refusal code, or the receiver's own finding.</summary>
-public sealed class AssetException(string code, string message) : Exception(message)
+/// <summary>
+/// An asset operation that ended without its result: the node's refusal code, or the receiver's own finding. A range
+/// that failed on a block that did not hash to its list entry names it in <see cref="Block"/>.
+/// </summary>
+public sealed class AssetException(string code, string message, long? block = null) : Exception(message)
 {
     public string Code { get; } = code;
+
+    /// <summary>The block index of a range's <see cref="AssetErrors.IntegrityMismatch"/>, when known.</summary>
+    public long? Block { get; } = block;
 }
 
 /// <summary>
@@ -217,6 +223,12 @@ public static class AssetStoreClient
 {
     /// <summary>Bytes per message the server sends on a write (the node's reads use the same).</summary>
     public const int ChunkBytes = 64 * 1024;
+
+    /// <summary>
+    /// The priority a range channel opens at (design 2.2): above the <c>blob</c> default of 3, which the scheduler gives
+    /// only a 10% floor, so a viewer's blocks are not starved by a move's bulk transfer on the same link.
+    /// </summary>
+    public const int RangePriority = 2;
 
     /// <summary>Reads the grant's asset into <paramref name="destination"/>: exactly its size and SHA-256, or an <see cref="AssetException"/>.</summary>
     public static async Task<AssetTransferResult> ReadAsync(LinkSession session, AssetOpen open, Stream destination,
@@ -280,6 +292,37 @@ public static class AssetStoreClient
         return await receiver.Result;
     }
 
+    /// <summary>
+    /// Reads the range grant's blocks (<see cref="AssetGrant.FirstBlock"/>, <see cref="AssetGrant.BlockCount"/>) on a
+    /// fresh <c>blob</c> channel at <see cref="RangePriority"/>. Each block is held whole (one block at a time), hashed
+    /// and compared with <paramref name="expectedBlockSha256s"/>[i] (64 lower-case hex, one per block of the range,
+    /// from the caller's own copy of the list); only a block that matched goes to <paramref name="onVerifiedBlock"/>
+    /// (its index in the file, its bytes, valid only during the call), which is awaited before more is taken from the
+    /// link: the caller's pace is the back-pressure. Completes when every block arrived and the node's
+    /// <c>{bytes, sha256}</c> trailer matches the bytes received. A block that does not match resets the channel and
+    /// throws <see cref="AssetException"/> <see cref="AssetErrors.IntegrityMismatch"/> with its
+    /// <see cref="AssetException.Block"/>, as does the node's own refusal of a block. Cancelling, or a callback that
+    /// throws, resets the channel.
+    /// </summary>
+    public static async Task<AssetTransferResult> RangeAsync(LinkSession session, AssetOpen open,
+        IReadOnlyList<string> expectedBlockSha256s,
+        Func<long, ReadOnlyMemory<byte>, CancellationToken, ValueTask> onVerifiedBlock,
+        CancellationToken ct, int? window = null)
+    {
+        var grant = open.Grant;
+        if (open.Op != AssetOps.Range || grant.Verb != AssetGrant.RangeVerb || grant.FirstBlock is not { } first
+            || grant.BlockCount is not { } count || grant.BlockSize != AssetBlocks.BlockSize)
+            throw new ArgumentException("A range needs a range OPEN and grant.", nameof(open));
+        if (expectedBlockSha256s.Count != count || !expectedBlockSha256s.All(AssetIds.IsSha256))
+            throw new ArgumentException("One expected SHA-256 (64 lower-case hex) per block of the range.", nameof(expectedBlockSha256s));
+        var receiver = new RangeReceiver(grant.Size, first, expectedBlockSha256s.Select(Convert.FromHexString).ToArray(), onVerifiedBlock, ct);
+        var channel = await OpenAsync(session, open, receiver, ct, window, RangePriority);
+        // The server sends nothing on a range: half-close now, so the channel retires once the node's CLOSE arrives.
+        TryClose(channel);
+        using var cancel = ct.Register(() => receiver.Cancel(channel));
+        return await receiver.Result;
+    }
+
     /// <summary>Asks the node to delete the asset at the grant's generation: true when it did, false when it held another or none.</summary>
     public static async Task<bool> DeleteAsync(LinkSession session, AssetOpen open, CancellationToken ct, int? window = null)
     {
@@ -291,12 +334,12 @@ public static class AssetStoreClient
     }
 
     private static async Task<LinkChannelHandle> OpenAsync(LinkSession session, AssetOpen open, IChannelHandler handler,
-        CancellationToken ct, int? window)
+        CancellationToken ct, int? window, int? priority = null)
     {
         try
         {
-            return await session.OpenChannelAsync(new ChannelOpenRequest(ChannelClasses.Blob.Name, Window: window, Meta: open.ToMeta()),
-                handler, ct);
+            return await session.OpenChannelAsync(
+                new ChannelOpenRequest(ChannelClasses.Blob.Name, Priority: priority, Window: window, Meta: open.ToMeta()), handler, ct);
         }
         catch (LinkChannelResetException refused)
         {
@@ -338,9 +381,9 @@ public static class AssetStoreClient
             if (Completion.TrySetCanceled()) TryReset(channel, LinkErrorCodes.Closed, "The server cancelled the asset operation.");
         }
 
-        public void Fail(LinkChannelHandle channel, string code, string message)
+        public void Fail(LinkChannelHandle channel, string code, string message, long? block = null)
         {
-            if (Completion.TrySetException(new AssetException(code, message))) TryReset(channel, code, message);
+            if (Completion.TrySetException(new AssetException(code, message, block))) TryReset(channel, code, message);
         }
 
         public void OnReset(LinkChannelHandle channel, string code, string message) =>
@@ -379,6 +422,88 @@ public static class AssetStoreClient
         }
 
         void IChannelHandler.OnReset(LinkChannelHandle channel, string code, string message) => OnReset(channel, code, message);
+    }
+
+    /// <summary>
+    /// A range's receiver: one block buffered at a time, hashed and compared with its expected entry, and handed on
+    /// only when it matched; the trailer at CLOSE must be the bytes received.
+    /// </summary>
+    private sealed class RangeReceiver(long size, long firstBlock, byte[][] expected,
+        Func<long, ReadOnlyMemory<byte>, CancellationToken, ValueTask> onVerifiedBlock, CancellationToken callerToken)
+        : Outcome<AssetTransferResult>, IChannelHandler
+    {
+        private readonly IncrementalHash _sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        private readonly byte[] _block = new byte[(int)Math.Min(AssetBlocks.BlockSize, size)];
+        private readonly byte[] _hash = new byte[AssetBlocks.HashBytes];
+        private long _index = firstBlock;
+        private int _filled;
+        private long _bytes;
+
+        private long End => firstBlock + expected.Length;
+
+        public async ValueTask OnDataAsync(LinkChannelHandle channel, ChannelData data, CancellationToken ct)
+        {
+            var payload = data.Payload;
+            while (!payload.IsEmpty)
+            {
+                if (Result.IsCompleted) return;
+                if (_index >= End)
+                {
+                    Fail(channel, AssetErrors.IntegrityMismatch, "The node sent more than the range's blocks.");
+                    return;
+                }
+                var length = (int)Math.Min(AssetBlocks.BlockSize, size - _index * AssetBlocks.BlockSize);
+                var take = Math.Min(length - _filled, payload.Length);
+                payload.Span[..take].CopyTo(_block.AsSpan(_filled));
+                _filled += take;
+                payload = payload[take..];
+                if (_filled < length) continue;
+
+                // The whole block is here: it goes on only if it is the one the caller's list names.
+                SHA256.HashData(_block.AsSpan(0, length), _hash);
+                if (!CryptographicOperations.FixedTimeEquals(_hash, expected[_index - firstBlock]))
+                {
+                    Fail(channel, AssetErrors.IntegrityMismatch, $"block {_index}", _index);
+                    return;
+                }
+                _sha.AppendData(_block, 0, length);
+                _bytes += length;
+                try
+                {
+                    await onVerifiedBlock(_index, _block.AsMemory(0, length), callerToken);
+                }
+                catch (Exception error)
+                {
+                    if (Completion.TrySetException(error)) TryReset(channel, LinkErrorCodes.Closed, "The server stopped taking the range.");
+                    return;
+                }
+                _filled = 0;
+                _index++;
+            }
+        }
+
+        public ValueTask OnRemoteCloseAsync(LinkChannelHandle channel, CancellationToken ct)
+        {
+            if (Result.IsCompleted) return ValueTask.CompletedTask;
+            var sha = Convert.ToHexStringLower(_sha.GetHashAndReset());
+            if (_index != End || _filled != 0)
+                Fail(channel, AssetErrors.Truncated, $"The node closed the range at block {_index} of {firstBlock}..{End - 1}.");
+            else if (ForwardTrailer.Check(channel.RemoteClosePayload.Span, _bytes, sha) is { } truncated)
+                Fail(channel, AssetErrors.Truncated, truncated.Message);
+            else
+                Completion.TrySetResult(new AssetTransferResult(_bytes, sha));
+            return ValueTask.CompletedTask;
+        }
+
+        /// <summary>The node's own refusal of a block names it as <c>block &lt;index&gt;</c>.</summary>
+        void IChannelHandler.OnReset(LinkChannelHandle channel, string code, string message) =>
+            Completion.TrySetException(new AssetException(code, message, code == AssetErrors.IntegrityMismatch ? BlockNamed(message) : null));
+
+        private static long? BlockNamed(string message) =>
+            message.StartsWith("block ", StringComparison.Ordinal)
+            && long.TryParse(message.AsSpan(6), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var block)
+                ? block
+                : null;
     }
 
     /// <summary>A write's answer: the node's CLOSE trailer, which must be the grant's size, SHA-256, block size and list root (it sends no data).</summary>
