@@ -114,6 +114,13 @@ public sealed class LinkChannelHandle
     /// <summary>Queues one message; waits while the peer's window is full. Throws when the channel is gone.</summary>
     public ValueTask SendAsync(ReadOnlyMemory<byte> message, CancellationToken ct = default) => _session.SendAsync(_channel, message, ct);
 
+    /// <summary>
+    /// Completes once the peer acknowledged every message queued so far (its ack is cumulative over what its handler
+    /// committed). A RESET discards whatever is still queued, so a sender that must deliver what it sent before
+    /// refusing the rest waits for this first. Throws when the channel is reset or retired meanwhile.
+    /// </summary>
+    public Task WhenSentAcknowledgedAsync(CancellationToken ct = default) => _session.WhenSentAcknowledgedAsync(_channel, ct);
+
     /// <summary>Half-closes our direction once everything queued before it is sent.</summary>
     public void Close() => _session.CloseChannel(_channel, null);
 

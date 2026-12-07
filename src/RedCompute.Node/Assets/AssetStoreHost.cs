@@ -54,6 +54,9 @@ public sealed class AssetStoreHost
     /// </summary>
     public const int MaxConcurrentRanges = 4;
 
+    /// <summary>How long a range that met a bad block waits for the blocks it sent before to be acknowledged.</summary>
+    public static readonly TimeSpan BadBlockDrain = TimeSpan.FromSeconds(10);
+
     private const int ChunkBytes = AssetStoreClient.ChunkBytes;
 
     private readonly AssetStore _store;
@@ -416,13 +419,13 @@ public sealed class AssetStoreHost
                         ct.ThrowIfCancellationRequested();
                         Host.BeforeRangeRead?.Invoke(start + filled);
                         var read = file!.ReadAt(block.AsSpan(filled, length - filled), start + filled);
-                        if (read == 0) throw new AssetRefusedException(AssetErrors.IntegrityMismatch, $"block {index}");
+                        if (read == 0) throw await BadBlockAsync(channel, index, ct);
                         filled += read;
                     }
                     // The block goes only if it is the one the list kept at write names: none of a bad block's bytes is sent.
                     SHA256.HashData(block.AsSpan(0, length), hash);
                     if (!CryptographicOperations.FixedTimeEquals(hash, list.AsSpan((int)(index * AssetBlocks.HashBytes), AssetBlocks.HashBytes)))
-                        throw new AssetRefusedException(AssetErrors.IntegrityMismatch, $"block {index}");
+                        throw await BadBlockAsync(channel, index, ct);
                     sha.AppendData(block, 0, length);
                     for (var at = 0; at < length; at += ChunkBytes)
                     {
@@ -453,6 +456,26 @@ public sealed class AssetStoreHost
                 TryReset(channel, AssetErrors.ReadFailed, "The node could not read the asset.");
                 End(AssetErrors.ReadFailed, sent);
             }
+        }
+
+        /// <summary>
+        /// The refusal of block <paramref name="index"/>, once the blocks already sent were acknowledged (at most
+        /// <see cref="BadBlockDrain"/>): a RESET discards what is still queued, and the server is owed the verified
+        /// blocks before the bad one. None of the bad block's bytes was queued.
+        /// </summary>
+        private static async Task<AssetRefusedException> BadBlockAsync(LinkChannelHandle channel, long index, CancellationToken ct)
+        {
+            using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            bound.CancelAfter(BadBlockDrain);
+            try
+            {
+                await channel.WhenSentAcknowledgedAsync(bound.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                // The server took too long to acknowledge: refuse anyway; it holds fewer verified blocks, never a bad one.
+            }
+            return new AssetRefusedException(AssetErrors.IntegrityMismatch, $"block {index}");
         }
 
         /// <summary>

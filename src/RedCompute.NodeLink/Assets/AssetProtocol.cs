@@ -343,7 +343,9 @@ public static class AssetStoreClient
         }
         catch (LinkChannelResetException refused)
         {
-            throw new AssetException(refused.Code, refused.Message);
+            // A range the node refused at once on a block names it, whether it lands before or after the OPEN completed.
+            throw new AssetException(refused.Code, refused.Message,
+                open.Op == AssetOps.Range && refused.Code == AssetErrors.IntegrityMismatch ? BlockNamed(refused.Message) : null);
         }
     }
 
@@ -499,13 +501,14 @@ public static class AssetStoreClient
         /// <summary>The node's own refusal of a block names it as <c>block &lt;index&gt;</c>.</summary>
         void IChannelHandler.OnReset(LinkChannelHandle channel, string code, string message) =>
             Completion.TrySetException(new AssetException(code, message, code == AssetErrors.IntegrityMismatch ? BlockNamed(message) : null));
-
-        private static long? BlockNamed(string message) =>
-            message.StartsWith("block ", StringComparison.Ordinal)
-            && long.TryParse(message.AsSpan(6), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var block)
-                ? block
-                : null;
     }
+
+    /// <summary>The block a node's range refusal names (<c>block &lt;index&gt;</c>); null for any other message.</summary>
+    private static long? BlockNamed(string message) =>
+        message.StartsWith("block ", StringComparison.Ordinal)
+        && long.TryParse(message.AsSpan(6), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var block)
+            ? block
+            : null;
 
     /// <summary>A write's answer: the node's CLOSE trailer, which must be the grant's size, SHA-256, block size and list root (it sends no data).</summary>
     private sealed class WriteReceiver(AssetGrant grant) : Outcome<AssetTransferResult>, IChannelHandler

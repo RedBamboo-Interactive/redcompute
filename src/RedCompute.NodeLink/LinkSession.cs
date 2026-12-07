@@ -786,6 +786,22 @@ public sealed class LinkSession : IAsyncDisposable
         Signal();
     }
 
+    internal async Task WhenSentAcknowledgedAsync(LinkChannel channel, CancellationToken ct)
+    {
+        while (true)
+        {
+            Task wait;
+            lock (_gate)
+            {
+                if (channel.Phase == ChannelPhase.Retired)
+                    throw channel.ResetError ?? new LinkChannelResetException(LinkErrorCodes.Closed, "The channel is closed.");
+                if (channel.QueuedBytes == 0) return; // every queued byte is acked (an ack removes it from the queue)
+                wait = channel.SpaceSignal.Task;
+            }
+            await wait.WaitAsync(ct);
+        }
+    }
+
     internal void CloseChannel(LinkChannel channel, byte[]? payload)
     {
         lock (_gate)
