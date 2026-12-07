@@ -65,8 +65,9 @@ public sealed class NodeHubOptions
 
     /// <summary>
     /// Whether the Leaf's owner turned node storage on (<see cref="NodeAssetStorage.Armed"/>), read at each hello: while
-    /// true the hub also lists <see cref="LinkFeatures.AssetStoreV1"/>, so a node whose owner allowed this Leaf's files
-    /// negotiates it. Null (and false) lists nothing more, whatever a node lists. A change takes effect for the links
+    /// true the hub also lists <see cref="LinkFeatures.AssetStoreV1"/> and its <c>range</c> operation,
+    /// <see cref="LinkFeatures.AssetStoreRangeV1"/> (S8 large media M2), so a node whose owner allowed this Leaf's files
+    /// negotiates them (a node from before M1 negotiates only the first). Null (and false) lists nothing more, whatever a node lists. A change takes effect for the links
     /// <see cref="NodeHub.RenegotiateAsync"/> ends.
     /// </summary>
     public Func<bool>? AssetStore { get; init; }
@@ -150,7 +151,9 @@ public sealed partial class NodeHub : IAsyncDisposable
             ServerEpoch = ServerEpoch,
             HandlerFactory = nodeId => new HubLinkHandler(this, nodeId),
             Features = Features,
-            CurrentFeatures = () => _options.AssetStore?.Invoke() == true ? [.. Features, LinkFeatures.AssetStoreV1] : Features,
+            CurrentFeatures = () => _options.AssetStore?.Invoke() == true
+                ? [.. Features, LinkFeatures.AssetStoreV1, LinkFeatures.AssetStoreRangeV1]
+                : Features,
             AgentPolicy = _options.AgentPolicy,
             Link = _options.Link,
             Secure = _options.LinkKeys is null ? null : SecureAsync,

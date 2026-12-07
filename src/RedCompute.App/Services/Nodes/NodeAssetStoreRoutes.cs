@@ -357,6 +357,7 @@ public sealed class NodeAssetStoreRoutes
                     attached = session is not null,
                     linkEncrypted = session is { PeerStaticKey: not null, ControllerKeyId: not null } && _registry.LinkSecurity(node.Id).E2eRequired,
                     assetStore = session?.HasFeature(LinkFeatures.AssetStoreV1) == true,
+                    assetRange = session?.HasFeature(LinkFeatures.AssetStoreRangeV1) == true,
                     store = figures is null ? null : new
                     {
                         quotaBytes = figures.QuotaBytes,
