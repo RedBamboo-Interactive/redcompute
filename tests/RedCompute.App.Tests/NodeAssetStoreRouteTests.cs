@@ -88,6 +88,7 @@ public sealed class NodeAssetStoreRouteTests : NodeAssetRouteRig
         {
             ("/nodes/internal/asset-storage", "GET"), ("/nodes/internal/asset-storage", "PUT"), ("/nodes/internal/asset-storage/nodes", "GET"),
             ("/nodes/internal/asset-read", "POST"), ("/nodes/internal/asset-write", "POST"), ("/nodes/internal/asset-delete", "POST"),
+            ("/nodes/internal/asset-range", "POST"),
         };
         Assert.Equal(expected.Order(), endpoints.Select(e => (e.RoutePattern.RawText!, Assert.Single(e.Metadata.GetMetadata<IHttpMethodMetadata>()!.HttpMethods))).Order());
         Assert.All(endpoints, e => Assert.NotNull(e.Metadata.GetMetadata<IExcludeFromDescriptionMetadata>()));
@@ -104,7 +105,7 @@ public sealed class NodeAssetStoreRouteTests : NodeAssetRouteRig
                      "node ingress identity", "redleaf subject from another client", "kernel with X-Forwarded-For", "kernel with Forwarded",
                      "kernel through a proxy header", "kernel from a remote peer",
                  })
-            foreach (var route in new[] { "GET storage", "PUT storage", "GET nodes", "POST read", "POST write", "POST delete" })
+            foreach (var route in new[] { "GET storage", "PUT storage", "GET nodes", "POST read", "POST write", "POST delete", "POST range" })
                 data.Add(caller, route);
         return data;
     }
@@ -143,6 +144,8 @@ public sealed class NodeAssetStoreRouteTests : NodeAssetRouteRig
             "POST read" => (NodeAssetStoreRoutes.ReadRoute, "POST", Encoding.UTF8.GetBytes(Descriptor()), null),
             "POST write" => (NodeAssetStoreRoutes.WriteRoute, "POST", Body(other), Query(other, generation: 2)),
             "POST delete" => (NodeAssetStoreRoutes.DeleteRoute, "POST", Encoding.UTF8.GetBytes(DeleteBody(1)), null),
+            "POST range" => (NodeAssetStoreRoutes.RangeRoute, "POST", Encoding.UTF8.GetBytes(NodeAssetRangeRouteTests.RangeBody(
+                _assetId, _node, 1, _png, 0, 1)), null),
             _ => throw new ArgumentOutOfRangeException(nameof(route)),
         };
 

@@ -250,6 +250,9 @@ public sealed record NodeAssetRangeDescriptor(string AssetId, string NodeId, lon
 /// <item><c>GET /nodes/internal/asset-storage/nodes</c>: every remote node's link and the store figures it last reported.</item>
 /// <item><c>POST /nodes/internal/asset-read</c> (descriptor body), <c>/asset-write</c> (descriptor query, the bytes as the
 /// body), <c>/asset-delete</c> (<c>{assetId, nodeId, generation, operationId}</c>).</item>
+/// <item><c>POST /nodes/internal/asset-range</c> (S8 large media M2, <see cref="NodeAssetRangeDescriptor"/>): 1 to 4 verified
+/// blocks streamed as they arrive, no spool, in a pool of <see cref="MaxRangePerNode"/> per node of its own, with its own
+/// bounds (<see cref="HandleRangeAsync"/>).</item>
 /// </list>
 /// Every route: the kernel's service identity (<see cref="SettingsEndpoints.IsRedLeafService"/>) from a direct loopback
 /// peer with no forwarding header (<see cref="NodeHub.RefusePeer"/>); then, for the asset routes, the switch armed
@@ -272,6 +275,7 @@ public sealed class NodeAssetStoreRoutes
     public const string ReadRoute = "/nodes/internal/asset-read";
     public const string WriteRoute = "/nodes/internal/asset-write";
     public const string DeleteRoute = "/nodes/internal/asset-delete";
+    public const string RangeRoute = "/nodes/internal/asset-range";
 
     /// <summary>The fixed part of a transfer's budget, from the grant to the last byte.</summary>
     public static readonly TimeSpan DefaultBudget = TimeSpan.FromSeconds(30);
@@ -312,6 +316,7 @@ public sealed class NodeAssetStoreRoutes
     private readonly Action<string> _log;
     private readonly TimeProvider _time;
     private readonly Dictionary<string, int> _slots = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _rangeSlots = new(StringComparer.Ordinal);
 
     public NodeAssetStoreRoutes(NodeRegistry registry, NodeHub hub, NodeAssetStorage storage, string spoolDirectory, Action<string> log,
         TimeProvider? time = null)
@@ -351,6 +356,7 @@ public sealed class NodeAssetStoreRoutes
         app.MapPost(ReadRoute, routes.HandleReadAsync).ExcludeFromDescription();
         app.MapPost(WriteRoute, routes.HandleWriteAsync).ExcludeFromDescription();
         app.MapPost(DeleteRoute, routes.HandleDeleteAsync).ExcludeFromDescription();
+        app.MapPost(RangeRoute, routes.HandleRangeAsync).ExcludeFromDescription();
     }
 
     // ================================================================= the switch and the machines
@@ -700,6 +706,166 @@ public sealed class NodeAssetStoreRoutes
         return null;
     }
 
+    // ================================================================= range
+
+    /// <summary>
+    /// <c>POST /nodes/internal/asset-range</c> (S8 large media M2, design section C): 1 to 4 whole blocks of one file kept on a
+    /// node, each checked against the kernel's hash before a byte of it is answered, streamed as they arrive (no spool).
+    /// Nothing is answered before the first block is verified, so any failure until then is a clean typed refusal; after it
+    /// the response has started, and a failure cuts it short of its length: the kernel holds whole verified blocks only, sees
+    /// the cut, and its next request starting at the missing block gets the clean refusal. The kernel's own abort cancels
+    /// the range (its channel reset) and answers nothing.
+    /// </summary>
+    public async Task HandleRangeAsync(HttpContext context)
+    {
+        if (await AdmitAsync(context) is not { } admitted) return;
+        var body = await ReadBodyAsync(context.Request, context.RequestAborted);
+        string? problem = $"The body must be one JSON object of at most {NodeAssetDescriptor.MaxBodyBytes} bytes.";
+        if (body is null || !NodeAssetRangeDescriptor.TryParse(body.Value, out var range, out problem))
+        {
+            await RefuseAsync(context, new(StatusCodes.Status400BadRequest, AssetErrors.BadRequest, problem!));
+            return;
+        }
+
+        var (refused, session, keyId, key) = Eligible(context, range!.NodeId);
+        if (refused is null && !session!.HasFeature(LinkFeatures.AssetStoreRangeV1))
+            refused = new(StatusCodes.Status409Conflict, "feature_not_negotiated", $"The node's link did not negotiate {LinkFeatures.AssetStoreRangeV1}.");
+        var stream = new RangeStream();
+        Refusal? failure;
+        if (refused is not null)
+        {
+            failure = refused;
+        }
+        else if (!TryTakeRangeSlot(range.NodeId))
+        {
+            failure = new(StatusCodes.Status429TooManyRequests, "asset_store_busy", $"{MaxRangePerNode} ranges with this node are in flight.", BusyRetryAfter);
+        }
+        else
+        {
+            try
+            {
+                using var run = new Transfer(this, context, admitted.State, session!, keyId!, key!, RangeBudget + RangePerBlock * range.BlockCount, RangeIdle);
+                failure = await StreamRangeAsync(context, range, run, stream);
+            }
+            finally
+            {
+                ReleaseRangeSlot(range.NodeId);
+            }
+        }
+        if (failure is null) return;
+        if (context.RequestAborted.IsCancellationRequested)
+        {
+            LogRange(range, "client_aborted", null);
+            return; // the kernel is gone: nothing to answer
+        }
+        LogRange(range, failure.Code, failure.Block);
+        if (stream.Writing)
+        {
+            // Our own bound cancelled a block's write part-way: the kernel is not taking bytes, so there is nothing to drain
+            // to it; the connection goes at once. Some of that (verified) block may already be on the wire: the kernel
+            // keeps only whole blocks that hash to its list, and sees the cut.
+            context.Abort();
+            return;
+        }
+        if (stream.Started)
+        {
+            // The status and the length went out with the first block: a clean end would be a lie, and padding would be
+            // bytes nobody verified. The route ends with the declared length unmet, written whole blocks only: Kestrel
+            // reports the short response as an application error after start and closes the connection once what was
+            // flushed has gone out, so the kernel gets every verified block it was sent, then the cut (a premature end,
+            // never a clean one). Not HttpContext.Abort(): it drops bytes already flushed but not yet on the socket, so the
+            // kernel would lose verified blocks it then asks for again (measured in NodeAssetRangeRouteTests).
+            return;
+        }
+        await RefuseAsync(context, failure);
+    }
+
+    /// <summary>Where a range's response is: started (status and headers out with the first block), and a block's write in progress.</summary>
+    private sealed class RangeStream
+    {
+        public bool Started;
+        public bool Writing;
+    }
+
+    /// <summary>The range's blocks, each written and flushed once verified; null when every block went.</summary>
+    private async Task<Refusal?> StreamRangeAsync(HttpContext context, NodeAssetRangeDescriptor range, Transfer transfer, RangeStream stream)
+    {
+        var response = context.Response;
+        async ValueTask OnVerifiedBlock(long index, ReadOnlyMemory<byte> block, CancellationToken ct)
+        {
+            transfer.Touch();
+            if (!stream.Started)
+            {
+                // The first verified block: only now do the status and the headers exist.
+                stream.Started = true;
+                response.StatusCode = StatusCodes.Status200OK;
+                response.ContentType = "application/octet-stream";
+                response.ContentLength = range.Bytes;
+                response.Headers.CacheControl = "no-store";
+                response.Headers["X-Content-Type-Options"] = "nosniff";
+            }
+            // Its bytes are valid only during this call: written whole, then flushed, before the next block is taken.
+            stream.Writing = true;
+            await response.Body.WriteAsync(block, ct);
+            await response.Body.FlushAsync(ct);
+            stream.Writing = false;
+            transfer.Touch();
+        }
+
+        try
+        {
+            if (BeforeOpen is { } before) await before(transfer.Token);
+            var result = await AssetStoreClient.RangeAsync(transfer.Session, transfer.OpenRange(range), range.BlockSha256s, OnVerifiedBlock,
+                transfer.Token, Window);
+            if (result.Bytes != range.Bytes)
+                return new(StatusCodes.Status502BadGateway, AssetErrors.IntegrityMismatch, "The node sent another length than the range's.");
+            return null;
+        }
+        catch (OperationCanceledException) when (transfer.Token.IsCancellationRequested)
+        {
+            return transfer.Stopped();
+        }
+        catch (AssetException refused)
+        {
+            return MapRange(refused);
+        }
+        catch (LinkChannelResetException reset)
+        {
+            return NodeOffline(reset.Code);
+        }
+        catch (IOException) when (stream.Started)
+        {
+            // The kernel's connection failed under a write.
+            return new(499, "client_aborted", "The kernel's connection ended during the range.");
+        }
+    }
+
+    private bool TryTakeRangeSlot(string nodeId)
+    {
+        lock (_rangeSlots)
+        {
+            var taken = _rangeSlots.GetValueOrDefault(nodeId);
+            if (taken >= MaxRangePerNode) return false;
+            _rangeSlots[nodeId] = taken + 1;
+            return true;
+        }
+    }
+
+    private void ReleaseRangeSlot(string nodeId)
+    {
+        lock (_rangeSlots)
+        {
+            if (_rangeSlots.GetValueOrDefault(nodeId) <= 1) _rangeSlots.Remove(nodeId);
+            else _rangeSlots[nodeId]--;
+        }
+    }
+
+    /// <summary>A range that did not complete, in the product's line shape: no asset id, no hash (R9 F-4); a bad block by its index.</summary>
+    private void LogRange(NodeAssetRangeDescriptor range, string code, long? block)
+        => _log(string.Create(CultureInfo.InvariantCulture,
+            $"[AssetStore] range generation {range.Generation} on {range.NodeId} (operation {range.OperationId}) blocks {range.FirstBlock}+{range.BlockCount}: {code}")
+            + (block is { } k ? string.Create(CultureInfo.InvariantCulture, $" block {k}") : ""));
+
     // ================================================================= shared
 
     private sealed record Admitted(NodeAssetStorageState State);
@@ -750,7 +916,8 @@ public sealed class NodeAssetStoreRoutes
         {
             try
             {
-                using var run = new Transfer(this, context, admitted.State, descriptor, session!, keyId!, key!);
+                var mib = (descriptor.Size + (1 << 20) - 1) >> 20;
+                using var run = new Transfer(this, context, admitted.State, session!, keyId!, key!, Budget + PerMiB * mib, Idle);
                 failure = await transfer(context, descriptor, run);
             }
             finally
@@ -813,28 +980,27 @@ public sealed class NodeAssetStoreRoutes
         private readonly NodeAssetStoreRoutes _routes;
         private readonly HttpContext _context;
         private readonly NodeAssetStorageState _state;
-        private readonly NodeAssetDescriptor _descriptor;
         private readonly string _keyId;
         private readonly NodeLink.Noise.NoiseKeyPair _key;
         private readonly CancellationTokenSource _budget;
         private readonly CancellationTokenSource _idle;
         private readonly CancellationTokenSource _linked;
         private readonly TimeSpan _budgetSpan;
+        private readonly TimeSpan _idleSpan;
 
-        public Transfer(NodeAssetStoreRoutes routes, HttpContext context, NodeAssetStorageState state, NodeAssetDescriptor descriptor,
-            LinkSession session, string keyId, NodeLink.Noise.NoiseKeyPair key)
+        public Transfer(NodeAssetStoreRoutes routes, HttpContext context, NodeAssetStorageState state, LinkSession session, string keyId,
+            NodeLink.Noise.NoiseKeyPair key, TimeSpan budget, TimeSpan idle)
         {
             _routes = routes;
             _context = context;
             _state = state;
-            _descriptor = descriptor;
             Session = session;
             _keyId = keyId;
             _key = key;
-            var mib = (descriptor.Size + (1 << 20) - 1) >> 20;
-            _budgetSpan = routes.Budget + routes.PerMiB * mib;
+            _budgetSpan = budget;
+            _idleSpan = idle;
             _budget = new CancellationTokenSource(_budgetSpan, routes._time);
-            _idle = new CancellationTokenSource(routes.Idle, routes._time);
+            _idle = new CancellationTokenSource(_idleSpan, routes._time);
             _linked = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, _budget.Token, _idle.Token);
         }
 
@@ -853,6 +1019,17 @@ public sealed class NodeAssetStoreRoutes
             return write ? AssetOpen.ForWrite(grant) : new AssetOpen(op, descriptor.AssetId, descriptor.OperationId, grant);
         }
 
+        /// <summary>The range OPEN with a fresh grant bound to this link session: the file, its block list's root, and the blocks.</summary>
+        public AssetOpen OpenRange(NodeAssetRangeDescriptor range)
+        {
+            var now = _routes._time.GetUtcNow();
+            var grant = AssetGrant.Issue(_key, new AssetGrantBinding(range.NodeId, _state.LeafInstallId!, _keyId, Session.LinkSessionId),
+                AssetGrant.RangeVerb, range.OperationId, range.AssetId, range.Generation, range.Size, range.Sha256,
+                "jti_" + Guid.NewGuid().ToString("N"), now, now + GrantLifetime,
+                range.BlockSize, range.BlockListRoot, range.FirstBlock, range.BlockCount);
+            return AssetOpen.ForRange(grant);
+        }
+
         /// <summary>A chunk moved: the idle bound starts again, then the test hook.</summary>
         public async Task Progress(long moved, CancellationToken ct)
         {
@@ -865,7 +1042,7 @@ public sealed class NodeAssetStoreRoutes
         {
             try
             {
-                _idle.CancelAfter(_routes.Idle);
+                _idle.CancelAfter(_idleSpan);
             }
             catch (ObjectDisposedException)
             {
@@ -879,7 +1056,7 @@ public sealed class NodeAssetStoreRoutes
                 return new(StatusCodes.Status504GatewayTimeout, "asset_transfer_budget_exceeded",
                     $"The transfer did not finish within {_budgetSpan.TotalSeconds:0.###} s.");
             return new(StatusCodes.Status504GatewayTimeout, "asset_transfer_idle_timeout",
-                $"Nothing moved for {_routes.Idle.TotalSeconds:0.###} s.");
+                $"Nothing moved for {_idleSpan.TotalSeconds:0.###} s.");
         }
 
         public void Dispose()
