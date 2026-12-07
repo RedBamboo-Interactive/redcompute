@@ -432,7 +432,7 @@ public sealed class NodeAssetRangeRouteTests : NodeAssetRouteRig
             var block = new byte[B];
             await stream.ReadExactlyAsync(block).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
             Assert.Equal(Slice(_video, 1, 1), block);
-            Assert.Equal(1, gate.Held);
+            await WaitAsync(() => gate.Held == 1, "the node held after block 1");
             var more = stream.ReadAsync(new byte[1]).AsTask();
             await Task.Delay(300);
             Assert.False(more.IsCompleted); // nothing past the verified block
@@ -1062,7 +1062,9 @@ public sealed class NodeAssetRangeRouteTests : NodeAssetRouteRig
     public async Task A_node_silent_after_the_first_block_aborts_the_response()
     {
         await LinkAsync();
-        var routes = RangeRoutes(idle: TimeSpan.FromMilliseconds(500));
+        // The idle bound also covers the wait for the first block, so it must leave that block time to arrive under a
+        // loaded machine (the release gate runs suites in parallel); the node is then held for good after it.
+        var routes = RangeRoutes(idle: TimeSpan.FromSeconds(5));
         var host = await HostAsync(routes);
         await StoreVideoAsync(routes);
         var gate = Gate(offset => offset == (long)B);
@@ -1082,15 +1084,16 @@ public sealed class NodeAssetRangeRouteTests : NodeAssetRouteRig
     public async Task The_range_budget_grows_by_the_per_block_allowance()
     {
         await LinkAsync();
-        // 200 ms + 1 s per block: one block (1.2 s) cannot wait out a node held 1.6 s before its first read; three (3.2 s) can.
-        var routes = RangeRoutes(budget: TimeSpan.FromMilliseconds(200), perBlock: TimeSpan.FromSeconds(1), idle: TimeSpan.FromSeconds(20));
+        // 200 ms + 2 s per block: one block (2.2 s) cannot wait out a node held 2.5 s before its first read; three (6.2 s)
+        // can, with 3.7 s left for the grant, the open and three blocks on a loaded machine.
+        var routes = RangeRoutes(budget: TimeSpan.FromMilliseconds(200), perBlock: TimeSpan.FromSeconds(2), idle: TimeSpan.FromSeconds(20));
         var host = await HostAsync(routes);
         await StoreVideoAsync(routes);
         var holdNext = 0;
         typeof(AssetStoreHost).GetProperty("BeforeRangeRead", BindingFlags.Instance | BindingFlags.NonPublic)!
             .SetValue(_assets, (Action<long>)(offset =>
             {
-                if (offset % B == 0 && Interlocked.Exchange(ref holdNext, 0) == 1) Thread.Sleep(1600);
+                if (offset % B == 0 && Interlocked.Exchange(ref holdNext, 0) == 1) Thread.Sleep(2500);
             }));
 
         Volatile.Write(ref holdNext, 1);
