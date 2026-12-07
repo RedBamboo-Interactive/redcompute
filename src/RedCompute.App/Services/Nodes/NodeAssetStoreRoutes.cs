@@ -151,6 +151,98 @@ public static class NodeAssetDeleteRequest
 }
 
 /// <summary>
+/// A range request (S8 large media M2, design section C): one file at one generation as the kernel's location row and
+/// stored block list name it, the blocks wanted (<see cref="FirstBlock"/>, <see cref="BlockCount"/>) and the kernel's
+/// hash of each (<see cref="BlockSha256s"/>), against which RedCompute checks every block before a byte of it is sent.
+/// </summary>
+public sealed record NodeAssetRangeDescriptor(string AssetId, string NodeId, long Generation, long Size, string Sha256, int BlockSize,
+    string BlockListRoot, long FirstBlock, int BlockCount, IReadOnlyList<string> BlockSha256s, string OperationId)
+{
+    internal static readonly string[] Members =
+        ["assetId", "nodeId", "generation", "size", "sha256", "blockSize", "blockListRoot", "firstBlock", "blockCount", "blockSha256s", "operationId"];
+
+    private static readonly string[] Numbers = ["generation", "size", "blockSize", "firstBlock", "blockCount"];
+
+    /// <summary>The bytes the range covers: whole blocks, the file's last one short.</summary>
+    public long Bytes => Math.Min(Size, (FirstBlock + BlockCount) * (long)AssetBlocks.BlockSize) - FirstBlock * AssetBlocks.BlockSize;
+
+    /// <summary>
+    /// The request in <paramref name="json"/> (at most <see cref="NodeAssetDescriptor.MaxBodyBytes"/>, parsed as strictly
+    /// as a read's descriptor): exactly the eleven members, each once, with the read descriptor's rules for the id, node,
+    /// generation, size and SHA-256 and the product's operation-id grammar; <c>blockSize</c> 1048576;
+    /// <c>blockListRoot</c> and each <c>blockSha256s</c> entry 64 lower-case hex; 1 to <see cref="AssetGrant.MaxRangeBlocks"/>
+    /// blocks, all inside the file, one hash per block. The problem names a member, never its value.
+    /// </summary>
+    public static bool TryParse(ReadOnlyMemory<byte> json, out NodeAssetRangeDescriptor? descriptor, out string? problem)
+    {
+        descriptor = null;
+        if (json.Length > NodeAssetDescriptor.MaxBodyBytes)
+            return Fail($"The body must be at most {NodeAssetDescriptor.MaxBodyBytes} bytes.", out problem);
+        try
+        {
+            using var document = JsonDocument.Parse(json, NodeAssetDescriptor.Strict);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return Fail("The body must be a JSON object.", out problem);
+            var values = new Dictionary<string, string>(StringComparer.Ordinal);
+            List<string>? hashes = null;
+            foreach (var member in root.EnumerateObject())
+            {
+                if (!Members.Contains(member.Name, StringComparer.Ordinal))
+                    return Fail($"Unknown member '{NodeAssetDescriptor.Printable(member.Name)}': a range is exactly {string.Join(", ", Members)}.", out problem);
+                if (values.ContainsKey(member.Name) || (member.Name == "blockSha256s" && hashes is not null))
+                    return Fail($"'{member.Name}' appears twice.", out problem);
+                if (member.Name == "blockSha256s")
+                {
+                    if (member.Value.ValueKind != JsonValueKind.Array) return Fail("'blockSha256s' must be an array.", out problem);
+                    hashes = [];
+                    foreach (var entry in member.Value.EnumerateArray())
+                    {
+                        if (entry.ValueKind != JsonValueKind.String || !AssetIds.IsSha256(entry.GetString()))
+                            return Fail("Each 'blockSha256s' entry must be 64 lower-case hex digits.", out problem);
+                        if (hashes.Count == AssetGrant.MaxRangeBlocks)
+                            return Fail($"'blockSha256s' must have at most {AssetGrant.MaxRangeBlocks} entries.", out problem);
+                        hashes.Add(entry.GetString()!);
+                    }
+                    continue;
+                }
+                var number = Numbers.Contains(member.Name, StringComparer.Ordinal);
+                if (number ? member.Value.ValueKind != JsonValueKind.Number : member.Value.ValueKind != JsonValueKind.String)
+                    return Fail($"'{member.Name}' must be {(number ? "an integer" : "a string")}.", out problem);
+                values[member.Name] = number ? member.Value.GetRawText() : member.Value.GetString()!;
+            }
+            var missing = Members.Where(name => name == "blockSha256s" ? hashes is null : !values.ContainsKey(name)).ToArray();
+            if (missing.Length > 0) return Fail($"Missing {string.Join(", ", missing)}.", out problem);
+
+            // The read descriptor's rules, and the write's for blockSize and blockListRoot.
+            if (NodeAssetDescriptor.From(values, NodeAssetDescriptor.WriteMembers, out problem) is not { } file) return false;
+            if (!long.TryParse(values["firstBlock"], NumberStyles.None, CultureInfo.InvariantCulture, out var first))
+                return Fail("'firstBlock' must be 0 or more.", out problem);
+            if (!int.TryParse(values["blockCount"], NumberStyles.None, CultureInfo.InvariantCulture, out var count)
+                || count is < 1 or > AssetGrant.MaxRangeBlocks)
+                return Fail($"'blockCount' must be between 1 and {AssetGrant.MaxRangeBlocks}.", out problem);
+            var blocks = AssetBlocks.Count(file.Size);
+            if (first >= blocks || count > blocks - first)
+                return Fail($"Blocks {first} to {first + count - 1} are not all inside a file of {blocks} blocks.", out problem);
+            if (hashes!.Count != count) return Fail("'blockSha256s' must have one entry per block of the range.", out problem);
+            descriptor = new NodeAssetRangeDescriptor(file.AssetId, file.NodeId, file.Generation, file.Size, file.Sha256, AssetBlocks.BlockSize,
+                file.BlockListRoot!, first, count, hashes, file.OperationId);
+            problem = null;
+            return true;
+        }
+        catch (JsonException)
+        {
+            return Fail("The body is not one JSON object.", out problem);
+        }
+    }
+
+    private static bool Fail(string message, out string? problem)
+    {
+        problem = message;
+        return false;
+    }
+}
+
+/// <summary>
 /// The kernel's node storage routes (S8 product surface, design B9; the R2 read route generalized):
 /// <list type="bullet">
 /// <item><c>GET|PUT /nodes/internal/asset-storage</c>: the owner's switch as the kernel sets it (<see cref="NodeAssetStorage"/>).
