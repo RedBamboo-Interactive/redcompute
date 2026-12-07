@@ -435,11 +435,12 @@ public static class AssetStoreClient
         private readonly IncrementalHash _sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         private readonly byte[] _block = new byte[(int)Math.Min(AssetBlocks.BlockSize, size)];
         private readonly byte[] _hash = new byte[AssetBlocks.HashBytes];
+        private readonly long _first = firstBlock;
         private long _index = firstBlock;
         private int _filled;
         private long _bytes;
 
-        private long End => firstBlock + expected.Length;
+        private long End => _first + expected.Length;
 
         public async ValueTask OnDataAsync(LinkChannelHandle channel, ChannelData data, CancellationToken ct)
         {
@@ -461,7 +462,7 @@ public static class AssetStoreClient
 
                 // The whole block is here: it goes on only if it is the one the caller's list names.
                 SHA256.HashData(_block.AsSpan(0, length), _hash);
-                if (!CryptographicOperations.FixedTimeEquals(_hash, expected[_index - firstBlock]))
+                if (!CryptographicOperations.FixedTimeEquals(_hash, expected[_index - _first]))
                 {
                     Fail(channel, AssetErrors.IntegrityMismatch, $"block {_index}", _index);
                     return;
@@ -487,7 +488,7 @@ public static class AssetStoreClient
             if (Result.IsCompleted) return ValueTask.CompletedTask;
             var sha = Convert.ToHexStringLower(_sha.GetHashAndReset());
             if (_index != End || _filled != 0)
-                Fail(channel, AssetErrors.Truncated, $"The node closed the range at block {_index} of {firstBlock}..{End - 1}.");
+                Fail(channel, AssetErrors.Truncated, $"The node closed the range at block {_index} of {_first}..{End - 1}.");
             else if (ForwardTrailer.Check(channel.RemoteClosePayload.Span, _bytes, sha) is { } truncated)
                 Fail(channel, AssetErrors.Truncated, truncated.Message);
             else

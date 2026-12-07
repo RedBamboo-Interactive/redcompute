@@ -835,7 +835,7 @@ public sealed class AssetStoreTests : AssetStoreRig
     }
 
     /// <summary>A hard link on Windows (no privilege needed), a symbolic link elsewhere.</summary>
-    private static void LinkFile(string link, string target)
+    internal static void LinkFile(string link, string target)
     {
         if (OperatingSystem.IsWindows()) Mklink("/H", link, target);
         else File.CreateSymbolicLink(link, target);
@@ -1203,7 +1203,7 @@ public sealed class AssetStoreTests : AssetStoreRig
     }
 
     /// <summary>A destination whose first write waits for <see cref="Release"/>: the reader stops acking, the node's window fills.</summary>
-    private sealed class GatedStream : MemoryStream
+    internal sealed class GatedStream : MemoryStream
     {
         private readonly TaskCompletionSource _first = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);

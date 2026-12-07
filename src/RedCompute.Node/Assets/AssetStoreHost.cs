@@ -30,6 +30,13 @@ namespace RedCompute.Node.Assets;
 /// (with the block size and root) and the node closes with
 /// <see cref="AssetWriteTrailer"/>. A RESET, a refusal or any failure deletes the temporary file and records nothing.</item>
 /// <item><b>delete</b>: only when the manifest holds exactly the grant's generation; CLOSE <c>{"deleted": bool}</c>.</item>
+/// <item><b>range</b> (S8 large media M1, only on a link that negotiated <see cref="LinkFeatures.AssetStoreRangeV1"/>, in
+/// its own pool of <see cref="MaxConcurrentRanges"/>): the store on, the id's grammar, the stored generation, size,
+/// SHA-256 and block-list root against the grant, the kept list (<see cref="AssetErrors.BlockListMissing"/> when the
+/// file was written without one) of one hash per block and hashing to the stored root, and the confined file of the
+/// stored length; then each block read whole, hashed against its list entry and only then sent (a bad block:
+/// <see cref="AssetErrors.IntegrityMismatch"/> <c>block &lt;index&gt;</c>, none of its bytes sent), then CLOSE with the
+/// <c>{bytes, sha256}</c> trailer of the bytes sent. No whole-file hash.</item>
 /// </list>
 /// Any refusal is a RESET with an <see cref="AssetErrors"/> code, no content byte, and a line in the local audit log. A
 /// RESET from the server stops the operation and closes the file.
@@ -38,8 +45,14 @@ public sealed class AssetStoreHost
 {
     public const string AuditKind = "asset";
 
-    /// <summary>Operations in flight at once on this node (design B9: two transfers per node).</summary>
+    /// <summary>Bulk operations (read, write, delete) in flight at once on this node (design B9: two transfers per node).</summary>
     public const int MaxConcurrent = 2;
+
+    /// <summary>
+    /// Ranges in flight at once, in their own pool (large-media design C4): a move's write never stalls a video, and a
+    /// seek storm never blocks a move.
+    /// </summary>
+    public const int MaxConcurrentRanges = 4;
 
     private const int ChunkBytes = AssetStoreClient.ChunkBytes;
 
@@ -57,6 +70,7 @@ public sealed class AssetStoreHost
     /// </summary>
     private readonly ConcurrentDictionary<string, byte> _writing = new(StringComparer.OrdinalIgnoreCase);
     private int _active;
+    private int _activeRanges;
     private long _pendingBytes;
 
     public AssetStoreHost(AssetStore store, Func<NodePairing?> activePairing, AuditLog audit, NodeLog log, TimeProvider? time = null)
@@ -69,8 +83,20 @@ public sealed class AssetStoreHost
         _replay = new AssetReplayGuard(_time);
     }
 
-    /// <summary>Operations holding a slot; the file is closed before the slot is freed.</summary>
+    /// <summary>Bulk operations holding a slot; the file is closed before the slot is freed.</summary>
     public int ActiveOperations => Volatile.Read(ref _active);
+
+    /// <summary>Ranges holding a slot of their own pool; the file is closed before the slot is freed.</summary>
+    public int ActiveRanges => Volatile.Read(ref _activeRanges);
+
+    /// <summary>Tests only: called with the offset before each read of a range's file.</summary>
+    internal Action<long>? BeforeRangeRead { get; set; }
+
+    /// <summary>Tests only: the per-link replay guard (filled directly to reach its capacity).</summary>
+    internal AssetReplayGuard ReplayGuard => _replay;
+
+    /// <summary>Tests only: called with each range OPEN this node accepted.</summary>
+    internal Action<ChannelOpenInfo>? RangeAccepted { get; set; }
 
     /// <summary>Called after a write or delete changed the store (the agent reports its figures).</summary>
     public Action? StoreChanged { get; set; }
@@ -126,32 +152,35 @@ public sealed class AssetStoreHost
         if (open.Op != AssetOps.Range && (open.BlockSize != open.Grant.BlockSize || open.BlockListRoot != open.Grant.BlockListRoot))
             throw Refuse(session, open, AssetErrors.GrantMismatch, "The request names another block list than its grant.");
 
-        if (Interlocked.Increment(ref _active) > MaxConcurrent)
+        var range = open.Op == AssetOps.Range;
+        var limit = range ? MaxConcurrentRanges : MaxConcurrent;
+        if (Interlocked.Increment(ref Slots(range)) > limit)
         {
-            Interlocked.Decrement(ref _active);
-            throw Refuse(session, open, AssetErrors.Busy, $"{MaxConcurrent} asset operations are already in flight.");
+            Interlocked.Decrement(ref Slots(range));
+            throw Refuse(session, open, AssetErrors.Busy, range
+                ? $"{MaxConcurrentRanges} asset ranges are already in flight."
+                : $"{MaxConcurrent} asset operations are already in flight.");
         }
         if (_replay.TrySpend(session.LinkSessionId, open.Grant) is { } spent)
         {
-            Interlocked.Decrement(ref _active);
+            Interlocked.Decrement(ref Slots(range));
             throw Refuse(session, open, spent, "The grant's jti or operation id was already used on this link.");
         }
         Exchange exchange = open.Op switch
         {
             AssetOps.Read => new ReadExchange(this, pairing.NodeId, open, session.LinkSessionId),
             AssetOps.Write => new WriteExchange(this, pairing.NodeId, open, session.LinkSessionId),
-            AssetOps.Delete => new DeleteExchange(this, pairing.NodeId, open, session.LinkSessionId),
-            _ => null!,
+            AssetOps.Range => new RangeExchange(this, pairing.NodeId, open, session.LinkSessionId),
+            _ => new DeleteExchange(this, pairing.NodeId, open, session.LinkSessionId),
         };
-        if (exchange is null)
-        {
-            Interlocked.Decrement(ref _active);
-            throw Refuse(session, open, AssetErrors.BadRequest, $"This node does not serve an asset {open.Op} yet.");
-        }
+        if (range) RangeAccepted?.Invoke(info);
         return new ChannelAcceptance(exchange);
     }
 
-    /// <summary>Resets every operation in flight (the owner turned the store off, or ran kill-all).</summary>
+    /// <summary>The slot counter of a range's pool, or of the bulk pool.</summary>
+    private ref int Slots(bool range) => ref range ? ref _activeRanges : ref _active;
+
+    /// <summary>Resets every operation in flight, ranges included (the owner turned the store off, or ran kill-all).</summary>
     public int ResetAll(string code, string message)
     {
         var reset = 0;
@@ -222,7 +251,7 @@ public sealed class AssetStoreHost
         {
             if (Interlocked.Exchange(ref _ended, 1) != 0) return;
             Host._live.TryRemove(this, out _);
-            Interlocked.Decrement(ref Host._active);
+            Interlocked.Decrement(ref Host.Slots(Open.Op == AssetOps.Range));
             Host.Audit(Open, outcome, bytes, linkSessionId);
         }
 
@@ -359,6 +388,119 @@ public sealed class AssetStoreHost
             if (file.ComputeSha256(ct) != stored.Sha256)
                 throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The file's bytes changed since they were stored.");
             return stored;
+        }
+    }
+
+    private sealed class RangeExchange(AssetStoreHost host, string nodeId, AssetOpen open, string linkSessionId)
+        : Exchange(host, nodeId, open, linkSessionId)
+    {
+        protected override async Task RunAsync(LinkChannelHandle channel)
+        {
+            var ct = Cancellation.Token;
+            ConfinedFile? file = null;
+            long sent = 0;
+            try
+            {
+                var (stored, list) = Verify(ref file, ct);
+                var first = Open.Grant.FirstBlock!.Value;
+                var end = first + Open.Grant.BlockCount!.Value;
+                using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                var block = new byte[(int)Math.Min(AssetBlocks.BlockSize, stored.Size)];
+                var hash = new byte[AssetBlocks.HashBytes];
+                for (var index = first; index < end; index++)
+                {
+                    var start = index * AssetBlocks.BlockSize;
+                    var length = (int)Math.Min(AssetBlocks.BlockSize, stored.Size - start);
+                    for (var filled = 0; filled < length;)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        Host.BeforeRangeRead?.Invoke(start + filled);
+                        var read = file!.ReadAt(block.AsSpan(filled, length - filled), start + filled);
+                        if (read == 0) throw new AssetRefusedException(AssetErrors.IntegrityMismatch, $"block {index}");
+                        filled += read;
+                    }
+                    // The block goes only if it is the one the list kept at write names: none of a bad block's bytes is sent.
+                    SHA256.HashData(block.AsSpan(0, length), hash);
+                    if (!CryptographicOperations.FixedTimeEquals(hash, list.AsSpan((int)(index * AssetBlocks.HashBytes), AssetBlocks.HashBytes)))
+                        throw new AssetRefusedException(AssetErrors.IntegrityMismatch, $"block {index}");
+                    sha.AppendData(block, 0, length);
+                    for (var at = 0; at < length; at += ChunkBytes)
+                    {
+                        var chunk = Math.Min(ChunkBytes, length - at);
+                        await channel.SendAsync(block.AsMemory(at, chunk).ToArray(), ct);
+                        sent += chunk;
+                    }
+                }
+                ct.ThrowIfCancellationRequested();
+                channel.Close(new ForwardTrailer(sent, Convert.ToHexStringLower(sha.GetHashAndReset())).Encode());
+                file!.Dispose();
+                End("ok", sent);
+            }
+            catch (AssetRefusedException refused)
+            {
+                file?.Dispose();
+                Refused(channel, refused, sent);
+            }
+            catch (Exception error) when (error is OperationCanceledException or LinkChannelResetException)
+            {
+                file?.Dispose();
+                End(ResetOutcome(error), sent);
+            }
+            catch (Exception error)
+            {
+                file?.Dispose();
+                Host._log.Warn($"Asset range failed: {error.Message}");
+                TryReset(channel, AssetErrors.ReadFailed, "The node could not read the asset.");
+                End(AssetErrors.ReadFailed, sent);
+            }
+        }
+
+        /// <summary>
+        /// Every check before the first byte: the store and the manifest against the grant, the kept list against the
+        /// stored root, and the confined file of the stored length. No whole-file hash: each block is checked as it goes.
+        /// </summary>
+        private (StoredAsset Stored, byte[] List) Verify(ref ConfinedFile? file, CancellationToken ct)
+        {
+            var state = Host.LoadFor(NodeId, Open);
+            if (!state.Assets.TryGetValue(Open.AssetId, out var stored))
+                throw new AssetRefusedException(AssetErrors.Missing, "The store holds no such asset.");
+            if (Open.Grant.Generation != stored.Generation)
+                throw new AssetRefusedException(AssetErrors.GenerationMismatch,
+                    $"The grant is for generation {Open.Grant.Generation}, the store holds {stored.Generation}.");
+            if (stored.BlockListRoot is null || stored.BlockSize != AssetBlocks.BlockSize)
+                throw new AssetRefusedException(AssetErrors.BlockListMissing, "The file was stored without a block list.");
+            if (Open.Grant.Size != stored.Size || !string.Equals(Open.Grant.Sha256, stored.Sha256, StringComparison.Ordinal)
+                || !string.Equals(Open.Grant.BlockListRoot, stored.BlockListRoot, StringComparison.Ordinal))
+                throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The grant's size, SHA-256 or block-list root is not the stored one's.");
+            // The case rule (AssetStore.CaseAlias): an older agent may have left two entries that differ only in case. On a
+            // case-insensitive folder their files and lists are one, so no kept list is this id's for sure: no range (the
+            // whole read, which hashes the file, stays the fallback), and nothing of either is opened.
+            if (AssetStore.CaseAlias(state, Open.AssetId) is not null)
+                throw new AssetRefusedException(AssetErrors.BlockListMissing,
+                    "The store holds another asset whose id differs from this one only in case; no block list is trusted for it.");
+            ct.ThrowIfCancellationRequested();
+
+            byte[] list;
+            try
+            {
+                using var kept = Host._store.OpenBlockList(NodeId, Open.AssetId);
+                var expected = AssetBlocks.ListBytes(stored.Size);
+                if (kept.Length != expected)
+                    throw new AssetRefusedException(AssetErrors.IntegrityMismatch, $"The block list has {kept.Length} bytes, not {expected}.");
+                list = kept.ReadAll(expected);
+            }
+            catch (AssetRefusedException missing) when (missing.Code == AssetErrors.Missing)
+            {
+                throw new AssetRefusedException(AssetErrors.BlockListMissing, "The node kept no block list for this file.");
+            }
+            if (AssetBlocks.Root(AssetBlocks.BlockSize, stored.Size, list) != stored.BlockListRoot)
+                throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The kept block list does not hash to the stored root.");
+            ct.ThrowIfCancellationRequested();
+
+            file = Host._store.OpenConfined(NodeId, Open.AssetId);
+            if (file.Length != stored.Size)
+                throw new AssetRefusedException(AssetErrors.IntegrityMismatch, $"The file has {file.Length} bytes, the store {stored.Size}.");
+            return (stored, list);
         }
     }
 
