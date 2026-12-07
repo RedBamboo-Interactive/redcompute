@@ -9,8 +9,8 @@ namespace RedCompute.Node.Assets;
 
 /// <summary>
 /// One file this Leaf keeps here: the location generation it was written at, its size and SHA-256, and the block size
-/// and block-list root it was written with (<see cref="RedCompute.NodeLink.Assets.AssetBlocks"/>; the list itself is not
-/// kept yet, large-media M2).
+/// and block-list root it was written with (<see cref="RedCompute.NodeLink.Assets.AssetBlocks"/>). Since large media M1
+/// the list itself is kept beside the file, in <c>blocks/&lt;id&gt;</c>; a file written before has none.
 /// </summary>
 public sealed record StoredAsset(long Generation, long Size, string Sha256, DateTimeOffset WrittenAt, long? BlockSize = null,
     string? BlockListRoot = null);
@@ -39,7 +39,8 @@ public sealed record AssetStoreFigures(long QuotaBytes, long UsedBytes, long Fre
 /// <summary>
 /// The node's store of one pairing's Leaf files (S8 product surface, replacing the R1 lab fixture). Each pairing has its
 /// own private root, <c>&lt;data&gt;/assets/&lt;node id&gt;</c>: owner-only ACL on Windows (inheritance cut, only the current
-/// user), 0700 on Linux, with the bytes under <c>files</c> and the state in <c>store.json</c>. Reads and writes go through
+/// user), 0700 on Linux, with the bytes under <c>files</c>, each file's block list under <c>blocks</c> (a sibling, never
+/// inside <c>files</c>: <c>x.png.blocks</c> is a valid asset id) and the state in <c>store.json</c>. Reads and writes go through
 /// <see cref="ConfinedFile"/> and <see cref="ConfinedFolder"/> (no link followed below the node's data folder). Every
 /// read-modify-write of the state holds <c>store.lock</c> exclusively, so the owner's CLI and the agent never lose each
 /// other's change. Turning the store off refuses every operation and deletes nothing.
@@ -49,6 +50,7 @@ public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
     public const string StateFileName = "store.json";
     public const string LockFileName = "store.lock";
     public const string FilesFolderName = "files";
+    public const string BlocksFolderName = "blocks";
 
     /// <summary>The share of the root volume's total size a write must leave free, whatever the quota (design B9: 2%).</summary>
     public const double VolumeFloor = 0.02;
@@ -63,6 +65,7 @@ public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
 
     public string Root(string nodeId) => paths.AssetRoot(CheckedNodeId(nodeId));
     public string FilesFolder(string nodeId) => Path.Combine(Root(nodeId), FilesFolderName);
+    public string BlocksFolder(string nodeId) => Path.Combine(Root(nodeId), BlocksFolderName);
     public string StateFile(string nodeId) => Path.Combine(Root(nodeId), StateFileName);
 
     /// <summary>Tests only: the volume's free and total bytes (default: the volume that holds the root).</summary>
@@ -71,11 +74,63 @@ public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
     /// <summary>The folder names of a pairing's <c>files</c> folder below the node's data folder.</summary>
     private static string[] Below(string nodeId) => [NodePaths.AssetsFolderName, CheckedNodeId(nodeId), FilesFolderName];
 
+    /// <summary>The folder names of a pairing's <c>blocks</c> folder below the node's data folder.</summary>
+    private static string[] BlocksBelow(string nodeId) => [NodePaths.AssetsFolderName, CheckedNodeId(nodeId), BlocksFolderName];
+
     /// <summary>Opens a stored file by handle, confined below the node's data folder (<see cref="ConfinedFile"/>).</summary>
     public ConfinedFile OpenConfined(string nodeId, string assetId) => ConfinedFile.Open(paths.Data, Below(nodeId), assetId);
 
     /// <summary>The pairing's <c>files</c> folder, held for writes (<see cref="ConfinedFolder"/>).</summary>
     public ConfinedFolder OpenFolder(string nodeId) => ConfinedFolder.Open(paths.Data, Below(nodeId));
+
+    /// <summary>
+    /// Opens the block list kept for <paramref name="assetId"/> by handle, with the confinement of the files
+    /// (<see cref="ConfinedFile"/>): <see cref="AssetErrors.Missing"/> when there is none (or no <c>blocks</c> folder).
+    /// </summary>
+    public ConfinedFile OpenBlockList(string nodeId, string assetId) => ConfinedFile.Open(paths.Data, BlocksBelow(nodeId), assetId);
+
+    /// <summary>
+    /// The pairing's <c>blocks</c> folder, held for writes (<see cref="ConfinedFolder"/>). A store turned on before large
+    /// media M1 has none yet: it is created owner-only (nothing is created where a name, a link included, already is).
+    /// </summary>
+    public ConfinedFolder OpenBlocksFolder(string nodeId)
+    {
+        var folder = BlocksFolder(nodeId);
+        if (!Directory.Exists(folder) && !File.Exists(folder) && new FileInfo(folder).LinkTarget is null && Directory.Exists(Root(nodeId)))
+            CreatePrivateFolder(folder);
+        return ConfinedFolder.Open(paths.Data, BlocksBelow(nodeId));
+    }
+
+    /// <summary>
+    /// Keeps <paramref name="hashList"/> as <paramref name="assetId"/>'s block list in the held <c>blocks</c> folder: a
+    /// new temporary file (a name no asset id can have), written, flushed to the disk, renamed over the id (a newer
+    /// generation replaces the older list). The temporary file is deleted on any failure.
+    /// </summary>
+    public static void KeepBlockList(ConfinedFolder blocks, string assetId, long generation, ReadOnlySpan<byte> hashList)
+    {
+        var temporary = BlockListTemporaryName(assetId, generation);
+        blocks.Delete(temporary); // one an interrupted write left
+        try
+        {
+            using (var stream = blocks.CreateNew(temporary))
+            {
+                stream.Write(hashList);
+                stream.Flush(flushToDisk: true);
+            }
+            blocks.Replace(temporary, assetId);
+        }
+        catch
+        {
+            blocks.Delete(temporary);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// The files' convention (<see cref="AssetStoreHost.TemporaryName"/>): a leading dot, never the kernel's asset-id
+    /// grammar, so never another asset's list. One write per asset id runs at a time, so it is never another write's.
+    /// </summary>
+    internal static string BlockListTemporaryName(string assetId, long generation) => AssetStoreHost.TemporaryName(assetId, generation);
 
     /// <summary>
     /// The state of <paramref name="nodeId"/>'s root; off and empty when there is none. Throws when it is unreadable. The
@@ -186,10 +241,11 @@ public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
                                                && string.Equals(id, assetId, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
-    /// Deletes <paramref name="assetId"/> when the store holds exactly <paramref name="generation"/> of it: the file, then
-    /// the entry. False when it holds another generation or none (nothing changes). A manifest from before
-    /// <see cref="CaseAlias"/> was enforced may hold two ids that differ only in case: then only the entry goes, and the
-    /// file stays, since it may be the other entry's bytes (that entry still counts it; its own delete removes it).
+    /// Deletes <paramref name="assetId"/> when the store holds exactly <paramref name="generation"/> of it: its block list
+    /// (when one was kept), the file, then the entry. False when it holds another generation or none (nothing changes). A
+    /// manifest from before <see cref="CaseAlias"/> was enforced may hold two ids that differ only in case: then only the
+    /// entry goes, and the file and the list stay, since on a case-insensitive folder they may be the other entry's (that
+    /// entry still counts them; its own delete removes them).
     /// </summary>
     public bool Delete(string nodeId, string assetId, long generation)
     {
@@ -198,9 +254,15 @@ public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
         {
             if (!state.Assets.TryGetValue(assetId, out var stored) || stored.Generation != generation) return state;
             if (CaseAlias(state, assetId) is null)
+            {
+                if (Directory.Exists(BlocksFolder(nodeId)) || new FileInfo(BlocksFolder(nodeId)).LinkTarget is not null)
+                    using (var blocks = ConfinedFolder.Open(paths.Data, BlocksBelow(nodeId)))
+                        if (!blocks.Delete(assetId))
+                            throw new AssetRefusedException(AssetErrors.WriteFailed, "The block list could not be deleted.");
                 using (var folder = OpenFolder(nodeId))
                     if (!folder.Delete(assetId))
                         throw new AssetRefusedException(AssetErrors.WriteFailed, "The file could not be deleted.");
+            }
             deleted = true;
             var assets = new Dictionary<string, StoredAsset>(state.Assets, StringComparer.Ordinal);
             assets.Remove(assetId);
@@ -263,14 +325,14 @@ public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
     }
 
     /// <summary>
-    /// Creates the pairing's root and its <c>files</c> folder, owner-only: on Windows a protected DACL that grants only
-    /// the current user (inherited by everything inside), on Linux mode 0700. A root that is a link is refused.
+    /// Creates the pairing's root and its <c>files</c> and <c>blocks</c> folders, owner-only: on Windows a protected DACL
+    /// that grants only the current user (inherited by everything inside), on Linux mode 0700. A root that is a link is refused.
     /// </summary>
     private void EnsurePrivateRoot(string nodeId)
     {
         var root = Root(nodeId);
         Directory.CreateDirectory(Path.GetDirectoryName(root)!);
-        foreach (var folder in new[] { root, FilesFolder(nodeId) })
+        foreach (var folder in new[] { root, FilesFolder(nodeId), BlocksFolder(nodeId) })
         {
             var existing = new DirectoryInfo(folder);
             if (existing.Exists && (existing.LinkTarget is not null || (existing.Attributes & FileAttributes.ReparsePoint) != 0))
@@ -295,6 +357,19 @@ public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
                 File.SetUnixFileMode(folder, Private);
             }
         }
+    }
+
+    /// <summary>A folder inside the private root: on Windows it inherits the root's owner-only DACL, on Linux 0700.</summary>
+    private static void CreatePrivateFolder(string folder)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(folder);
+            return;
+        }
+        const UnixFileMode Private = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        Directory.CreateDirectory(folder, Private);
+        File.SetUnixFileMode(folder, Private);
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]

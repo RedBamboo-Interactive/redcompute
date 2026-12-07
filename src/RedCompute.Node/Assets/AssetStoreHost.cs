@@ -26,7 +26,8 @@ namespace RedCompute.Node.Assets;
 /// asset id can take, so a write never deletes or overwrites another asset; one write per asset id at a time) (a wrong block: <see cref="AssetErrors.IntegrityMismatch"/>
 /// naming its index); at the server's CLOSE, every block present, the server's trailer, and last the whole file's size
 /// and SHA-256 against the grant; the file is flushed, renamed over the id, opened again through the confined open and
-/// hashed, then recorded in the manifest (with the block size and root) and the node closes with
+/// hashed, its block list kept in <c>blocks/&lt;id&gt;</c> (replacing an older generation's), then recorded in the manifest
+/// (with the block size and root) and the node closes with
 /// <see cref="AssetWriteTrailer"/>. A RESET, a refusal or any failure deletes the temporary file and records nothing.</item>
 /// <item><b>delete</b>: only when the manifest holds exactly the grant's generation; CLOSE <c>{"deleted": bool}</c>.</item>
 /// </list>
@@ -371,6 +372,7 @@ public sealed class AssetStoreHost
         private int _listFilled;
         private AssetBlockChecker? _checker;
         private ConfinedFolder? _folder;
+        private ConfinedFolder? _blocks;
         private FileStream? _stream;
         private long _bytes;
         private long _reserved;
@@ -410,6 +412,8 @@ public sealed class AssetStoreHost
                     throw new AssetRefusedException(AssetErrors.StoreFull, full);
                 Cancellation.Token.ThrowIfCancellationRequested();
                 _folder = Host._store.OpenFolder(NodeId);
+                // The block list's folder is held from the start: a link there refuses the write before any byte.
+                _blocks = Host._store.OpenBlocksFolder(NodeId);
                 _folder.Delete(TemporaryName); // a temporary file an interrupted attempt left (no other write of this id runs)
                 _stream = _folder.CreateNew(TemporaryName);
                 _ready.TrySetResult(true);
@@ -507,6 +511,8 @@ public sealed class AssetStoreHost
                 using (var published = Host._store.OpenConfined(NodeId, Open.AssetId))
                     if (published.Length != Open.Grant.Size || published.ComputeSha256(Cancellation.Token) != Open.Grant.Sha256)
                         throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The published file is not the bytes written.");
+                // The list received (it hashed to the grant's root and every block matched it) is kept for later ranges.
+                AssetStore.KeepBlockList(_blocks!, Open.AssetId, Open.Grant.Generation, _list);
                 Host._store.RecordWrite(NodeId, Open.AssetId,
                     new StoredAsset(Open.Grant.Generation, Open.Grant.Size, sha, Host._time.GetUtcNow(), AssetBlocks.BlockSize, root));
                 channel.Close(new AssetWriteTrailer(_bytes, sha, AssetBlocks.BlockSize, root).Encode());
@@ -589,6 +595,8 @@ public sealed class AssetStoreHost
             _stream = null;
             _folder?.Delete(TemporaryName);
             _folder?.Dispose();
+            _blocks?.Delete(AssetStore.BlockListTemporaryName(Open.AssetId, Open.Grant.Generation));
+            _blocks?.Dispose();
             Interlocked.Add(ref Host._pendingBytes, -_reserved);
             _reserved = 0;
             if (_claimed) Host._writing.TryRemove(Open.AssetId, out _);
