@@ -101,9 +101,9 @@ public sealed class ClaudePendingQuestionTests : IDisposable
         Park(service, id, "req-1");
         Assert.Equal(TimeSpan.FromMilliseconds(100), service.GetPendingQuestions(id)[0].ExpiresAt - service.GetPendingQuestions(id)[0].AskedAt);
 
-        await WaitUntil(() => service.GetPendingQuestions(id).Count == 0);
+        await WaitUntil(() => live().Any(e => e is { Type: "question_resolved", RequestId: "req-1", Content: "timeout" }));
 
-        Assert.Contains(live(), e => e is { Type: "question_resolved", RequestId: "req-1", Content: "timeout" });
+        Assert.Empty(service.GetPendingQuestions(id));
     }
 
     [Theory]
