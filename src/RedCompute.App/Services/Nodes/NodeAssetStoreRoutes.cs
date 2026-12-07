@@ -288,6 +288,21 @@ public sealed class NodeAssetStoreRoutes
     /// <summary>Transfers in flight per node, reads, writes and deletes together (design B9).</summary>
     public const int MaxPerNode = 2;
 
+    /// <summary>Ranges in flight per node, in their own pool beside <see cref="MaxPerNode"/> (large media design 2.2).</summary>
+    public const int MaxRangePerNode = 4;
+
+    /// <summary>
+    /// The fixed part of a range's budget. With <see cref="DefaultRangePerBlock"/> and <see cref="DefaultRangeIdle"/> it is
+    /// inside the kernel's (10 s + 4 s per block, idle 10 s), so before the first byte the kernel gets RedCompute's 504.
+    /// </summary>
+    public static readonly TimeSpan DefaultRangeBudget = TimeSpan.FromSeconds(8);
+
+    /// <summary>What each block asked adds to a range's budget.</summary>
+    public static readonly TimeSpan DefaultRangePerBlock = TimeSpan.FromSeconds(4);
+
+    /// <summary>A range's longest wait for its first block, or between two.</summary>
+    public static readonly TimeSpan DefaultRangeIdle = TimeSpan.FromSeconds(8);
+
     private static readonly TimeSpan OfflineRetryAfter = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan BusyRetryAfter = TimeSpan.FromSeconds(1);
 
@@ -316,6 +331,9 @@ public sealed class NodeAssetStoreRoutes
     internal TimeSpan Budget { get; init; } = DefaultBudget;
     internal TimeSpan PerMiB { get; init; } = DefaultPerMiB;
     internal TimeSpan Idle { get; init; } = DefaultIdle;
+    internal TimeSpan RangeBudget { get; init; } = DefaultRangeBudget;
+    internal TimeSpan RangePerBlock { get; init; } = DefaultRangePerBlock;
+    internal TimeSpan RangeIdle { get; init; } = DefaultRangeIdle;
 
     /// <summary>The blob channel's receive window (tests make it small to hold a transfer mid-way); null = the class default.</summary>
     internal int? Window { get; init; }
