@@ -887,6 +887,28 @@ public sealed class NodeAssetStoreRoutes
         _ => new(StatusCodes.Status502BadGateway, Code(refused.Code), "The node refused or did not complete the transfer."),
     };
 
+    /// <summary>
+    /// A range's refusal (design section C): the product's <see cref="Map"/>, except where the kernel's choice depends on it.
+    /// A bad block is 502 <c>asset_integrity_mismatch</c> naming the block (absolute index) when known; without one the
+    /// node's stored file is not the one asked for. A file without a kept block list (moved before M1, or a case alias)
+    /// and a generation the node does not hold are 409, which the kernel answers with the whole-file read or as unavailable.
+    /// </summary>
+    private static Refusal MapRange(AssetException refused) => refused.Code switch
+    {
+        AssetErrors.IntegrityMismatch => new(StatusCodes.Status502BadGateway, AssetErrors.IntegrityMismatch,
+            refused.Block is { } block
+                ? $"Block {block.ToString(CultureInfo.InvariantCulture)} does not match its hash."
+                : "The node's stored file, or its block list, is not the one the request names.",
+            Block: refused.Block),
+        AssetErrors.BlockListMissing => new(StatusCodes.Status409Conflict, AssetErrors.BlockListMissing,
+            "The node kept no block list it can trust for this file: read it whole."),
+        AssetErrors.GenerationMismatch => new(StatusCodes.Status409Conflict, AssetErrors.GenerationMismatch,
+            "The node holds another generation of this file."),
+        LinkErrorCodes.ClassNotSupported => new(StatusCodes.Status409Conflict, "feature_not_negotiated",
+            $"The node's link did not negotiate {LinkFeatures.AssetStoreRangeV1}."),
+        _ => Map(refused),
+    };
+
     private static Refusal NodeOffline(string code) =>
         new(StatusCodes.Status503ServiceUnavailable, "node_offline", $"The node's link ended during the transfer ({Code(code)}).", OfflineRetryAfter);
 
@@ -965,10 +987,13 @@ public sealed class NodeAssetStoreRoutes
         context.Response.StatusCode = refusal.Status;
         if (refusal.RetryAfter is { } retryAfter)
             context.Response.Headers.RetryAfter = ((int)Math.Ceiling(retryAfter.TotalSeconds)).ToString(CultureInfo.InvariantCulture);
-        return context.Response.WriteAsJsonAsync(new { error = refusal.Code, message = refusal.Message });
+        return refusal.Block is { } block
+            ? context.Response.WriteAsJsonAsync(new { error = refusal.Code, message = refusal.Message, block })
+            : context.Response.WriteAsJsonAsync(new { error = refusal.Code, message = refusal.Message });
     }
 
-    internal sealed record Refusal(int Status, string Code, string Message, TimeSpan? RetryAfter = null);
+    /// <summary>A typed refusal; <paramref name="Block"/> (a range's bad block, its index in the file) is written only when set.</summary>
+    internal sealed record Refusal(int Status, string Code, string Message, TimeSpan? RetryAfter = null, long? Block = null);
 
     /// <summary>
     /// Where a transfer's bytes land: the spool file, counted and hashed as they are written, at most the descriptor's
