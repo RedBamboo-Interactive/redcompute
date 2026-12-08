@@ -92,6 +92,8 @@ internal sealed class PipelineSession
     private Delegation? _active;
     private SpeechItem? _current;
     private string? _pendingBackendSpeak;
+    private readonly VoicePhrasing _phrasing;
+    private string WaitPhrase => _settings.WaitPhrase == Phrases.Wait ? _phrasing.Wait : _settings.WaitPhrase;
     private int _seq, _captionSeq, _delegationSeq, _epoch, _busy, _queuedItems, _turnBusy, _closeStarted;
     private int _sttFailStreak, _ttsFailStreak;
     private long _audioFrames, _gateUntilMs = -1, _lastRateLimitedMs = -1_000_000;
@@ -107,6 +109,7 @@ internal sealed class PipelineSession
     {
         _id = id;
         _settings = settings;
+        _phrasing = VoicePhrasing.ForLanguage(settings.ReplyLanguage);
         _peer = peer;
         _speech = speech;
         _nextVoice = speech.InitialVoice;
@@ -172,7 +175,7 @@ internal sealed class PipelineSession
         if (!_opened.TrySetResult()) return;
         Emit("session.started");
         // Warm the voice: the waiting phrase is synthesized now, so it costs nothing when it is needed.
-        var wait = _settings.WaitPhrase;
+        var wait = WaitPhrase;
         _waitAudio = Task.Run(async () =>
         {
             try { return await SynthesizeAsync(wait, _speech.InitialVoice, _life.Token).ConfigureAwait(false); }
@@ -381,7 +384,7 @@ internal sealed class PipelineSession
             if (now - _lastRateLimitedMs > 60_000)
             {
                 _lastRateLimitedMs = now;
-                EnqueueSpeech(ItemKind.Filler, Phrases.RateLimited, delta: false, precomputed: null);
+                EnqueueSpeech(ItemKind.Filler, _phrasing.RateLimited, delta: false, precomputed: null);
             }
             return;
         }
@@ -434,14 +437,14 @@ internal sealed class PipelineSession
             d.FillerSpoken = true;
             var precomputed = d.Voice == _speech.InitialVoice && _waitAudio is { IsCompletedSuccessfully: true, Result: not null }
                 && _settings.WaitPhrase == Phrases.Wait ? _waitAudio : null;
-            EnqueueSpeech(ItemKind.Filler, _settings.WaitPhrase, delta: false, precomputed, d);
+            EnqueueSpeech(ItemKind.Filler, WaitPhrase, delta: false, precomputed, d);
         }
         try { await Task.Delay(Math.Max(0, _settings.NovaTimeoutMs - _settings.WaitPhraseDelayMs), d.Cts.Token).ConfigureAwait(false); }
         catch (OperationCanceledException) { return; }
         if (!d.Answered)
         {
             CancelFillers(d);
-            EnqueueSpeech(ItemKind.Spoken, Phrases.NovaSilent, delta: true, precomputed: null, d);
+            EnqueueSpeech(ItemKind.Spoken, _phrasing.NoReply, delta: true, precomputed: null, d);
         }
     }
 
@@ -477,19 +480,19 @@ internal sealed class PipelineSession
                 case "commentary":
                 {
                     MarkAnswered(d);
-                    var sentences = Oralizer.Oralize(update.Content);
+                    var sentences = Oralizer.Oralize(update.Content, phrasing: _phrasing);
                     if (sentences.Count > 0) EnqueueSpeech(ItemKind.Spoken, sentences, delta: true, precomputed: null, d);
                     break;
                 }
                 case "failed":
                     MarkAnswered(d);
-                    EnqueueSpeech(ItemKind.Spoken, Phrases.Failed, delta: true, precomputed: null, d);
+                    EnqueueSpeech(ItemKind.Spoken, _phrasing.Failed, delta: true, precomputed: null, d);
                     break;
                 case "thinking":
                     if (!d.Answered && !d.ThinkingSpoken && !d.FillerSpoken)
                     {
                         d.ThinkingSpoken = true;
-                        EnqueueSpeech(ItemKind.Filler, Phrases.Thinking, delta: false, precomputed: null, d);
+                        EnqueueSpeech(ItemKind.Filler, _phrasing.Thinking, delta: false, precomputed: null, d);
                     }
                     break;
             }
@@ -539,7 +542,7 @@ internal sealed class PipelineSession
                 { content = _pendingBackendSpeak; _pendingBackendSpeak = null; }
             }
             if (content is null) continue;
-            var sentences = Oralizer.Oralize(content);
+            var sentences = Oralizer.Oralize(content, phrasing: _phrasing);
             if (sentences.Count > 0) EnqueueSpeech(ItemKind.Spoken, sentences, delta: true, precomputed: null);
         }
     }
@@ -737,7 +740,7 @@ internal sealed class PipelineSession
             return Task.CompletedTask;
         }
         // A transient failure: say it when the voice can still speak, so the user does not wait in silence.
-        if (isStt) EnqueueSpeech(ItemKind.Filler, Phrases.NotHeard, delta: false, precomputed: null);
+        if (isStt) EnqueueSpeech(ItemKind.Filler, _phrasing.NotHeard, delta: false, precomputed: null);
         return Task.CompletedTask;
     }
 }

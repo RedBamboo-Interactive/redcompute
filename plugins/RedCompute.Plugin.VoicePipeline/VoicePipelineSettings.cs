@@ -1,5 +1,6 @@
 using System.Text.Json;
 using RedCompute.Core.Configuration;
+using RedCompute.PluginSdk;
 
 namespace RedCompute.Plugin.VoicePipeline;
 
@@ -20,6 +21,8 @@ internal sealed record VoicePipelineSettings
     public bool AllowsTtsProvider(string name) => string.Equals(name, TtsProvider, StringComparison.Ordinal) || TtsProviders.Contains(name, StringComparer.Ordinal);
     /// <summary>Language of the conversation, a code of the STT (<c>fr</c>).</summary>
     public string Language { get; init; } = "fr";
+    public string? ListeningLanguage { get; init; }
+    public string? ReplyLanguage { get; init; }
 
     // Turn detection
     public double VadThresholdDbfs { get; init; } = -45;
@@ -51,14 +54,9 @@ internal sealed record VoicePipelineSettings
     public int SttTimeoutMs { get; init; } = 30_000;
     public int FatalFailureStreak { get; init; } = 3;
 
-    private static readonly Dictionary<string, string> TtsLanguages = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["fr"] = "French", ["en"] = "English", ["zh"] = "Chinese", ["ja"] = "Japanese", ["ko"] = "Korean",
-    };
-
-    /// <summary>The TTS names its languages in English words ("French"); the STT takes a code ("fr").</summary>
-    public string TtsLanguage => TtsLanguages.TryGetValue(Language, out var name) ? name : throw new InvalidOperationException(
-        $"language '{Language}' is not supported by the local TTS");
+    public string SttLanguage => ListeningLanguage ?? Language;
+    public string TtsLanguage => VoiceSessionLanguages.ReplyName(ReplyLanguage ?? Language)
+        ?? throw new InvalidOperationException($"language '{ReplyLanguage ?? Language}' is not supported by the local TTS");
 
     public static VoicePipelineSettings From(ProviderConfig config)
     {
@@ -98,7 +96,9 @@ internal sealed record VoicePipelineSettings
         if (string.IsNullOrWhiteSpace(SttProvider)) return "the setting sttProvider (the speech-to-text provider, named exactly) is missing";
         if (string.IsNullOrWhiteSpace(TtsProvider)) return "the setting ttsProvider (the text-to-speech provider, named exactly) is missing";
         if (UdpPortEnd < UdpPortBegin) return "udpPortEnd is below udpPortBegin";
-        if (!TtsLanguages.ContainsKey(Language)) return $"the language '{Language}' is not supported by the local TTS";
+        if (!VoiceSessionLanguages.CanListen(SttLanguage)) return $"the listening language '{SttLanguage}' is unsupported";
+        if (VoiceSessionLanguages.ReplyName(ReplyLanguage ?? Language) is null)
+            return $"the reply language '{ReplyLanguage ?? Language}' is not supported by the local TTS";
         return null;
     }
 

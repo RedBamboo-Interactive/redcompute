@@ -18,6 +18,8 @@ public sealed record VoiceSessionCreateRequest(
     /// before the provider is asked to create the session; null when it has none to give.
     /// </summary>
     public VoiceCallAuthorization? CallAuthorization { get; init; }
+    public string? ListeningLanguage { get; init; }
+    public string? ReplyLanguage { get; init; }
 }
 
 public sealed record VoiceSessionCreateResult(

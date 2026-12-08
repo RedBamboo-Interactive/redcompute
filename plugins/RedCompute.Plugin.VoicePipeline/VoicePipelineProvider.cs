@@ -60,6 +60,7 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
     public string DefaultVoice => "Serena";
     public string SpeechToTextProvider => VoicePipelineSettings.From(_config).SttProvider;
     public string DefaultSpeechProvider => VoicePipelineSettings.From(_config).TtsProvider;
+    public string? DefaultListeningLanguage => VoicePipelineSettings.From(_config).SttLanguage;
 
     public bool AllowsSpeechProvider(string provider)
         => VoicePipelineSettings.From(_config).AllowsTtsProvider(provider);
@@ -125,7 +126,11 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
         if (request.CallAuthorization is null) throw new InvalidOperationException("voice pipeline: the session carries no call authorization");
         if (string.IsNullOrWhiteSpace(request.OfferSdp) || request.OfferSdp.Length > 256_000)
             throw new ArgumentException("A valid SDP offer is required", nameof(request));
-        var settings = VoicePipelineSettings.From(_config);
+        var settings = VoicePipelineSettings.From(_config) with
+        {
+            ListeningLanguage = request.ListeningLanguage,
+            ReplyLanguage = request.ReplyLanguage,
+        };
         if (settings.Problem() is { } problem) throw new InvalidOperationException($"voice pipeline: {problem}");
         var (ttsProvider, voice) = ParseVoice(request.Voice, settings);
 

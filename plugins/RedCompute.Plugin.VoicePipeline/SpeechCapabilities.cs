@@ -44,7 +44,7 @@ internal sealed class SpeechCapabilities
             Parameters = new Dictionary<string, object?>
             {
                 ["audio_base64"] = Convert.ToBase64String(wav),
-                ["language"] = _settings.Language,
+                ["language"] = _settings.SttLanguage,
                 ["vad_filter"] = true,
             },
         };

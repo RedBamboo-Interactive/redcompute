@@ -40,6 +40,13 @@ public static class VoiceSessionEndpoints
                 : CapabilityPreflight.FindProviderByReference(capability!, requestedProvider);
             if (backend is not IVoiceSessionProvider provider)
                 return Error(503, "provider_not_configured", "No voice-session provider is configured");
+            var listeningLanguage = String(body, "listeningLanguage");
+            var replyLanguage = String(body, "replyLanguage");
+            if ((listeningLanguage is not null && (provider is not IVoicePipelineOptions
+                    || !VoiceSessionLanguages.CanListen(listeningLanguage)))
+                || (replyLanguage is not null && VoiceSessionLanguages.ReplyName(replyLanguage) is null))
+                return Error(422, "unsupported_voice_language", "Select a language supported by this call provider");
+
             var voice = String(body, "voice");
             if (String(body, "speechProvider") is { } speechProvider)
             {
@@ -65,7 +72,7 @@ public static class VoiceSessionEndpoints
                 var admission = await coordinator.CreateAsync(provider, new(
                     offerSdp!, String(body, "model") ?? provider.DefaultModel,
                     voice ?? provider.DefaultVoice, instructions!, discussionId!, aiSessionId!, provenance,
-                    History(body), callbackAccessToken),
+                    History(body), callbackAccessToken, listeningLanguage, replyLanguage),
                     ctx.RequestAborted);
                 return Results.Json(new
                 {

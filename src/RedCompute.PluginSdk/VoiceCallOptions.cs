@@ -11,6 +11,7 @@ public interface IVoicePipelineOptions
 {
     string SpeechToTextProvider { get; }
     string DefaultSpeechProvider { get; }
+    string? DefaultListeningLanguage => null;
     bool AllowsSpeechProvider(string provider);
     Task SetNextVoiceAsync(string providerSessionId, string voice, CancellationToken ct);
 }

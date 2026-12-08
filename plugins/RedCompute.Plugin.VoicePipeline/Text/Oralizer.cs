@@ -43,9 +43,10 @@ internal static class Oralizer
         "M", "Mme", "Mlle", "Mr", "Me", "Dr", "Pr", "St", "Ste", "cf", "vs", "fig", "art", "p", "pp", "n", "no", "tel", "réf", "ref", "av", "apr",
     };
 
-    public static IReadOnlyList<string> Oralize(string? markdown, OralizerOptions? options = null)
+    public static IReadOnlyList<string> Oralize(string? markdown, OralizerOptions? options = null, VoicePhrasing? phrasing = null)
     {
         options ??= new();
+        phrasing ??= VoicePhrasing.French;
         if (string.IsNullOrWhiteSpace(markdown)) return [];
         bool truncated = TruncationMarker.IsMatch(markdown);
         var text = TruncationMarker.Replace(markdown, "").TrimEnd();
@@ -53,7 +54,7 @@ internal static class Oralizer
         var units = new List<string>();
         bool code = false, table = false;
         void Mention(ref bool seen, string phrase) { if (!seen) { seen = true; units.Add(phrase); } }
-        Walk(Markdown.Parse(text, Pipeline), units, ref code, ref table, Mention);
+        Walk(Markdown.Parse(text, Pipeline), units, ref code, ref table, Mention, phrasing);
 
         var sentences = new List<string>();
         foreach (var unit in units) sentences.AddRange(Segment(unit, options));
@@ -70,44 +71,44 @@ internal static class Oralizer
             taken++;
         }
         bool cut = taken < sentences.Count;
-        if (spoken.Count == 0) return [Phrases.RepliedInChat];
-        if (cut || truncated) spoken.Add(Phrases.SeeChat);
+        if (spoken.Count == 0) return [phrasing.RepliedInChat];
+        if (cut || truncated) spoken.Add(phrasing.SeeChat);
         return spoken;
     }
 
     private delegate void MentionFn(ref bool seen, string phrase);
 
-    private static void Walk(ContainerBlock container, List<string> units, ref bool code, ref bool table, MentionFn mention)
+    private static void Walk(ContainerBlock container, List<string> units, ref bool code, ref bool table, MentionFn mention, VoicePhrasing phrasing)
     {
         foreach (var block in container)
         {
             switch (block)
             {
                 case Table:
-                    mention(ref table, Phrases.TableInChat);
+                    mention(ref table, phrasing.TableInChat);
                     break;
                 case CodeBlock: // fenced or indented
-                    mention(ref code, Phrases.CodeInChat);
+                    mention(ref code, phrasing.CodeInChat);
                     break;
                 case HtmlBlock or ThematicBreakBlock or LinkReferenceDefinitionGroup or LinkReferenceDefinition:
                     break;
                 case HeadingBlock heading:
-                    AddUnit(units, heading.Inline);
+                    AddUnit(units, heading.Inline, phrasing);
                     break;
                 case LeafBlock leaf:
-                    AddUnit(units, leaf.Inline);
+                    AddUnit(units, leaf.Inline, phrasing);
                     break;
                 case ContainerBlock inner:
-                    Walk(inner, units, ref code, ref table, mention);
+                    Walk(inner, units, ref code, ref table, mention, phrasing);
                     break;
             }
         }
     }
 
-    private static void AddUnit(List<string> units, ContainerInline? inline)
+    private static void AddUnit(List<string> units, ContainerInline? inline, VoicePhrasing phrasing)
     {
         if (inline is null) return;
-        var text = Clean(RenderInline(inline));
+        var text = Clean(RenderInline(inline, phrasing), phrasing);
         if (text.Length == 0) return;
         char last = text[^1];
         if (last is ':' or ';' or ',') text = text[..^1].TrimEnd() + ".";
@@ -115,7 +116,7 @@ internal static class Oralizer
         units.Add(text);
     }
 
-    private static string RenderInline(ContainerInline? container)
+    private static string RenderInline(ContainerInline? container, VoicePhrasing phrasing)
     {
         if (container is null) return "";
         var sb = new StringBuilder();
@@ -128,16 +129,16 @@ internal static class Oralizer
                     break;
                 case CodeInline inlineCode:
                     sb.Append(inlineCode.Content.Length <= 30 && !inlineCode.Content.Contains('\n')
-                        ? inlineCode.Content : Phrases.InlineCode);
+                        ? inlineCode.Content : phrasing.InlineCode);
                     break;
                 case AutolinkInline:
-                    sb.Append(Phrases.Link);
+                    sb.Append(phrasing.Link);
                     break;
                 case LinkInline link:
                 {
-                    var label = Clean(RenderInline(link));
-                    if (link.IsImage) sb.Append(label.Length > 0 ? label : Phrases.Image);
-                    else if (link.IsAutoLink || label.Length == 0 || Url.IsMatch(label)) sb.Append(Phrases.Link);
+                    var label = Clean(RenderInline(link, phrasing), phrasing);
+                    if (link.IsImage) sb.Append(label.Length > 0 ? label : phrasing.Image);
+                    else if (link.IsAutoLink || label.Length == 0 || Url.IsMatch(label)) sb.Append(phrasing.Link);
                     else sb.Append(label);
                     break;
                 }
@@ -150,16 +151,16 @@ internal static class Oralizer
                     sb.Append(entity.Transcoded.ToString());
                     break;
                 case ContainerInline nested: // emphasis, task list items and the like
-                    sb.Append(RenderInline(nested));
+                    sb.Append(RenderInline(nested, phrasing));
                     break;
             }
         }
         return sb.ToString();
     }
 
-    private static string Clean(string text)
+    private static string Clean(string text, VoicePhrasing phrasing)
     {
-        text = Url.Replace(text, Phrases.Link);
+        text = Url.Replace(text, phrasing.Link);
         text = text.Replace("→", ", ").Replace("⇒", ", ").Replace("➜", ", ");
         var sb = new StringBuilder(text.Length);
         foreach (var rune in text.EnumerateRunes())

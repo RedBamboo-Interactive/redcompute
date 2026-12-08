@@ -35,7 +35,9 @@ public sealed record VoiceSessionStart(
     string AiSessionId,
     JobProvenance Provenance,
     IReadOnlyList<VoiceHistoryMessage>? InitialHistory = null,
-    string? CallbackAccessToken = null);
+    string? CallbackAccessToken = null,
+    string? ListeningLanguage = null,
+    string? ReplyLanguage = null);
 
 public enum VoiceBackendUpdateOutcome
 {
@@ -201,7 +203,11 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
             var created = await provider.CreateVoiceSessionAsync(new(
                 id, request.OfferSdp, request.Model, request.Voice,
                 request.Instructions, request.Provenance, request.InitialHistory)
-                { CallAuthorization = state.CallAuthorization },
+                {
+                    CallAuthorization = state.CallAuthorization,
+                    ListeningLanguage = request.ListeningLanguage,
+                    ReplyLanguage = request.ReplyLanguage,
+                },
                 evt => HandleProviderEventAsync(state, evt), ct);
             state.ProviderSessionId = created.ProviderSessionId;
             _ = DetachedWork.Start(() => WatchSessionLifetimeAsync(state));

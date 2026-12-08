@@ -5,7 +5,7 @@ namespace RedCompute.App.Services;
 
 internal sealed record VoiceSpeechChoice(string Id, string Name, string? UnavailableReason, string? DefaultVoice);
 internal sealed record VoiceProviderChoice(string Id, string Name, string? UnavailableReason, string DefaultVoice,
-    string? DefaultSpeechProvider, VoiceSpeechChoice[]? SpeechProviders);
+    string? DefaultSpeechProvider, VoiceSpeechChoice[]? SpeechProviders, string? DefaultListeningLanguage = null);
 internal sealed record VoiceCallChoices(string? DefaultProvider, VoiceProviderChoice[] Providers);
 internal sealed record VoiceSpeechRoute(string Reference, IBackendProvider Backend);
 
@@ -47,7 +47,7 @@ internal static class VoiceCallOptions
                         ? provider.DefaultVoice : null));
                 }
             }
-            choices.Add(new(provider.VoiceProviderId, backend.Name, reason, provider.DefaultVoice, defaultSpeech, [.. speech]));
+            choices.Add(new(provider.VoiceProviderId, backend.Name, reason, provider.DefaultVoice, defaultSpeech, [.. speech], pipeline.DefaultListeningLanguage));
         }
         return new((voiceEntry.ActiveProvider as IVoiceSessionProvider)?.VoiceProviderId, [.. choices]);
     }
