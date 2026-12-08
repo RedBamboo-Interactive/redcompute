@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 using RedCompute.Core.Providers;
 using RedCompute.Plugin.VoicePipeline;
 using RedCompute.Plugin.VoicePipeline.Text;
@@ -34,7 +35,11 @@ public sealed class VoicePipelineProviderTests
         Assert.All(ids, e => Assert.False(string.IsNullOrEmpty(e)));
         Assert.Equal(ids.Length, ids.Distinct().Count());
         // The browser reads the same events on the data channel, in the GPT-Live shapes.
-        Assert.Contains(peer.Sent, s => s.Contains("\"type\":\"session.input_transcript.delta\"") && s.Contains("Bonjour Nova"));
+        var input = Assert.Single(peer.Sent.Select(json => JsonSerializer.Deserialize<JsonElement>(json)),
+            e => e.GetProperty("type").GetString() == "session.input_transcript.delta");
+        Assert.Equal("Bonjour Nova", input.GetProperty("delta").GetString());
+        Assert.Equal(delegation.DelegationId, input.GetProperty("caption_id").GetString());
+        Assert.True(input.GetProperty("caption_final").GetBoolean());
         Assert.Contains(peer.Sent, s => s.Contains("\"type\":\"session.delegation.created\"") && s.Contains($"\"delegation\":{{\"id\":\"{delegation.DelegationId}\"}}"));
 
         // STT: the named provider, French, a WAV of the turn.
@@ -54,16 +59,25 @@ public sealed class VoicePipelineProviderTests
         peer.Say();
         var d = (await log.WaitForType("session.delegation.created")).DelegationId!;
 
-        await provider.SendDelegationUpdateAsync(id, d, Update("c1", "commentary", "Première partie. Deuxième phrase."), default);
+        const string first = "Première partie de la réponse pour Nova.";
+        const string second = "Deuxième phrase prononcée sans interruption.";
+        await provider.SendDelegationUpdateAsync(id, d, Update("c1", "commentary", $"{first} {second}"), default);
         await provider.SendDelegationUpdateAsync(id, d, Update("c2", "commentary", "Autre commentaire."), default);
         await provider.SendDelegationUpdateAsync(id, d, Update("c3", "commentary", "Troisième."), default);
 
         await log.WaitAsync(e => e.Type == "session.output_transcript.delta" && e.Delta == "Troisième. ");
         Assert.Equal(["c1", "c2", "c3"], log.Of("session.delegation.update.accepted").Select(e => e.ClientEventId));
-        Assert.Equal("Première partie. Deuxième phrase. Autre commentaire. Troisième. ",
+        Assert.Equal($"{first} {second} Autre commentaire. Troisième. ",
             string.Concat(log.Of("session.output_transcript.delta").Select(e => e.Delta)));
-        // Warm-up phrase first (audio only), then the three replies, one TTS call each, the provider named explicitly.
-        Assert.Equal([Phrases.Wait, "Première partie. Deuxième phrase.", "Autre commentaire.", "Troisième."], calls.SpokenTexts);
+        var browserCaptions = peer.Sent.Select(json => JsonSerializer.Deserialize<JsonElement>(json))
+            .Where(e => e.GetProperty("type").GetString() == "session.output_transcript.delta").ToArray();
+        Assert.Equal(4, browserCaptions.Length);
+        Assert.Equal(browserCaptions[0].GetProperty("caption_id").GetString(), browserCaptions[1].GetProperty("caption_id").GetString());
+        Assert.False(browserCaptions[0].TryGetProperty("caption_final", out _));
+        Assert.True(browserCaptions[1].GetProperty("caption_final").GetBoolean());
+        Assert.NotEqual(browserCaptions[1].GetProperty("caption_id").GetString(), browserCaptions[2].GetProperty("caption_id").GetString());
+        // The warm-up is audio-only. The first reply uses two TTS calls and one caption group.
+        Assert.Equal([Phrases.Wait, first, second, "Autre commentaire.", "Troisième."], calls.SpokenTexts);
         Assert.All(calls.TtsCalls, c =>
         {
             Assert.Equal("tts-test", c.ProviderName);
@@ -316,6 +330,11 @@ public sealed class VoicePipelineProviderTests
         Assert.True(await UntilAsync(() => provider.MetricsOf(id)!.Interrupts == 1), "the voice was cut");
         Assert.True(await UntilAsync(() => peer.Playback.QueuedSamples == 0));
         Assert.Equal(d, (await log.WaitForType("session.delegation.cancelled")).DelegationId);
+        var cut = Assert.Single(peer.Sent.Select(json => JsonSerializer.Deserialize<JsonElement>(json)),
+            e => e.GetProperty("type").GetString() == "session.output_transcript.ended"
+                && e.GetProperty("caption_reason").GetString() == "barge_in");
+        Assert.Equal(d, cut.GetProperty("delegation_id").GetString());
+        Assert.StartsWith("output_", cut.GetProperty("caption_id").GetString());
         const string late = "Cette réponse est arrivée trop tard.";
         await provider.SendDelegationUpdateAsync(id, d, Update("late", "commentary", late), default);
         Assert.True(await UntilAsync(() => provider.MetricsOf(id)!.StaleUpdatesIgnored == 1));
