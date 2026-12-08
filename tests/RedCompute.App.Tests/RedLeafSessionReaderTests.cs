@@ -191,7 +191,8 @@ public sealed class RedLeafSessionReaderTests
         Assert.Equal("image/png", image.PayloadRef?.ContentType);
         Assert.Equal("binary", image.PayloadRef?.Encoding);
 
-        using var payload = await reader.OpenPayloadAsync("entity-image", 43, null, CancellationToken.None);
+        using var payload = await reader.OpenPayloadAsync(
+            ImagePayloadHandler.EntityId, "session-image", "codex", 43, null, CancellationToken.None);
         Assert.Equal("image/png", payload.Content.Headers.ContentType?.MediaType);
         Assert.Equal(ImagePayloadHandler.Bytes, await payload.Content.ReadAsByteArrayAsync());
     }
@@ -293,6 +294,7 @@ public sealed class RedLeafSessionReaderTests
 
     private sealed class ImagePayloadHandler : HttpMessageHandler
     {
+        public const string EntityId = "9d7981a0-fd5a-454b-aaf8-a0e3c4f97858";
         public static readonly byte[] Bytes = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -312,7 +314,7 @@ public sealed class RedLeafSessionReaderTests
                     {
                         new
                         {
-                            id = "entity-image",
+                            id = EntityId,
                             name = "Generated image",
                             data = JsonSerializer.Serialize(new
                             {

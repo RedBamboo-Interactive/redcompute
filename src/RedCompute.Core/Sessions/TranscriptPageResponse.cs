@@ -13,6 +13,8 @@ public sealed class TranscriptPageResponse
 
 public sealed class TranscriptPageMetadata
 {
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? Projection { get; init; }
     public required string Epoch { get; init; }
     public required string Direction { get; init; }
     public string? OldestCursor { get; init; }

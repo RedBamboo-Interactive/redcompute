@@ -891,33 +891,28 @@ public static partial class UnifiedSessionEndpoints
             .WithParam("tail", "integer", description: "Legacy bounded newest-record read. Use transcript-page for complete keyset pagination; the backing stream clamps this compatibility read to 1000 records. "
                 + "0 is the info-only read: messages is empty and transcript is absent, every other field is the same.", location: ParamLocation.Query);
 
-        endpoints.MapGet("/ai-session/sessions/{id}/transcript-page",
-            "Read one canonical durable transcript page without splitting a messageUid boundary",
+        MapTranscriptPage(compact: false);
+        MapTranscriptPage(compact: true);
+        void MapTranscriptPage(bool compact) => endpoints.MapGet(
+            compact ? "/ai-session/sessions/{id}/transcript-page/compact" : "/ai-session/sessions/{id}/transcript-page",
+            compact ? "Read a compact-v1 durable transcript page with on-demand tool details"
+                : "Read one canonical durable transcript page without splitting a messageUid boundary",
             async (HttpContext ctx, string id) =>
         {
-            var before = ctx.Request.Query["before"].FirstOrDefault();
-            var after = ctx.Request.Query["after"].FirstOrDefault();
-            if (!string.IsNullOrWhiteSpace(before) && !string.IsNullOrWhiteSpace(after))
-                return Error(400, "invalid_pagination", "before and after are mutually exclusive");
-
-            var limit = RedLeafSessionReader.MaxTranscriptPageLimit;
-            var requestedLimit = ctx.Request.Query["limit"].FirstOrDefault();
-            if (!string.IsNullOrWhiteSpace(requestedLimit))
-            {
-                if (!int.TryParse(requestedLimit, out limit))
-                    return Error(400, "invalid_pagination", "limit must be an integer");
-                limit = Math.Clamp(limit, 1, RedLeafSessionReader.MaxTranscriptPageLimit);
-            }
-
+            using var timeout = compact ? CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted) : null;
+            timeout?.CancelAfter(TimeSpan.FromSeconds(30));
+            var ct = timeout?.Token ?? ctx.RequestAborted;
             UnifiedSessionInfo? info;
             string? entityId;
             try
             {
-                (info, entityId) = await _redLeafReader!.GetSessionInfoAsync(id);
+                (info, entityId) = await _redLeafReader!.GetSessionInfoAsync(id, ct);
             }
             catch (Exception ex) when (!ctx.RequestAborted.IsCancellationRequested)
             {
-                return Error(503, "redleaf_unavailable", $"RedLeaf is required for session reads: {ex.Message}");
+                return Error(503, "redleaf_unavailable", compact
+                    ? "RedLeaf compact session metadata is unavailable"
+                    : $"RedLeaf is required for session reads: {ex.Message}");
             }
 
             if (info == null || entityId == null)
@@ -928,7 +923,18 @@ public static partial class UnifiedSessionEndpoints
             if (!CanReadSession(ctx, info))
                 return ComputeResourceAccess.SessionDenied(info);
 
-            var epoch = _redLeafReader!.CurrentEpoch(info.Provider, info.Id);
+            var before = ctx.Request.Query["before"].FirstOrDefault();
+            var after = ctx.Request.Query["after"].FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(before) && !string.IsNullOrWhiteSpace(after))
+                return Error(400, "invalid_pagination", "before and after are mutually exclusive");
+
+            var limit = RedLeafSessionReader.MaxTranscriptPageLimit;
+            var requestedLimit = ctx.Request.Query["limit"].FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(requestedLimit) && !int.TryParse(requestedLimit, out limit))
+                return Error(400, "invalid_pagination", "limit must be an integer");
+
+            var transcriptProvider = compact ? info.TranscriptProvider ?? info.Provider : info.Provider;
+            var epoch = _redLeafReader!.CurrentEpoch(transcriptProvider, info.Id);
             TranscriptPageCursor? cursor = null;
             var direction = "newest";
             try
@@ -937,13 +943,13 @@ public static partial class UnifiedSessionEndpoints
                 {
                     direction = "before";
                     cursor = TranscriptPageCursorCodec.Decode(
-                        before, info.Id, epoch, TranscriptPageCursorEdge.Oldest);
+                        before, info.Id, epoch, TranscriptPageCursorEdge.Oldest, compact);
                 }
                 else if (!string.IsNullOrWhiteSpace(after))
                 {
                     direction = "after";
                     cursor = TranscriptPageCursorCodec.Decode(
-                        after, info.Id, epoch, TranscriptPageCursorEdge.Newest);
+                        after, info.Id, epoch, TranscriptPageCursorEdge.Newest, compact);
                 }
             }
             catch (TranscriptPageCursorException ex)
@@ -955,15 +961,31 @@ public static partial class UnifiedSessionEndpoints
             }
 
             TranscriptPageReadResult page;
+            UnifiedSessionInfo? session = null;
             try
             {
-                page = await _redLeafReader.GetTranscriptPageAsync(
-                    entityId,
-                    info.Id,
-                    limit,
-                    beforeRecordId: direction == "before" ? cursor?.RecordId : null,
-                    afterRecordId: direction == "after" ? cursor?.RecordId : null,
-                    ctx.RequestAborted);
+                var beforeId = direction == "before" ? cursor?.RecordId : null;
+                var afterId = direction == "after" ? cursor?.RecordId : null;
+                if (compact)
+                {
+                    session = WithLiveCapabilities(info);
+                    var messageBudget = RedLeafSessionReader.MaxCompactPageBytes - RedLeafSessionReader.CompactEnvelopeReserve
+                        - JsonSerializer.SerializeToUtf8Bytes(session, RedLeafSessionReader.CompactJson).Length;
+                    var largestCursor = TranscriptPageCursorCodec.Encode(
+                        new(info.Id, epoch, long.MaxValue, TranscriptPageCursorEdge.Newest), compact: true);
+                    if (messageBudget <= 0 || largestCursor.Length > TranscriptPageCursorCodec.MaxEncodedLength)
+                        return Error(413, "transcript_page_too_large", "Session metadata exceeds the compact page budget");
+                    page = await _redLeafReader.GetCompactTranscriptPageAsync(entityId, info.Id, transcriptProvider,
+                        epoch, limit, beforeId, afterId, messageBudget, ct);
+                }
+                else
+                {
+                    page = await _redLeafReader.GetTranscriptPageAsync(entityId, info.Id, limit, beforeId, afterId, ct);
+                }
+            }
+            catch (TranscriptEpochChangedException ex)
+            {
+                return Error(409, "transcript_cursor_stale", ex.Message);
             }
             catch (TranscriptPageTooLargeException ex)
             {
@@ -973,29 +995,36 @@ public static partial class UnifiedSessionEndpoints
                     null);
                 return Error(413, "transcript_message_too_large", ex.Message);
             }
+            catch (HttpRequestException ex) when (compact && ex.StatusCode == System.Net.HttpStatusCode.RequestEntityTooLarge)
+            {
+                return Error(413, "transcript_message_too_large", "One logical transcript message exceeds the safe page response budget");
+            }
             catch (Exception ex) when (!ctx.RequestAborted.IsCancellationRequested)
             {
-                return Error(503, "redleaf_unavailable", $"RedLeaf is required for session reads: {ex.Message}");
+                return Error(503, "redleaf_unavailable", compact
+                    ? "RedLeaf compact transcript is unavailable"
+                    : $"RedLeaf is required for session reads: {ex.Message}");
             }
 
-            var visible = _redLeafReader.ProjectEpoch(info.Provider, info.Id, page.Messages);
+            var visible = compact ? page.Messages : _redLeafReader.ProjectEpoch(info.Provider, info.Id, page.Messages);
             // The range describes these records and nothing else: the shared pager verifies it.
             var (fromSequence, throughSequence) = TranscriptPageSequenceRange(visible, epoch);
             var response = new TranscriptPageResponse
             {
-                Session = WithLiveCapabilities(info),
+                Session = session ?? WithLiveCapabilities(info),
                 Messages = visible,
                 Page = new TranscriptPageMetadata
                 {
                     Epoch = epoch,
+                    Projection = compact ? TranscriptPageCursorCodec.CompactProjection : null,
                     Direction = direction,
                     OldestCursor = page.OldestRecordId is { } oldestId
                         ? TranscriptPageCursorCodec.Encode(new TranscriptPageCursor(
-                            info.Id, epoch, oldestId, TranscriptPageCursorEdge.Oldest))
+                            info.Id, epoch, oldestId, TranscriptPageCursorEdge.Oldest), compact)
                         : null,
                     NewestCursor = page.NewestRecordId is { } newestId
                         ? TranscriptPageCursorCodec.Encode(new TranscriptPageCursor(
-                            info.Id, epoch, newestId, TranscriptPageCursorEdge.Newest))
+                            info.Id, epoch, newestId, TranscriptPageCursorEdge.Newest), compact)
                         : null,
                     HasEarlier = page.HasEarlier,
                     HasLater = page.HasLater,
@@ -1004,7 +1033,7 @@ public static partial class UnifiedSessionEndpoints
                     BoundaryComplete = true,
                 },
             };
-            return Results.Json(response);
+            return Results.Json(response, compact ? RedLeafSessionReader.CompactJson : null);
         })
             .WithParam("id", "string", required: true, location: ParamLocation.Path, description: "Session id")
             .WithParam("limit", "integer", description: "Soft mapped-message target, clamped to 1..500; a complete boundary UID may expand the response", defaultValue: 500, location: ParamLocation.Query)
@@ -1405,9 +1434,9 @@ public static partial class UnifiedSessionEndpoints
             string? entityId;
             try
             {
-                (info, entityId) = await _redLeafReader!.GetSessionInfoAsync(id);
+                (info, entityId) = await _redLeafReader!.GetSessionInfoAsync(id, ctx.RequestAborted);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!ctx.RequestAborted.IsCancellationRequested)
             {
                 return Error(503, "redleaf_unavailable", $"RedLeaf is required for payload reads: {ex.Message}");
             }
@@ -1415,7 +1444,6 @@ public static partial class UnifiedSessionEndpoints
             if (info == null || entityId == null)
                 return Error(404, "not_found", $"Session '{id}' not found");
 
-            var userId = ResolveUserId(ctx);
             if (!CanReadSession(ctx, info))
                 return ComputeResourceAccess.SessionDenied(info);
 
@@ -1423,13 +1451,18 @@ public static partial class UnifiedSessionEndpoints
             try
             {
                 upstream = await _redLeafReader.OpenPayloadAsync(
-                    entityId, recordId, ctx.Request.Headers.Range.ToString(), ctx.RequestAborted);
+                    entityId, info.Id, info.TranscriptProvider ?? info.Provider, recordId,
+                    ctx.Request.Headers.Range.ToString(), ctx.RequestAborted);
             }
             catch (KeyNotFoundException ex)
             {
                 return Error(404, "not_found", ex.Message);
             }
-            catch (Exception ex)
+            catch (TranscriptEpochChangedException ex)
+            {
+                return Error(409, "transcript_cursor_stale", ex.Message);
+            }
+            catch (Exception ex) when (!ctx.RequestAborted.IsCancellationRequested)
             {
                 return Error(503, "redleaf_unavailable", $"Could not read transcript payload: {ex.Message}");
             }
@@ -1459,6 +1492,8 @@ public static partial class UnifiedSessionEndpoints
             .WithParam("id", "string", required: true, location: ParamLocation.Path, description: "Session id")
             .WithParam("recordId", "integer", required: true, location: ParamLocation.Path, description: "Payload-backed transcript record id")
             .WithParam("download", "boolean", description: "Force a full-output download", defaultValue: false);
+
+        MapTranscriptFieldEndpoints(endpoints, CanReadSession);
 
         endpoints.MapGet("/ai-session/sessions/by-job/{jobId:guid}",
             "Get the session associated with a job ID", async (HttpContext ctx, Guid jobId) =>
@@ -4160,6 +4195,9 @@ public static partial class UnifiedSessionEndpoints
                         eventType = new { type = "string", description = "text, thinking, tool_use, tool_result, status, error, image, or task (a background task's start/terminal state; toolInput holds it)" },
                         messageUid = new { type = new[] { "string", "null" }, description = "Logical turn. Background children keep the launching turn's uid." },
                         parentToolUseId = new { type = new[] { "string", "null" }, description = "Launching tool call of the background work this record belongs to; null for the main loop" },
+                        toolInputRef = new { type = "object", description = "Optional compact-v1 reference to the record's arguments field" },
+                        toolResultRef = new { type = "object", description = "Optional compact-v1 reference to a legacy inline result field" },
+                        toolActivity = new { type = "object", description = "Optional bounded compact-v1 tool metadata" },
                         turnOrigin = new
                         {
                             type = new[] { "object", "null" },
@@ -4180,6 +4218,7 @@ public static partial class UnifiedSessionEndpoints
                 properties = new
                 {
                     epoch = new { type = "string" },
+                    projection = new { type = "string", @enum = new[] { "compact-v1" }, description = "Present on the compact transcript route" },
                     direction = new { type = "string", @enum = new[] { "newest", "before", "after" } },
                     oldestCursor = new { type = new[] { "string", "null" } },
                     newestCursor = new { type = new[] { "string", "null" } },

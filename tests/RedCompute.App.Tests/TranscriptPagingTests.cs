@@ -9,7 +9,8 @@ using Xunit;
 
 namespace RedCompute.App.Tests;
 
-public sealed class TranscriptPagingTests
+[Collection("Unified session endpoint mapping")]
+public sealed partial class TranscriptPagingTests
 {
     [Fact]
     public async Task CanonicalPagedReaderRejectsAnIncompleteCheckpointBeforeReadingRecords()
@@ -481,7 +482,8 @@ public sealed class TranscriptPagingTests
     private const string SessionId = "session-1";
     private const string EntityId = "1910ac53-d68a-4ccc-883d-0541c0091d9b";
 
-    private static RedLeafSessionReader CreateReader(HttpMessageHandler handler, TranscriptCheckpointCoordinator? checkpoints = null)
+    private static RedLeafSessionReader CreateReader(HttpMessageHandler handler, TranscriptCheckpointCoordinator? checkpoints = null,
+        ITranscriptSequenceStore? sequences = null)
     {
         var config = new RedComputeConfig { RedLeafUrl = "http://redleaf" };
         var log = new Action<string, Guid?>((_, _) => { });
@@ -496,7 +498,7 @@ public sealed class TranscriptPagingTests
             TimeSpan.FromMilliseconds(2));
         return new RedLeafSessionReader(
             new HttpClient(handler) { BaseAddress = new Uri("http://redleaf/") },
-            quality) { Checkpoints = checkpoints };
+            quality) { Checkpoints = checkpoints, Sequences = sequences };
     }
 
     private static TestRecord Record(int id, string uid) => new(id, uid, $"record-{id}");
@@ -526,18 +528,52 @@ public sealed class TranscriptPagingTests
         string? ToolName = null,
         string? ToolInput = null,
         string? ToolResult = null,
-        string? Phase = null);
+        string? Phase = null,
+        bool PayloadAvailable = true,
+        string? Provider = null,
+        object? Activity = null);
 
     private sealed class PagingHandler(IEnumerable<TestRecord> source) : HttpMessageHandler
     {
         private readonly IReadOnlyList<TestRecord> _records = source.OrderBy(record => record.Id).ToArray();
         public List<int> StreamRequestLimits { get; } = [];
+        public int RawRequests { get; private set; }
+        public int CompactRequests { get; private set; }
+        public long LargestCompactBatchBytes { get; private set; }
+        public int CompactBatchLimit { get; init; } = int.MaxValue;
+        public bool Confidential { get; init; }
+        public string OwnerAgentId { get; set; } = "worker-entity";
+        public Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? Detail { get; init; }
+        public Func<HttpResponseMessage>? CompactResponse { get; init; }
 
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
-            var query = ParseQuery(request.RequestUri!);
+            var uri = request.RequestUri!;
+            var path = uri.AbsolutePath;
+            if (path == "/api/entities" || path == $"/api/entities/{EntityId}")
+            {
+                var entity = new
+                {
+                    id = EntityId,
+                    name = "Synthetic poster fixture",
+                    data = JsonSerializer.Serialize(new
+                    {
+                        session_id = SessionId, provider = "opencode", status = "Idle", user_id = "owner",
+                        confidential = Confidential, owner_agent_id = OwnerAgentId,
+                    }),
+                };
+                return Task.FromResult(path == "/api/entities" ? Json(new { items = new[] { entity } }) : Json(entity));
+            }
+            if (Detail is not null && (path.Contains("/fields/") || path.EndsWith("/payload", StringComparison.Ordinal)))
+                return Detail(request, cancellationToken);
+            var compact = path == "/api/streams/session-messages/records/compact";
+            Assert.True(compact || path == "/api/streams/session-messages/records");
+            if (compact && CompactResponse is not null)
+                return Task.FromResult(CompactResponse());
+            var query = ParseQuery(uri);
+            Assert.Equal(EntityId, query["entity_id"]);
             var limit = Math.Min(int.Parse(query["limit"]), 1000);
             StreamRequestLimits.Add(limit);
             IEnumerable<TestRecord> selected = _records;
@@ -549,21 +585,37 @@ public sealed class TranscriptPagingTests
                 ? selected.OrderBy(record => record.Id)
                 : selected.OrderByDescending(record => record.Id);
 
-            var body = new
+            if (compact) CompactRequests++;
+            else RawRequests++;
+            var actualLimit = compact ? Math.Min(limit, CompactBatchLimit) : limit;
+            var rows = selected.Take(actualLimit + 1).ToArray();
+            var items = rows.Take(actualLimit).Select(record =>
             {
-                items = selected.Take(limit).Select(record => new
+                var ordinary = record.EventType is "tool_use" or "tool_result" && record.ToolName != "AskUserQuestion";
+                return new
                 {
                     id = record.Id,
+                    entityId = EntityId,
+                    stream = "session-messages",
                     createdAt = DateTimeOffset.UnixEpoch.AddDays(1).AddSeconds(record.Id).ToString("O"),
                     data = JsonSerializer.Serialize(new
                     {
                         session_id = SessionId,
+                        provider = record.Provider,
                         role = record.Role,
                         event_type = record.EventType,
-                        content = record.Content,
+                        content = compact && ordinary ? null : record.Content,
                         tool_name = record.ToolName,
-                        tool_input = record.ToolInput,
-                        tool_result = record.ToolResult,
+                        tool_input = compact && ordinary ? null : record.ToolInput,
+                        tool_result = compact && ordinary ? null : record.ToolResult,
+                        tool_input_present = compact && record.ToolInput is not null,
+                        tool_result_present = compact && (record.ToolResult is not null
+                            || (record.EventType == "tool_result" && (record.Content is not null
+                                || (record.HasPayload && record.PayloadAvailable)))),
+                        tool_activity = compact && ordinary
+                            ? record.Activity ?? (record.Id == 3
+                                ? new { category = "mutating", target = new { path = "poster-fragment-0.b64" } } : null)
+                            : null,
                         message_id = record.MessageId,
                         message_uid = record.MessageUid,
                         phase = record.Phase,
@@ -574,16 +626,21 @@ public sealed class TranscriptPagingTests
                     payload = record.HasPayload
                         ? (object)new
                         {
-                            available = true,
+                            available = record.PayloadAvailable,
                             length = 1,
                             contentType = "text/plain",
                             encoding = "utf-8",
                             sha256 = "fixture",
                         }
                         : null,
-                }),
-            };
-            return Task.FromResult(Json(body));
+                };
+            }).ToArray();
+            var response = compact
+                ? Json(new { items, count = items.Length, hasMore = rows.Length > actualLimit, projectionVersion = 1 })
+                : Json(new { items });
+            if (compact)
+                LargestCompactBatchBytes = Math.Max(LargestCompactBatchBytes, response.Content.Headers.ContentLength!.Value);
+            return Task.FromResult(response);
         }
     }
 

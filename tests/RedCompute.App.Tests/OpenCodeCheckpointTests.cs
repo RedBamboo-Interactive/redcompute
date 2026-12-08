@@ -244,7 +244,7 @@ public sealed class OpenCodeCheckpointTests
             if (message.EventType == "tool_result" && fail) { fail = false; throw new IOException("interrupted append"); }
             persisted.Add((message.EventType, stamp.Sequence));
             return message.EventType == "tool_result" ? new TranscriptPayloadRef { RecordId = 12 } : null;
-        }, (_, _, e) => live.Add(e));
+        }, (_, _, e, _) => live.Add(e));
         var batch = FirstStep().SelectMany(Records).ToArray();
         Assert.Throws<IOException>(() => publisher.Publish(batch));
         Assert.Empty(live);
@@ -263,7 +263,7 @@ public sealed class OpenCodeCheckpointTests
         var persisted = new List<AiMessageSnapshot>(); var events = new List<UnifiedStreamEvent>();
         var publisher = new CompletedTranscriptPublisher(gate, sequences, (m, _) =>
         { persisted.Add(m); return m.EventType == "tool_result" ? new TranscriptPayloadRef { RecordId = 3 } : null; },
-        (_, _, e) => { Assert.Equal(4, persisted.Count); events.Add(e); });
+        (_, _, e, _) => { Assert.Equal(4, persisted.Count); events.Add(e); });
         var batch = FirstStep().SelectMany(Records).Append(Snapshot(Text("final", "native-2", "answer", true), "text")).ToArray();
         publisher.Publish(batch); publisher.Publish(batch);
         Assert.Equal(4, persisted.Count); Assert.Single(events); Assert.Equal(3, events[0].Sequence);

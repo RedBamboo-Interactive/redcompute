@@ -91,7 +91,7 @@ public sealed class TranscriptMirrorOrderTests
         var second = Record(2, "event-two", "second", "assistant");
         var page = new RemoteSessionEventPage(0, 2, false, [first, second]);
         var sequences = new TranscriptSequenceStore(path);
-        var before = redLeaf.Pipeline(sequences: sequences);
+        var before = redLeaf.Pipeline(sequences: sequences, compactLive: true);
 
         Assert.Throws<HttpRequestException>(() => before.ImportRemoteReplay("claude-code", "logical", "codex", "native", binding, page));
         Assert.Equal(0, sequences.RemotePersistedThrough("claude-code", "logical", binding));
@@ -99,7 +99,7 @@ public sealed class TranscriptMirrorOrderTests
         var firstWrite = Assert.Single(redLeaf.RecordPosts).ExternalId;
 
         var reopened = new TranscriptSequenceStore(path);
-        var after = redLeaf.Pipeline(sequences: reopened);
+        var after = redLeaf.Pipeline(sequences: reopened, compactLive: true);
         Assert.Equal(2, after.ImportRemoteReplay("claude-code", "logical", "codex", "native", binding, page));
         Assert.Equal(2, reopened.RemotePersistedThrough("claude-code", "logical", binding));
         // The retried event keeps its number; the next one is the restarted store's first, above the reserved block.
@@ -498,6 +498,7 @@ public sealed class TranscriptMirrorOrderTests
     internal sealed class FrameSocket : WebSocket
     {
         private readonly ConcurrentQueue<JsonElement> _events = new();
+        public ConcurrentQueue<JsonElement> Invalidations { get; } = new();
 
         public WebSocketBroadcaster Broadcaster { get; } = new();
 
@@ -516,8 +517,11 @@ public sealed class TranscriptMirrorOrderTests
             CancellationToken cancellationToken)
         {
             using var json = JsonDocument.Parse(Encoding.UTF8.GetString(buffer));
-            if (json.RootElement.GetProperty("type").GetString() == SessionTranscriptPipeline.StreamEventType)
+            var type = json.RootElement.GetProperty("type").GetString();
+            if (type == SessionTranscriptPipeline.StreamEventType)
                 _events.Enqueue(json.RootElement.GetProperty("data").GetProperty("event").Clone());
+            if (type == "ai-session.changed")
+                Invalidations.Enqueue(json.RootElement.GetProperty("data").Clone());
             return Task.CompletedTask;
         }
 
@@ -568,13 +572,15 @@ public sealed class TranscriptMirrorOrderTests
         public ConcurrentQueue<string> Arrivals { get; } = new();
         public ConcurrentQueue<(string? ExternalId, DateTimeOffset CreatedAt)> RecordPosts { get; } = new();
         public ConcurrentQueue<string> PayloadExternalIds { get; } = new();
+        public ConcurrentQueue<string> PayloadBodies { get; } = new();
         public ConcurrentBag<string> ExternalIds { get; } = [];
         public ConcurrentQueue<JsonElement> Data { get; } = new();
 
         private FakeRedLeaf(WebApplication server) => _server = server;
 
-        public SessionTranscriptPipeline Pipeline(SessionBindingTranscriptRoutes? bindings = null, ITranscriptSequenceStore? sequences = null) =>
-            new(_client, new WebSocketBroadcaster(), (_, _) => { }, null, sequences ?? new Sequences(), bindings);
+        public SessionTranscriptPipeline Pipeline(SessionBindingTranscriptRoutes? bindings = null,
+            ITranscriptSequenceStore? sequences = null, bool compactLive = false) =>
+            new(_client, new WebSocketBroadcaster(), (_, _) => { }, null, sequences ?? new Sequences(), bindings, compactLive);
 
         public SessionTranscriptPipeline Pipeline(FrameSocket frames) =>
             new(_client, frames.Broadcaster, (_, _) => { }, null, new Sequences());
@@ -650,13 +656,18 @@ public sealed class TranscriptMirrorOrderTests
                 var externalId = form.ContainsKey("external_id") ? form["external_id"].ToString() : null;
                 f.PayloadExternalIds.Enqueue(externalId ?? "(none)");
                 if (Interlocked.Exchange(ref f._rejectPayloadWrites, 0) == 1) return Results.StatusCode(503);
+                var payload = form.Files.GetFile("payload")!;
                 if (externalId is null || f._stored.TryAdd(externalId, 0))
+                {
+                    using var body = new StreamReader(payload.OpenReadStream(), Encoding.UTF8);
+                    f.PayloadBodies.Enqueue(await body.ReadToEndAsync(ctx.RequestAborted));
                     f.Arrive(form["data"].ToString());
+                }
                 if (Interlocked.Exchange(ref f._losePayloadAcknowledgements, 0) == 1) return Results.StatusCode(503);
                 return Results.Ok(new
                 {
                     id = 42L,
-                    payload = new { available = true, length = 1L, contentType = "text/plain; charset=utf-8", encoding = "utf-8", sha256 = "" },
+                    payload = new { available = true, length = payload.Length, contentType = "text/plain; charset=utf-8", encoding = "utf-8", sha256 = "" },
                 });
             });
             server.Urls.Add("http://127.0.0.1:0");

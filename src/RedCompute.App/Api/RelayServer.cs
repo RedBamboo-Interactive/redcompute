@@ -288,7 +288,7 @@ public class RelayServer
             _streamClient, broadcaster, _log,
             (provider, sessionId) => _confidentialSessions.TryGetValue(
                 SessionConfidentialityKey(provider, sessionId), out var confidential) && confidential,
-            new TranscriptSequenceStore(), bindingRoutes);
+            new TranscriptSequenceStore(), bindingRoutes, compactLive: _config.CompactTranscriptLiveEnabled);
 
         var titles = _titles = new SessionTitleStore();
         // The `ai-session` entity a snapshot mirrors to: the debounced upsert and the awaited write of
@@ -692,7 +692,7 @@ public class RelayServer
             "Fired when a session stops or errors out",
             Fields: ["id", "reason", "stopReason"]));
         broadcaster.RegisterEvent(new WsEventSchema(SessionTranscriptPipeline.StreamEventType,
-            "Fired for each streaming event from a session (text, tool calls, thinking, errors, background task records). Events with parentToolUseId belong to background work and never mean the main turn is busy.",
+            "Fired for each streaming event from a session (text, tool calls, thinking, errors, background task records). Events with parentToolUseId belong to background work and never mean the main turn is busy. With CompactTranscriptLiveEnabled, projected tool events carry event.projection=compact-v1.",
             Fields: ["sessionId", "event", "timestamp"]));
         broadcaster.RegisterEvent(new WsEventSchema("session.input-queue.updated",
             "Fired when durable input is queued, delivered, cancelled, retried, or blocked",

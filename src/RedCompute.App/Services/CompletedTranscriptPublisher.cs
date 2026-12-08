@@ -12,7 +12,7 @@ internal sealed class CompletedTranscriptPublisher(
     TranscriptCheckpointCoordinator checkpoints,
     ITranscriptSequenceStore sequences,
     Func<AiMessageSnapshot, TranscriptStamp, TranscriptPayloadRef?> persist,
-    Action<string, string, UnifiedStreamEvent> broadcast)
+    Action<string, string, UnifiedStreamEvent, DurableToolDetails?> broadcast)
 {
     private sealed class Receipt(TranscriptStamp stamp)
     {
@@ -97,7 +97,10 @@ internal sealed class CompletedTranscriptPublisher(
                 Sequence = receipt.Stamp.Sequence,
                 Attachments = receipt.Payload is null && message.AttachmentsJson is { } json
                     ? JsonSerializer.Deserialize<List<UnifiedAttachment>>(json) : null,
-            });
+            }, message.EventType == "tool_result"
+                ? new DurableToolDetails(message.ToolInput is not null,
+                    ToolActivityProjection.LooksFailed(message.ToolResult ?? message.Content))
+                : null);
             receipt.Notified = true;
         }
     }

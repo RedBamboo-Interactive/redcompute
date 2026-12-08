@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace RedCompute.Core.Sessions;
 
 public class UnifiedStreamEvent
@@ -9,6 +11,14 @@ public class UnifiedStreamEvent
     public object? ToolInput { get; init; }
     public string? ToolResult { get; init; }
     public TranscriptPayloadRef? PayloadRef { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Projection { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public TranscriptFieldRef? ToolInputRef { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public TranscriptFieldRef? ToolResultRef { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ToolActivity? ToolActivity { get; init; }
     public bool IsPartial { get; init; }
     public string? MessageId { get; init; }
     // Provider-authored assistant-message phase. Codex currently emits

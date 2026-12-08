@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace RedCompute.Core.Sessions;
 
 public class UnifiedMessageRecord
@@ -12,6 +14,12 @@ public class UnifiedMessageRecord
     public string? ToolInput { get; set; }
     public string? ToolResult { get; set; }
     public TranscriptPayloadRef? PayloadRef { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public TranscriptFieldRef? ToolInputRef { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public TranscriptFieldRef? ToolResultRef { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ToolActivity? ToolActivity { get; set; }
     public string? MessageId { get; set; }
     // Optional provider-authored assistant-message phase (for example,
     // commentary or final_answer). Null on legacy and unclassified records.

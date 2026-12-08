@@ -41,7 +41,7 @@ internal sealed class TranscriptPageTooLargeException : Exception
 /// instead of the plugin SQLite DBs. RedLeaf is a hard dependency here by
 /// decision — failures propagate to the caller, no local fallback.
 /// </summary>
-public sealed class RedLeafSessionReader : ISessionRollbackTranscript
+public sealed partial class RedLeafSessionReader : ISessionRollbackTranscript
 {
     internal const int MaxTranscriptPageLimit = 500;
     internal const int MaxTranscriptBoundaryRecords = 10_000;
@@ -329,9 +329,10 @@ public sealed class RedLeafSessionReader : ISessionRollbackTranscript
         return read is null ? (null, []) : await FromEntityAsync(read.Entity, tail);
     }
 
-    public async Task<(UnifiedSessionInfo? Info, string? EntityId)> GetSessionInfoAsync(string sessionId)
+    public async Task<(UnifiedSessionInfo? Info, string? EntityId)> GetSessionInfoAsync(
+        string sessionId, CancellationToken ct = default)
     {
-        using var read = await ReadSessionEntityAsync(sessionId);
+        using var read = await ReadSessionEntityAsync(sessionId, ct);
         if (read is null) return (null, null);
         var entity = read.Entity;
         return (MapSession(entity), entity.GetProperty("id").GetString());
@@ -455,19 +456,15 @@ public sealed class RedLeafSessionReader : ISessionRollbackTranscript
         return JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
     }
 
-    internal async Task<TranscriptPageReadResult> GetTranscriptPageAsync(
+    internal Task<TranscriptPageReadResult> GetTranscriptPageAsync(
         string entityId,
         string sessionId,
         int limit,
         long? beforeRecordId,
         long? afterRecordId,
-        CancellationToken ct = default)
-    {
-        if (Checkpoints is not null)
-            return await Checkpoints.ReadAsync(sessionId,
-                () => ReadTranscriptPageAsync(entityId, sessionId, limit, beforeRecordId, afterRecordId, ct), ct);
-        return await ReadTranscriptPageAsync(entityId, sessionId, limit, beforeRecordId, afterRecordId, ct);
-    }
+        CancellationToken ct = default) =>
+        ReadCheckpointAsync(sessionId, () => ReadTranscriptPageAsync(
+            entityId, sessionId, limit, beforeRecordId, afterRecordId, ct), ct);
 
     private async Task<TranscriptPageReadResult> ReadTranscriptPageAsync(
         string entityId, string sessionId, int limit, long? beforeRecordId, long? afterRecordId,
@@ -698,11 +695,13 @@ public sealed class RedLeafSessionReader : ISessionRollbackTranscript
             return null;
         }
         var entity = items[0];
-        if (Str(entity, "id") is { } entityId && IsEntityOf(entity, sessionId, entityId))
+        if (Str(entity, "id") is not { } entityId || !IsEntityOf(entity, sessionId, entityId))
         {
-            if (_entityIds.Count >= MaxKnownEntityIds) _entityIds.Clear();
-            _entityIds[sessionId] = entityId;
+            doc.Dispose();
+            return null;
         }
+        if (_entityIds.Count >= MaxKnownEntityIds) _entityIds.Clear();
+        _entityIds[sessionId] = entityId;
         return new SessionEntityDocument(doc, entity);
     }
 
@@ -782,19 +781,26 @@ public sealed class RedLeafSessionReader : ISessionRollbackTranscript
         long? afterRecordId,
         CancellationToken ct)
     {
+        using var doc = await GetJsonAsync(
+            RecordBatchUrl(entityId, ascending, limit, beforeRecordId, afterRecordId), ct);
+        return doc.RootElement.GetProperty("items")
+            .EnumerateArray()
+            .Select(record => MapRecord(record, sessionId))
+            .ToList();
+    }
+
+    private static string RecordBatchUrl(string entityId, bool ascending, int limit,
+        long? beforeRecordId, long? afterRecordId, bool compact = false)
+    {
         var url =
-            $"api/streams/session-messages/records?entity_id={Uri.EscapeDataString(entityId)}" +
+            $"api/streams/session-messages/records{(compact ? "/compact" : "")}?entity_id={Uri.EscapeDataString(entityId)}" +
             $"&order={(ascending ? "asc" : "desc")}&limit={Math.Clamp(limit, 1, RedLeafMaxPageSize)}";
         if (beforeRecordId.HasValue)
             url += $"&before_id={beforeRecordId.Value}";
         if (afterRecordId.HasValue)
             url += $"&after_id={afterRecordId.Value}";
 
-        using var doc = await GetJsonAsync(url, ct);
-        return doc.RootElement.GetProperty("items")
-            .EnumerateArray()
-            .Select(record => MapRecord(record, sessionId))
-            .ToList();
+        return url;
     }
 
     private async Task<bool> HasRecordBeforeAsync(
@@ -844,13 +850,14 @@ public sealed class RedLeafSessionReader : ISessionRollbackTranscript
         await HasRecordAtAsync(entityId, sessionId, recordId, ct)
         || await HasRecordAfterAsync(entityId, sessionId, recordId, ct);
 
-    private static MappedTranscriptRecord MapRecord(JsonElement rec, string sessionId)
+    private static MappedTranscriptRecord MapRecord(JsonElement rec, string sessionId, bool compact = false)
     {
         var id = rec.GetProperty("id").GetInt64();
         var dataJson = rec.GetProperty("data").GetString()!;
         using var data = JsonDocument.Parse(dataJson);
         var d = data.RootElement;
         var sequence = Long(d, "sequence");
+        var payload = MapPayloadRef(rec, d, id);
         return new MappedTranscriptRecord(
             id,
             id,
@@ -865,7 +872,10 @@ public sealed class RedLeafSessionReader : ISessionRollbackTranscript
                 ToolName = Str(d, "tool_name"),
                 ToolInput = Str(d, "tool_input"),
                 ToolResult = Str(d, "tool_result"),
-                PayloadRef = MapPayloadRef(rec, d, id),
+                ToolInputRef = compact ? MapInputRef(rec, d, id) : null,
+                ToolResultRef = compact ? MapResultRef(d, id, payload) : null,
+                ToolActivity = compact ? MapToolActivity(d) : null,
+                PayloadRef = payload,
                 MessageId = Str(d, "message_id"),
                 Phase = Str(d, "phase"),
                 MessageUid = Str(d, "message_uid"),
@@ -882,7 +892,7 @@ public sealed class RedLeafSessionReader : ISessionRollbackTranscript
                         : null,
                 AttachmentsJson = Str(d, "attachments_json"),
             },
-            Encoding.UTF8.GetByteCount(dataJson));
+            compact ? 0 : Encoding.UTF8.GetByteCount(dataJson));
     }
 
     private static (int Count, int Bytes) BoundarySize(
@@ -908,12 +918,20 @@ public sealed class RedLeafSessionReader : ISessionRollbackTranscript
             throw new TranscriptPageTooLargeException(recordCount, inlineBytes);
     }
 
-    public async Task<HttpResponseMessage> OpenPayloadAsync(
-        string entityId, long recordId, string? range, CancellationToken ct)
+    internal Task<HttpResponseMessage> OpenPayloadAsync(
+        string entityId, string sessionId, string provider, long recordId, string? range, CancellationToken ct) =>
+        ReadCheckpointAsync(sessionId, () => OpenVisiblePayloadAsync(entityId, sessionId, provider, recordId, range, ct), ct);
+
+    private async Task<HttpResponseMessage> OpenVisiblePayloadAsync(
+        string entityId, string sessionId, string provider, long recordId, string? range, CancellationToken ct)
     {
-        var afterId = Math.Max(0, recordId - 1);
+        if (recordId <= 0 || !Guid.TryParse(entityId, out _))
+            throw new KeyNotFoundException("Transcript payload record was not found in this session");
+        var epoch = CurrentEpoch(provider, sessionId);
+        var view = ReadView(provider, sessionId, epoch);
+        var afterId = recordId - 1;
         using var doc = await GetJsonAsync(
-            $"api/streams/session-messages/records?entity_id={Uri.EscapeDataString(entityId)}&order=asc&limit=1&after_id={afterId}");
+            $"api/streams/session-messages/records?entity_id={Uri.EscapeDataString(entityId)}&order=asc&limit=1&after_id={afterId}", ct);
         var items = doc.RootElement.GetProperty("items");
         if (items.GetArrayLength() == 0 || items[0].GetProperty("id").GetInt64() != recordId)
             throw new KeyNotFoundException("Transcript payload record was not found in this session");
@@ -923,15 +941,22 @@ public sealed class RedLeafSessionReader : ISessionRollbackTranscript
             throw new KeyNotFoundException("Transcript record has no payload");
         using (var data = JsonDocument.Parse(record.GetProperty("data").GetString()!))
         {
-            if (Str(data.RootElement, "event_type") is not ("tool_result" or "image"))
+            if (Str(data.RootElement, "event_type") is not ("tool_result" or "image")
+                || (Str(data.RootElement, "session_id") is { } recorded && recorded != sessionId)
+                || view?.IsRemoved(Long(data.RootElement, "sequence")) == true)
                 throw new KeyNotFoundException("Transcript payload is not downloadable output");
         }
 
-        var request = new HttpRequestMessage(HttpMethod.Get,
+        ReadView(provider, sessionId, epoch);
+        using var request = new HttpRequestMessage(HttpMethod.Get,
             $"api/streams/session-messages/records/{recordId}/payload");
         if (!string.IsNullOrWhiteSpace(range))
             request.Headers.TryAddWithoutValidation("Range", range);
-        return await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (CurrentEpoch(provider, sessionId) == epoch)
+            return response;
+        response.Dispose();
+        throw new TranscriptEpochChangedException();
     }
 
     private UnifiedSessionInfo? MapSession(JsonElement entity)
@@ -1092,9 +1117,11 @@ public sealed class RedLeafSessionReader : ISessionRollbackTranscript
     /// content and replace metadata with the earlier fragment so the mapped unit is identical to
     /// an ascending read.
     /// </summary>
-    private sealed class LegacyThinkingCoalescer(bool ascending)
+    private sealed class LegacyThinkingCoalescer(bool ascending, bool compact = false)
     {
         private MappedTranscriptRecord? _pending;
+        private List<string?>? _chunks;
+        private int _contentLength;
 
         public bool HasPending => _pending is not null;
 
@@ -1104,7 +1131,7 @@ public sealed class RedLeafSessionReader : ISessionRollbackTranscript
             {
                 if (IsLegacyThinking(record))
                 {
-                    _pending = record;
+                    Start(record);
                     return [];
                 }
                 return [record];
@@ -1112,15 +1139,21 @@ public sealed class RedLeafSessionReader : ISessionRollbackTranscript
 
             if (CanMerge(_pending, record))
             {
-                _pending = Merge(_pending, record, ascending);
+                _contentLength = checked(_contentLength + (record.Message.Content?.Length ?? 0));
+                if (compact)
+                    EnsureBoundaryBudget(1, _contentLength);
+                _chunks ??= [_pending.Message.Content];
+                _chunks.Add(record.Message.Content);
+                _pending = ascending
+                    ? _pending with { LastRecordId = record.LastRecordId, InlineBytes = checked(_pending.InlineBytes + record.InlineBytes) }
+                    : record with { LastRecordId = _pending.LastRecordId, InlineBytes = checked(_pending.InlineBytes + record.InlineBytes) };
                 return [];
             }
 
-            var completed = _pending;
-            _pending = null;
+            var completed = Flush()!;
             if (IsLegacyThinking(record))
             {
-                _pending = record;
+                Start(record);
                 return [completed];
             }
             return [completed, record];
@@ -1129,8 +1162,21 @@ public sealed class RedLeafSessionReader : ISessionRollbackTranscript
         public MappedTranscriptRecord? Flush()
         {
             var completed = _pending;
+            if (completed is not null && _chunks is not null)
+            {
+                if (!ascending)
+                    _chunks.Reverse();
+                completed.Message.Content = string.Concat(_chunks);
+            }
             _pending = null;
+            _chunks = null;
             return completed;
+        }
+
+        private void Start(MappedTranscriptRecord record)
+        {
+            _pending = record;
+            _contentLength = record.Message.Content?.Length ?? 0;
         }
 
         private static bool CanMerge(MappedTranscriptRecord left, MappedTranscriptRecord right) =>
@@ -1153,21 +1199,5 @@ public sealed class RedLeafSessionReader : ISessionRollbackTranscript
                 && message.Phase is null;
         }
 
-        private static MappedTranscriptRecord Merge(
-            MappedTranscriptRecord pending,
-            MappedTranscriptRecord record,
-            bool ascending)
-        {
-            var first = ascending ? pending : record;
-            var last = ascending ? record : pending;
-            first.Message.Content = string.Concat(first.Message.Content, last.Message.Content);
-            // The public message id remains the first raw record id. Payload records can never
-            // reach this branch, so output download routes retain their exact raw record identity.
-            return new MappedTranscriptRecord(
-                first.FirstRecordId,
-                last.LastRecordId,
-                first.Message,
-                checked(first.InlineBytes + last.InlineBytes));
-        }
     }
 }

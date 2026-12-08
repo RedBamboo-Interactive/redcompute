@@ -28,6 +28,9 @@ public class RedComputeConfig
     /// </summary>
     public int AiSessionIdleTimeoutMinutes { get; set; } = 60;
 
+    /// <summary>Enable compact session.stream tool events at startup once every client supports compact-v1.</summary>
+    public bool CompactTranscriptLiveEnabled { get; set; }
+
     /// <summary>
     /// Linux only: the cgroup limits every agent session runs under (see <see cref="SessionLimitsConfig"/>).
     /// Absent from config.json means the defaults, computed from the machine.

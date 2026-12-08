@@ -34,6 +34,7 @@ public sealed partial class SessionTranscriptPipeline
     private readonly ITranscriptSequenceStore _sequences;
     private readonly SessionBindingTranscriptRoutes? _bindings;
     private readonly CompletedTranscriptPublisher _completed;
+    private readonly CompactTranscriptLiveProjector? _compactLive;
     internal TranscriptCheckpointCoordinator Checkpoints { get; } = new();
     internal ITranscriptSequenceStore Sequences => _sequences;
     private readonly ConcurrentDictionary<string, DateTimeOffset> _livePayloads = new();
@@ -53,7 +54,8 @@ public sealed partial class SessionTranscriptPipeline
         Action<string, Guid?> log,
         Func<string, string, bool>? isConfidential,
         ITranscriptSequenceStore sequences,
-        SessionBindingTranscriptRoutes? bindings = null)
+        SessionBindingTranscriptRoutes? bindings = null,
+        bool compactLive = false)
     {
         _streams = streams;
         _broadcaster = broadcaster;
@@ -61,6 +63,7 @@ public sealed partial class SessionTranscriptPipeline
         _isConfidential = isConfidential ?? ((_, _) => false);
         _sequences = sequences;
         _bindings = bindings;
+        _compactLive = compactLive ? new CompactTranscriptLiveProjector() : null;
         _completed = new CompletedTranscriptPublisher(Checkpoints, sequences, PersistCompletedMessage, Broadcast);
     }
 
@@ -127,7 +130,8 @@ public sealed partial class SessionTranscriptPipeline
                     evt.ParentToolUseId, evt.OriginProvider));
 
             _livePayloads[Fingerprint(provider, sessionId, evt.MessageUid, evt.MessageId, output)] = DateTimeOffset.UtcNow;
-            Broadcast(provider, sessionId, WithPayload(evt, payloadRef));
+            Broadcast(provider, sessionId, WithPayload(evt, payloadRef),
+                new DurableToolDetails(evt.ToolInput is not null, ToolActivityProjection.LooksFailed(output)));
         }
         catch (Exception ex)
         {
@@ -447,7 +451,7 @@ public sealed partial class SessionTranscriptPipeline
             attachments_json = message.AttachmentsJson,
         };
 
-    private void Broadcast(string provider, string sessionId, UnifiedStreamEvent evt)
+    private void Broadcast(string provider, string sessionId, UnifiedStreamEvent evt, DurableToolDetails? durable = null)
     {
         if (_isConfidential(provider, sessionId))
         {
@@ -465,7 +469,7 @@ public sealed partial class SessionTranscriptPipeline
         {
             provider = evt.OriginProvider ?? provider,
             sessionId,
-            @event = evt,
+            @event = _compactLive?.Project(provider, sessionId, evt, durable) ?? evt,
             // RedLeaf merges this stream with its own ambient event stream.
             // Stamp observation at the source so browser receipt races cannot
             // rewrite the visible chronology.
