@@ -543,12 +543,12 @@ public sealed class NodeAssetRangeRouteTests : NodeAssetRouteRig
         Assert.Equal(_videoId, range.AssetId);
         Assert.Equal(3, range.BlockSha256s.Count);
 
-        // The upper bounds: a file of exactly 64 MiB, its last four blocks.
-        var cap = RangeBody(_videoId, _node, 1, [], 60, 4, hashes: Enumerable.Repeat(new string('a', 64), 4).ToArray(),
+        // The upper bounds: a file of exactly the 4 GiB cap (M5), its last four blocks.
+        var cap = RangeBody(_videoId, _node, 1, [], 4092, 4, hashes: Enumerable.Repeat(new string('a', 64), 4).ToArray(),
             root: new string('b', 64), size: AssetGrant.MaxBytes, sha: new string('c', 64));
         Assert.True(NodeAssetRangeDescriptor.TryParse(Encoding.UTF8.GetBytes(cap), out range, out problem), problem);
         Assert.Equal(4L * B, range!.Bytes);
-        var past = RangeBody(_videoId, _node, 1, [], 61, 4, hashes: Enumerable.Repeat(new string('a', 64), 4).ToArray(),
+        var past = RangeBody(_videoId, _node, 1, [], 4093, 4, hashes: Enumerable.Repeat(new string('a', 64), 4).ToArray(),
             root: new string('b', 64), size: AssetGrant.MaxBytes, sha: new string('c', 64));
         Assert.False(NodeAssetRangeDescriptor.TryParse(Encoding.UTF8.GetBytes(past), out _, out problem));
         Assert.Contains("inside", problem);

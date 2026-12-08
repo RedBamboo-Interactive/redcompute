@@ -98,6 +98,12 @@ public sealed class AssetStoreHost
     /// <summary>Tests only: the per-link replay guard (filled directly to reach its capacity).</summary>
     internal AssetReplayGuard ReplayGuard => _replay;
 
+    /// <summary>
+    /// Tests only: awaited when a write's file is flushed to disk, before it is published and hashed again (the finishing
+    /// stage RedCompute bounds after the last byte, M5).
+    /// </summary>
+    internal Func<CancellationToken, Task>? BeforePublish { get; set; }
+
     /// <summary>Tests only: called with each range OPEN this node accepted.</summary>
     internal Action<ChannelOpenInfo>? RangeAccepted { get; set; }
 
@@ -133,6 +139,11 @@ public sealed class AssetStoreHost
         // A range is its own feature: refused like an un-negotiated asset operation, before anything is checked or spent.
         if (open.Op == AssetOps.Range && !session.HasFeature(LinkFeatures.AssetStoreRangeV1))
             throw new LinkChannelResetException(LinkErrorCodes.ClassNotSupported, $"This link did not negotiate {LinkFeatures.AssetStoreRangeV1}.");
+        // A file over 64 MiB is its own feature too (S8 large media M5): a server that sends one on a link without it is
+        // refused the same way, before anything is checked or spent. The server checks this before it reads a body.
+        if (!LinkFeatures.AllowsAssetSize(session.HasFeature, open.Grant.Size))
+            throw new LinkChannelResetException(LinkErrorCodes.ClassNotSupported,
+                $"This link did not negotiate {LinkFeatures.AssetStoreLargeV1}: files over {AssetGrant.MaxWholeReadBytes} bytes need it.");
 
         var pairing = _pairing();
         if (pairing is null) throw Refuse(session, open, AssetErrors.Disabled, "No active pairing.");
@@ -671,6 +682,7 @@ public sealed class AssetStoreHost
                 await _stream.DisposeAsync();
                 _stream = null;
                 Cancellation.Token.ThrowIfCancellationRequested();
+                if (Host.BeforePublish is { } beforePublish) await beforePublish(Cancellation.Token);
 
                 _folder!.Replace(TemporaryName, Open.AssetId);
                 using (var published = Host._store.OpenConfined(NodeId, Open.AssetId))

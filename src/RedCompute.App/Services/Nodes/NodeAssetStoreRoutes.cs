@@ -30,10 +30,10 @@ public sealed record NodeAssetDescriptor(string AssetId, string NodeId, long Gen
     internal static readonly JsonDocumentOptions Strict = new() { AllowTrailingCommas = false, CommentHandling = JsonCommentHandling.Disallow, MaxDepth = 4 };
 
     /// <summary>
-    /// The descriptor in <paramref name="json"/>, or null with the problem: exactly the six members, each once, with
-    /// its type and grammar (the kernel's asset-id grammar, a node id, a SHA-256 in lower-case hex, a size of 1 byte to
-    /// <see cref="AssetGrant.MaxBytes"/>). An unknown member (a path, say) is refused, never ignored. The problem names the
-    /// member, never its value.
+    /// A whole read's descriptor in <paramref name="json"/>, or null with the problem: exactly the six members, each once,
+    /// with its type and grammar (the kernel's asset-id grammar, a node id, a SHA-256 in lower-case hex, a size of 1 byte
+    /// to <see cref="AssetGrant.MaxWholeReadBytes"/>: a larger file is read in ranges). An unknown member (a path, say) is
+    /// refused, never ignored. The problem names the member, never its value.
     /// </summary>
     public static NodeAssetDescriptor? Parse(ReadOnlyMemory<byte> json, out string? problem)
     {
@@ -55,7 +55,7 @@ public sealed record NodeAssetDescriptor(string AssetId, string NodeId, long Gen
                     return Fail($"'{member.Name}' must be {(number ? "an integer" : "a string")}.", out problem);
                 values[member.Name] = number ? member.Value.GetRawText() : member.Value.GetString()!;
             }
-            return From(values, Members, out problem);
+            return From(values, Members, AssetGrant.MaxWholeReadBytes, out problem);
         }
         catch (JsonException)
         {
@@ -65,7 +65,8 @@ public sealed record NodeAssetDescriptor(string AssetId, string NodeId, long Gen
 
     /// <summary>
     /// The descriptor in a write's query string: exactly the six members and <c>blockSize</c> (1048576, the only one
-    /// accepted) and <c>blockListRoot</c> (64 lower-case hex), each once, as <see cref="Parse"/> checks them.
+    /// accepted) and <c>blockListRoot</c> (64 lower-case hex), each once, as <see cref="Parse"/> checks them, except the
+    /// size: 1 byte to <see cref="AssetGrant.MaxBytes"/> (4 GiB, inclusive; S8 large media M5).
     /// </summary>
     public static NodeAssetDescriptor? FromQuery(IQueryCollection query, out string? problem)
     {
@@ -77,10 +78,11 @@ public sealed record NodeAssetDescriptor(string AssetId, string NodeId, long Gen
             if (value.Count != 1) return Fail($"'{name}' must appear once.", out problem);
             values[name] = value[0] ?? "";
         }
-        return From(values, WriteMembers, out problem);
+        return From(values, WriteMembers, AssetGrant.MaxBytes, out problem);
     }
 
-    internal static NodeAssetDescriptor? From(IReadOnlyDictionary<string, string> values, string[] members, out string? problem)
+    /// <summary>The descriptor in <paramref name="values"/>, its size (when a member) 1 to <paramref name="maxSize"/>.</summary>
+    internal static NodeAssetDescriptor? From(IReadOnlyDictionary<string, string> values, string[] members, long maxSize, out string? problem)
     {
         problem = null;
         var missing = members.Where(name => !values.ContainsKey(name)).ToArray();
@@ -94,8 +96,8 @@ public sealed record NodeAssetDescriptor(string AssetId, string NodeId, long Gen
             return Fail("'generation' must be 0 or more.", out problem);
         if (!IsOperationId(operationId)) return Fail("'operationId' must be 1 to 128 of A-Z a-z 0-9 . _ : -.", out problem);
         if (!members.Contains("size")) return new NodeAssetDescriptor(assetId, nodeId, generation, 0, AssetGrant.EmptySha256, operationId);
-        if (!long.TryParse(values["size"], NumberStyles.None, CultureInfo.InvariantCulture, out var size) || size is < 1 or > AssetGrant.MaxBytes)
-            return Fail($"'size' must be between 1 and {AssetGrant.MaxBytes}.", out problem);
+        if (!long.TryParse(values["size"], NumberStyles.None, CultureInfo.InvariantCulture, out var size) || size < 1 || size > maxSize)
+            return Fail($"'size' must be between 1 and {maxSize}.", out problem);
         if (!AssetIds.IsSha256(values["sha256"])) return Fail("'sha256' must be 64 lower-case hex digits.", out problem);
         if (!members.Contains("blockSize")) return new NodeAssetDescriptor(assetId, nodeId, generation, size, values["sha256"], operationId);
         if (!long.TryParse(values["blockSize"], NumberStyles.None, CultureInfo.InvariantCulture, out var blockSize) || blockSize != AssetBlocks.BlockSize)
@@ -141,7 +143,7 @@ public static class NodeAssetDeleteRequest
                     return NodeAssetDescriptor.Fail($"'{member.Name}' must be {(number ? "an integer" : "a string")}.", out problem);
                 values[member.Name] = number ? member.Value.GetRawText() : member.Value.GetString()!;
             }
-            return NodeAssetDescriptor.From(values, Members, out problem);
+            return NodeAssetDescriptor.From(values, Members, 0, out problem);
         }
         catch (JsonException)
         {
@@ -169,7 +171,8 @@ public sealed record NodeAssetRangeDescriptor(string AssetId, string NodeId, lon
     /// <summary>
     /// The request in <paramref name="json"/> (at most <see cref="NodeAssetDescriptor.MaxBodyBytes"/>, parsed as strictly
     /// as a read's descriptor): exactly the eleven members, each once, with the read descriptor's rules for the id, node,
-    /// generation, size and SHA-256 and the product's operation-id grammar; <c>blockSize</c> 1048576;
+    /// generation and SHA-256, a write's size (1 byte to <see cref="AssetGrant.MaxBytes"/>, 4 GiB) and the product's
+    /// operation-id grammar; <c>blockSize</c> 1048576;
     /// <c>blockListRoot</c> and each <c>blockSha256s</c> entry 64 lower-case hex; 1 to <see cref="AssetGrant.MaxRangeBlocks"/>
     /// blocks, all inside the file, one hash per block. The problem names a member, never its value.
     /// </summary>
@@ -214,7 +217,7 @@ public sealed record NodeAssetRangeDescriptor(string AssetId, string NodeId, lon
             if (missing.Length > 0) return Fail($"Missing {string.Join(", ", missing)}.", out problem);
 
             // The read descriptor's rules, and the write's for blockSize and blockListRoot.
-            if (NodeAssetDescriptor.From(values, NodeAssetDescriptor.WriteMembers, out problem) is not { } file) return false;
+            if (NodeAssetDescriptor.From(values, NodeAssetDescriptor.WriteMembers, AssetGrant.MaxBytes, out problem) is not { } file) return false;
             if (!long.TryParse(values["firstBlock"], NumberStyles.None, CultureInfo.InvariantCulture, out var first))
                 return Fail("'firstBlock' must be 0 or more.", out problem);
             if (!int.TryParse(values["blockCount"], NumberStyles.None, CultureInfo.InvariantCulture, out var count)
@@ -339,6 +342,24 @@ public sealed class NodeAssetStoreRoutes
     internal TimeSpan RangeBudget { get; init; } = DefaultRangeBudget;
     internal TimeSpan RangePerBlock { get; init; } = DefaultRangePerBlock;
     internal TimeSpan RangeIdle { get; init; } = DefaultRangeIdle;
+
+    /// <summary>The fixed part of a write's finishing bound (<see cref="FinishingFor"/>).</summary>
+    public static readonly TimeSpan DefaultFinishingFixed = TimeSpan.FromSeconds(10);
+
+    /// <summary>The rate a write's finishing bound assumes for the node's flush and second hash: 32 MiB/s.</summary>
+    public const double DefaultFinishingRate = 32.0 * 1024 * 1024;
+
+    internal TimeSpan FinishingFixed { get; init; } = DefaultFinishingFixed;
+    internal double FinishingRate { get; init; } = DefaultFinishingRate;
+
+    /// <summary>The spool volume's room this instance draws from: the process's one for <see cref="SpoolDirectory"/> unless a test gives its own.</summary>
+    internal NodeAssetSpoolRoom SpoolRoom
+    {
+        get => _spoolRoom ??= NodeAssetSpoolRoom.For(SpoolDirectory);
+        init => _spoolRoom = value;
+    }
+
+    private NodeAssetSpoolRoom? _spoolRoom;
 
     /// <summary>The blob channel's receive window (tests make it small to hold a transfer mid-way); null = the class default.</summary>
     internal int? Window { get; init; }
@@ -474,6 +495,9 @@ public sealed class NodeAssetStoreRoutes
                     linkEncrypted = session is { PeerStaticKey: not null, ControllerKeyId: not null } && _registry.LinkSecurity(node.Id).E2eRequired,
                     assetStore = session?.HasFeature(LinkFeatures.AssetStoreV1) == true,
                     assetRange = session?.HasFeature(LinkFeatures.AssetStoreRangeV1) == true,
+                    // Files over 64 MiB (M5): only with the store and range negotiated as well.
+                    assetLarge = session is not null && session.HasFeature(LinkFeatures.AssetStoreV1)
+                                 && session.HasFeature(LinkFeatures.AssetStoreRangeV1) && session.HasFeature(LinkFeatures.AssetStoreLargeV1),
                     store = figures is null ? null : new
                     {
                         quotaBytes = figures.QuotaBytes,
@@ -505,13 +529,13 @@ public sealed class NodeAssetStoreRoutes
             await RefuseAsync(context, new(StatusCodes.Status400BadRequest, "invalid_descriptor", problem!));
             return;
         }
-        await RunAsync(context, AssetOps.Read, descriptor, admitted, ReadAsync);
+        await RunAsync(context, AssetOps.Read, descriptor, admitted, spoolBytes: descriptor.Size, bodyBytes: null, ReadAsync);
     }
 
     private async Task<Refusal?> ReadAsync(HttpContext context, NodeAssetDescriptor descriptor, Transfer transfer)
     {
         await using var spool = OpenSpool();
-        var counting = new SpoolStream(spool, descriptor.Size, transfer.Progress);
+        var counting = new SpoolStream(spool, descriptor.Size, transfer.Room, transfer.Progress);
         try
         {
             if (BeforeOpen is { } before) await before(transfer.Token);
@@ -569,19 +593,28 @@ public sealed class NodeAssetStoreRoutes
             return;
         }
         var expected = AssetBlocks.ListBytes(descriptor.Size) + descriptor.Size;
-        if (context.Request.ContentLength is { } length && length != expected)
+        // The length is declared (the kernel always sends it): it is what Kestrel's body cap is raised to, and a body of
+        // unknown length is never read into the spool.
+        if (context.Request.ContentLength is not { } length)
+        {
+            await RefuseAsync(context, new(StatusCodes.Status400BadRequest, "body_mismatch",
+                $"A write declares its Content-Length: the block list and the file make {expected} bytes."));
+            return;
+        }
+        if (length != expected)
         {
             await RefuseAsync(context, new(StatusCodes.Status400BadRequest, "body_mismatch",
                 $"The body has {length} bytes; the block list and the file make {expected}."));
             return;
         }
-        await RunAsync(context, AssetOps.Write, descriptor, admitted, WriteAsync);
+        await RunAsync(context, AssetOps.Write, descriptor, admitted, spoolBytes: descriptor.Size + AssetBlocks.ListBytes(descriptor.Size),
+            bodyBytes: expected, WriteAsync);
     }
 
     private async Task<Refusal?> WriteAsync(HttpContext context, NodeAssetDescriptor descriptor, Transfer transfer)
     {
         await using var spool = OpenSpool();
-        var counting = new SpoolStream(spool, descriptor.Size, (_, _) =>
+        var counting = new SpoolStream(spool, descriptor.Size, transfer.Room, (_, _) =>
         {
             transfer.Touch();
             return Task.CompletedTask;
@@ -630,8 +663,14 @@ public sealed class NodeAssetStoreRoutes
         try
         {
             if (BeforeOpen is { } before) await before(transfer.Token);
+            // Once the last byte went, the node flushes, publishes and hashes the whole file before its trailer: the idle
+            // bound gives way to the finishing bound (FinishingFor), inside the budget.
             result = await AssetStoreClient.WriteAsync(transfer.Session, transfer.Open(AssetOps.Write, descriptor), list, spool, transfer.Token,
-                Window, transfer.Progress);
+                Window, async (sent, ct) =>
+                {
+                    await transfer.Progress(sent, ct);
+                    if (sent == descriptor.Size) transfer.Finishing(FinishingFor(descriptor.Size));
+                });
         }
         catch (OperationCanceledException) when (transfer.Token.IsCancellationRequested)
         {
@@ -678,7 +717,7 @@ public sealed class NodeAssetStoreRoutes
             await RefuseAsync(context, new(StatusCodes.Status400BadRequest, "invalid_request", problem!));
             return;
         }
-        await RunAsync(context, AssetOps.Delete, descriptor, admitted, DeleteAsync);
+        await RunAsync(context, AssetOps.Delete, descriptor, admitted, spoolBytes: 0, bodyBytes: null, DeleteAsync);
     }
 
     private async Task<Refusal?> DeleteAsync(HttpContext context, NodeAssetDescriptor descriptor, Transfer transfer)
@@ -730,6 +769,7 @@ public sealed class NodeAssetStoreRoutes
         var (refused, session, keyId, key) = Eligible(context, range!.NodeId);
         if (refused is null && !session!.HasFeature(LinkFeatures.AssetStoreRangeV1))
             refused = new(StatusCodes.Status409Conflict, "feature_not_negotiated", $"The node's link did not negotiate {LinkFeatures.AssetStoreRangeV1}.");
+        refused ??= LargeRefusal(session!, range.Size);
         var stream = new RangeStream();
         Refusal? failure;
         if (refused is not null)
@@ -898,12 +938,19 @@ public sealed class NodeAssetStoreRoutes
         return null;
     }
 
-    private async Task RunAsync(HttpContext context, string op, NodeAssetDescriptor descriptor, Admitted admitted,
-        Func<HttpContext, NodeAssetDescriptor, Transfer, Task<Refusal?>> transfer)
+    /// <summary>
+    /// One bulk transfer, in this order, every refusal before any byte of a body is read: the node's eligibility, the size
+    /// against the link's features (<see cref="LargeRefusal"/>), a slot of <see cref="MaxPerNode"/>, then room for
+    /// <paramref name="spoolBytes"/> on the spool volume (<see cref="SpoolRoom"/>), then, for a write, Kestrel's body cap
+    /// raised to exactly <paramref name="bodyBytes"/>. Slot and room are released however the transfer ends.
+    /// </summary>
+    private async Task RunAsync(HttpContext context, string op, NodeAssetDescriptor descriptor, Admitted admitted, long spoolBytes,
+        long? bodyBytes, Func<HttpContext, NodeAssetDescriptor, Transfer, Task<Refusal?>> transfer)
     {
         var aborted = context.RequestAborted;
         Refusal? failure;
         var (refused, session, keyId, key) = Eligible(context, descriptor.NodeId);
+        refused ??= LargeRefusal(session!, descriptor.Size);
         if (refused is not null)
         {
             failure = refused;
@@ -914,14 +961,28 @@ public sealed class NodeAssetStoreRoutes
         }
         else
         {
+            NodeAssetSpoolRoom.Reservation? room = null;
             try
             {
-                var mib = (descriptor.Size + (1 << 20) - 1) >> 20;
-                using var run = new Transfer(this, context, admitted.State, session!, keyId!, key!, Budget + PerMiB * mib, Idle);
-                failure = await transfer(context, descriptor, run);
+                string? full = null;
+                if (spoolBytes > 0 && (room = SpoolRoom.TryReserve(spoolBytes, out full)) is null)
+                {
+                    failure = new(StatusCodes.Status507InsufficientStorage, "compute_spool_full", full!);
+                }
+                else if (bodyBytes is { } cap && RaiseBodyLimit(context, cap) is { } capped)
+                {
+                    failure = capped;
+                }
+                else
+                {
+                    var mib = (descriptor.Size + (1 << 20) - 1) >> 20;
+                    using var run = new Transfer(this, context, admitted.State, session!, keyId!, key!, Budget + PerMiB * mib, Idle, room);
+                    failure = await transfer(context, descriptor, run);
+                }
             }
             finally
             {
+                room?.Dispose();
                 ReleaseSlot(descriptor.NodeId);
             }
         }
@@ -952,6 +1013,43 @@ public sealed class NodeAssetStoreRoutes
         if (_hub.ControllerKey(keyId) is not { } key)
             return (new(StatusCodes.Status503ServiceUnavailable, "link_key_unavailable", "RedCompute's node link key does not open.", OfflineRetryAfter), null, null, null);
         return (null, session, keyId, key);
+    }
+
+    /// <summary>
+    /// A write or range of a file over <see cref="AssetGrant.MaxWholeReadBytes"/> on a link that did not negotiate
+    /// <see cref="LinkFeatures.AssetStoreLargeV1"/> beside the store and range features (S8 large media M5): 409
+    /// <c>feature_not_negotiated</c>, decided before a slot is taken or a byte of the body read. Such a node compiles a
+    /// 64 MiB grant cap, so it would refuse only after the whole body was spooled.
+    /// </summary>
+    private static Refusal? LargeRefusal(LinkSession session, long size)
+        => LinkFeatures.AllowsAssetSize(session.HasFeature, size) ? null
+            : new(StatusCodes.Status409Conflict, "feature_not_negotiated",
+                $"The node's link did not negotiate {LinkFeatures.AssetStoreLargeV1}: files over {AssetGrant.MaxWholeReadBytes} bytes need a newer Leaf Node.");
+
+    /// <summary>
+    /// Kestrel's request body cap for this request, raised from its default (30,000,000 bytes) to exactly the write's
+    /// declared body, only now: the caller, the switch, the descriptor, the declared length, the node, the slot and the
+    /// spool's room were all checked. A server without the feature (a test host) sets no cap to raise. A cap that can no
+    /// longer change (the body was already being read) refuses rather than reading past it.
+    /// </summary>
+    private static Refusal? RaiseBodyLimit(HttpContext context, long bytes)
+    {
+        if (context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>() is not { } limit) return null;
+        if (limit.IsReadOnly)
+            return new(StatusCodes.Status500InternalServerError, "body_limit_unavailable", "The request body's size limit can no longer be set.");
+        limit.MaxRequestBodySize = bytes;
+        return null;
+    }
+
+    /// <summary>
+    /// How long a node may take after a write's last byte to answer (S8 large media M5): it flushes the file to disk,
+    /// publishes it and hashes it whole again. <see cref="FinishingFixed"/> plus the size at <see cref="FinishingRate"/>
+    /// (about 138 s at 4 GiB); never less than the idle bound.
+    /// </summary>
+    internal TimeSpan FinishingFor(long size)
+    {
+        var bound = FinishingFixed + TimeSpan.FromSeconds((double)size / FinishingRate);
+        return bound > Idle ? bound : Idle;
     }
 
     private bool TryTakeSlot(string nodeId)
@@ -987,10 +1085,12 @@ public sealed class NodeAssetStoreRoutes
         private readonly CancellationTokenSource _linked;
         private readonly TimeSpan _budgetSpan;
         private readonly TimeSpan _idleSpan;
+        private TimeSpan? _finishingSpan;
 
         public Transfer(NodeAssetStoreRoutes routes, HttpContext context, NodeAssetStorageState state, LinkSession session, string keyId,
-            NodeLink.Noise.NoiseKeyPair key, TimeSpan budget, TimeSpan idle)
+            NodeLink.Noise.NoiseKeyPair key, TimeSpan budget, TimeSpan idle, NodeAssetSpoolRoom.Reservation? room = null)
         {
+            Room = room;
             _routes = routes;
             _context = context;
             _state = state;
@@ -1006,6 +1106,9 @@ public sealed class NodeAssetStoreRoutes
 
         public LinkSession Session { get; }
         public CancellationToken Token => _linked.Token;
+
+        /// <summary>This transfer's room on the spool volume (none for a delete or a range).</summary>
+        public NodeAssetSpoolRoom.Reservation? Room { get; }
 
         /// <summary>The OPEN for <paramref name="op"/> with a fresh grant bound to this link session.</summary>
         public AssetOpen Open(string op, NodeAssetDescriptor descriptor)
@@ -1037,12 +1140,32 @@ public sealed class NodeAssetStoreRoutes
             if (_routes.AfterChunk is { } hook) await hook(moved, ct);
         }
 
-        /// <summary>The idle bound starts again.</summary>
+        /// <summary>The idle bound starts again; once finishing, nothing moves until the node's answer, and nothing restarts it.</summary>
         public void Touch()
         {
+            if (Volatile.Read(ref _finishing) != 0) return;
             try
             {
                 _idle.CancelAfter(_idleSpan);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        private int _finishing;
+
+        /// <summary>
+        /// The source's last byte went: from now the node's answer is due within <paramref name="bound"/> (the idle bound's
+        /// timer, rescheduled once), the budget still running.
+        /// </summary>
+        public void Finishing(TimeSpan bound)
+        {
+            if (Interlocked.Exchange(ref _finishing, 1) != 0) return;
+            _finishingSpan = bound;
+            try
+            {
+                _idle.CancelAfter(bound);
             }
             catch (ObjectDisposedException)
             {
@@ -1055,6 +1178,9 @@ public sealed class NodeAssetStoreRoutes
             if (_budget.IsCancellationRequested)
                 return new(StatusCodes.Status504GatewayTimeout, "asset_transfer_budget_exceeded",
                     $"The transfer did not finish within {_budgetSpan.TotalSeconds:0.###} s.");
+            if (_finishingSpan is { } finishing)
+                return new(StatusCodes.Status504GatewayTimeout, "asset_transfer_idle_timeout",
+                    $"The node did not finish the file within {finishing.TotalSeconds:0.###} s of its last byte.");
             return new(StatusCodes.Status504GatewayTimeout, "asset_transfer_idle_timeout",
                 $"Nothing moved for {_idleSpan.TotalSeconds:0.###} s.");
         }
@@ -1077,7 +1203,7 @@ public sealed class NodeAssetStoreRoutes
         AssetErrors.Disabled or AssetErrors.Withdrawn => new(StatusCodes.Status409Conflict, AssetErrors.Disabled,
             "The node's owner has not allowed this Leaf's files there."),
         LinkErrorCodes.ClassNotSupported => new(StatusCodes.Status409Conflict, "feature_not_negotiated",
-            $"The node's link did not negotiate {LinkFeatures.AssetStoreV1}."),
+            "The node refused the operation as one its link did not negotiate."),
         LinkErrorCodes.LinkReset or LinkErrorCodes.Closed => NodeOffline(refused.Code),
         _ => new(StatusCodes.Status502BadGateway, Code(refused.Code), "The node refused or did not complete the transfer."),
     };
@@ -1194,7 +1320,8 @@ public sealed class NodeAssetStoreRoutes
     /// Where a transfer's bytes land: the spool file, counted and hashed as they are written, at most the descriptor's
     /// size (a write past it is recorded and dropped, so the verification refuses it). Never throws into the link.
     /// </summary>
-    private sealed class SpoolStream(FileStream file, long capacity, Func<long, CancellationToken, Task> progress) : Stream
+    private sealed class SpoolStream(FileStream file, long capacity, NodeAssetSpoolRoom.Reservation? room,
+        Func<long, CancellationToken, Task> progress) : Stream
     {
         private readonly IncrementalHash _sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         private long _length;
@@ -1216,6 +1343,7 @@ public sealed class NodeAssetStoreRoutes
             _sha.AppendData(buffer.Span);
             await file.WriteAsync(buffer, cancellationToken);
             _length += buffer.Length;
+            room?.Wrote(buffer.Length);
             try
             {
                 await progress(_length, cancellationToken);

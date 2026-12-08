@@ -67,8 +67,18 @@ public sealed record AssetGrant(
     /// <summary>Tolerated difference between the controller's clock and the node's, on <see cref="NotBefore"/> only.</summary>
     public const int ClockSkewSeconds = 5;
 
-    /// <summary>The largest asset a node stores or serves (design B5: 64 MiB per file; large media is a separate design).</summary>
-    public const long MaxBytes = 64L * 1024 * 1024;
+    /// <summary>
+    /// The largest file a write or range grant names (S8 large media M5: 4 GiB per file, inclusive). A node accepts such a
+    /// grant above <see cref="MaxWholeReadBytes"/> only on a link that negotiated <see cref="LinkFeatures.AssetStoreLargeV1"/>.
+    /// </summary>
+    public const long MaxBytes = 4L * 1024 * 1024 * 1024;
+
+    /// <summary>
+    /// The largest file a whole read moves (design B5, kept by M5): a read is hashed whole before its first byte and spooled
+    /// whole by RedCompute, so a larger file is read in ranges. Also the most any operation names on a link without
+    /// <see cref="LinkFeatures.AssetStoreLargeV1"/>.
+    /// </summary>
+    public const long MaxWholeReadBytes = 64L * 1024 * 1024;
 
     /// <summary>The SHA-256 of no bytes: what a delete grant binds.</summary>
     public const string EmptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -139,7 +149,13 @@ public sealed record AssetGrant(
     private bool HasValidFields() =>
         IsField(Verb) && IsField(LeafInstallId) && IsField(ControllerKeyId) && IsField(LinkSessionId) && IsField(NodeId)
         && IsField(OperationId) && IsField(AssetId) && IsField(Jti) && Generation >= 0 && IsVerb(Verb)
-        && (Verb == DeleteVerb ? Size == 0 && Sha256 == EmptySha256 : Verb == RangeVerb ? Size is >= 1 and <= MaxBytes : Size is >= 0 and <= MaxBytes)
+        && Verb switch
+        {
+            DeleteVerb => Size == 0 && Sha256 == EmptySha256,
+            ReadVerb => Size is >= 0 and <= MaxWholeReadBytes,
+            RangeVerb => Size is >= 1 and <= MaxBytes,
+            _ => Size is >= 0 and <= MaxBytes,
+        }
         && AssetIds.IsSha256(Sha256) && Signature is not null
         && (Verb is WriteVerb or RangeVerb ? BlockSize == AssetBlocks.BlockSize && AssetIds.IsSha256(BlockListRoot) : BlockSize is null && BlockListRoot is null)
         && (Verb == RangeVerb ? IsRange(FirstBlock, BlockCount, Size) : FirstBlock is null && BlockCount is null);

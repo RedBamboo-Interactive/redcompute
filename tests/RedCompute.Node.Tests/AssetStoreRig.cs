@@ -153,17 +153,20 @@ public abstract class AssetStoreRig : IAsyncLifetime
 
     /// <summary>
     /// NodeHub in miniature: the controller key answers the Noise handshake and the server lists asset.store.v1, and
-    /// asset.store.range.v1 unless <paramref name="range"/> is false.
+    /// asset.store.range.v1 unless <paramref name="range"/> is false, and asset.store.large.v1 (M5) with it unless
+    /// <paramref name="large"/> is false (an RC from before M5).
     /// </summary>
-    private protected async Task<LinkSession> StartAsync(bool range = true)
+    private protected async Task<LinkSession> StartAsync(bool range = true, bool large = true)
     {
         _server = new LinkServer(new LinkServerOptions
         {
             ServerEpoch = "epoch-1",
             HandlerFactory = _ => _side = new ServerSide(),
-            Features = range
-                ? [.. LinkedAgent.Phase4Features, LinkFeatures.AssetStoreV1, LinkFeatures.AssetStoreRangeV1]
-                : [.. LinkedAgent.Phase4Features, LinkFeatures.AssetStoreV1],
+            Features = range && large
+                ? [.. LinkedAgent.Phase4Features, LinkFeatures.AssetStoreV1, LinkFeatures.AssetStoreRangeV1, LinkFeatures.AssetStoreLargeV1]
+                : range
+                    ? [.. LinkedAgent.Phase4Features, LinkFeatures.AssetStoreV1, LinkFeatures.AssetStoreRangeV1]
+                    : [.. LinkedAgent.Phase4Features, LinkFeatures.AssetStoreV1],
             Secure = async (transport, nodeId, ct) => (await NoiseLink.AcceptAsync(transport, new NoiseResponderOptions
             {
                 NodeId = nodeId,

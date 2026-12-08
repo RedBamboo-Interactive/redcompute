@@ -122,12 +122,19 @@ public sealed class AssetGrantTests : IDisposable
     }
 
     [Fact]
-    public void Sizes_are_at_most_64_mib_and_a_delete_names_no_bytes()
+    public void A_read_is_at_most_64_mib_a_write_at_most_4_gib_and_a_delete_names_no_bytes()
     {
-        Assert.Throws<ArgumentException>(() => Issue(size: AssetGrant.MaxBytes + 1));
+        // Per verb (S8 large media M5): a whole read stays at 64 MiB, a write goes to 4 GiB inclusive.
+        Assert.Equal(64L * 1024 * 1024, AssetGrant.MaxWholeReadBytes);
+        Assert.Equal(4L * 1024 * 1024 * 1024, AssetGrant.MaxBytes);
+        Assert.Throws<ArgumentException>(() => Issue(size: AssetGrant.MaxWholeReadBytes + 1));
+        Assert.Throws<ArgumentException>(() => Issue(size: AssetGrant.MaxBytes));
+        Assert.Null(Issue(size: AssetGrant.MaxWholeReadBytes).Verify(_controller.PublicKey, _binding, Now));
+        Assert.Null(Issue(verb: AssetGrant.WriteVerb, size: AssetGrant.MaxWholeReadBytes + 1).Verify(_controller.PublicKey, _binding, Now));
+        Assert.Null(Issue(verb: AssetGrant.WriteVerb, size: AssetGrant.MaxBytes - 1).Verify(_controller.PublicKey, _binding, Now));
+        Assert.Null(Issue(verb: AssetGrant.WriteVerb, size: AssetGrant.MaxBytes).Verify(_controller.PublicKey, _binding, Now));
         Assert.Throws<ArgumentException>(() => Issue(verb: AssetGrant.WriteVerb, size: AssetGrant.MaxBytes + 1));
         Assert.Throws<ArgumentException>(() => Issue(size: -1));
-        Assert.Null(Issue(size: AssetGrant.MaxBytes).Verify(_controller.PublicKey, _binding, Now));
         Assert.Throws<ArgumentException>(() => Issue(verb: AssetGrant.DeleteVerb, size: 1000, sha: AssetGrant.EmptySha256));
         Assert.Throws<ArgumentException>(() => Issue(verb: AssetGrant.DeleteVerb, size: 0, sha: Sha));
         Assert.Throws<ArgumentException>(() => Issue(verb: "asset.list.v1"));

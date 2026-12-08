@@ -23,7 +23,8 @@ public sealed class AssetStoreRangeHostTests : AssetStoreRig
     public async Task The_range_feature_is_listed_exactly_while_the_store_is_on()
     {
         Assert.Equal(AgentIdentity.Features, AgentIdentity.FeaturesFor(false));
-        Assert.Equal([.. AgentIdentity.Features, LinkFeatures.AssetStoreV1, LinkFeatures.AssetStoreRangeV1], AgentIdentity.FeaturesFor(true));
+        Assert.Equal([.. AgentIdentity.Features, LinkFeatures.AssetStoreV1, LinkFeatures.AssetStoreRangeV1, LinkFeatures.AssetStoreLargeV1],
+            AgentIdentity.FeaturesFor(true));
 
         var session = await StartAsync();
         Assert.False(session.HasFeature(LinkFeatures.AssetStoreV1));

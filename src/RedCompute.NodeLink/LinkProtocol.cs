@@ -76,6 +76,20 @@ public static class LinkFeatures
     /// on a link that did not negotiate it is refused like an un-negotiated asset operation.
     /// </summary>
     public const string AssetStoreRangeV1 = "asset.store.range.v1";
+
+    /// <summary>
+    /// S8 large media M5: write and range grants of files over <see cref="Assets.AssetGrant.MaxWholeReadBytes"/> (64 MiB)
+    /// up to <see cref="Assets.AssetGrant.MaxBytes"/> (4 GiB, inclusive). A whole read stays at most 64 MiB. A node lists it
+    /// beside <see cref="AssetStoreV1"/> and <see cref="AssetStoreRangeV1"/>, under exactly their condition (its store
+    /// enabled); the server lists it only while armed. It counts only with both of them: a node built before it negotiates
+    /// range but compiles a 64 MiB grant cap, so the server sends it nothing larger, and a node refuses a larger OPEN on a
+    /// link that did not negotiate it.
+    /// </summary>
+    public const string AssetStoreLargeV1 = "asset.store.large.v1";
+
+    /// <summary>Whether a link with <paramref name="has"/> may carry a write or range of <paramref name="size"/> bytes.</summary>
+    public static bool AllowsAssetSize(Func<string, bool> has, long size) =>
+        size <= Assets.AssetGrant.MaxWholeReadBytes || (has(AssetStoreV1) && has(AssetStoreRangeV1) && has(AssetStoreLargeV1));
 }
 
 public sealed record AgentInfo(string Version, string Os, string Arch);
