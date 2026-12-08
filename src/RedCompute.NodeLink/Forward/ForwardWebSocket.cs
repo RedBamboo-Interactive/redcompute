@@ -146,6 +146,8 @@ public sealed class ForwardWebSocket : WebSocket, IChannelHandler
                     break;
                 case WebSocketState.CloseSent or WebSocketState.Closed:
                     return Task.CompletedTask;
+                case WebSocketState.Aborted when _resetCode == LinkErrorCodes.LinkReset:
+                    throw new WebSocketException(WebSocketError.ConnectionClosedPrematurely, $"The forward was reset ({_resetCode}).");
                 default:
                     throw new WebSocketException(WebSocketError.InvalidState, $"The WebSocket is {_state}.");
             }

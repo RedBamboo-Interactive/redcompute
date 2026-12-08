@@ -6,6 +6,7 @@ using System.Text.Json;
 using RedCompute.NodeLink;
 using RedCompute.NodeLink.Forward;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace RedCompute.NodeLink.Tests;
 
@@ -14,7 +15,7 @@ namespace RedCompute.NodeLink.Tests;
 /// against the node's <see cref="ForwardHost"/> and a fake runtime.
 /// </summary>
 [Collection(TimingCollection.Name)]
-public sealed class ForwardTests
+public sealed class ForwardTests(ITestOutputHelper output)
 {
     private sealed class Rig : IAsyncDisposable
     {
@@ -361,6 +362,20 @@ public sealed class ForwardTests
     }
 
     [Fact]
+    public async Task Closing_a_locally_aborted_websocket_reports_invalid_state()
+    {
+        await using var rig = await StartAsync();
+        using var socket = await rig.Client.ConnectWebSocketAsync(FakeRuntime.Runtime, "/ws", "seed=1&count=0");
+
+        socket.Abort();
+        Assert.Equal(WebSocketState.Aborted, socket.State);
+        Assert.Equal(LinkErrorCodes.Closed, Assert.IsType<ForwardWebSocket>(socket).ResetCode);
+        var close = await Assert.ThrowsAsync<WebSocketException>(() =>
+            socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", CancellationToken.None));
+        Assert.Equal(WebSocketError.InvalidState, close.WebSocketErrorCode);
+    }
+
+    [Fact]
     public async Task A_server_restart_fails_in_flight_exchanges_link_reset_promptly()
     {
         await using var rig = await StartAsync(runtime: new FakeRuntime { BlobChunkDelay = TimeSpan.FromMilliseconds(5) });
@@ -384,6 +399,14 @@ public sealed class ForwardTests
         var ws = await Assert.ThrowsAsync<WebSocketException>(() => socket.ReceiveAsync(new byte[10], CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(WebSocketState.Aborted, socket.State);
         Assert.True(DateTime.UtcNow - before < TimeSpan.FromSeconds(3));
+
+        var forward = Assert.IsType<ForwardWebSocket>(socket);
+        Assert.Equal(LinkErrorCodes.LinkReset, forward.ResetCode);
+        var close = await Assert.ThrowsAsync<WebSocketException>(() =>
+            socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(5));
+        output.WriteLine($"Reset {forward.ResetCode} was recorded while {forward.State} before close returned {close.WebSocketErrorCode}.");
+        Assert.Equal(WebSocketError.ConnectionClosedPrematurely, close.WebSocketErrorCode);
+
         await Wait.UntilAsync(() => rig.Client.OpenExchanges == 0, what: "the server's table to empty");
     }
 
