@@ -89,6 +89,24 @@ public sealed class ConfinedFile : IDisposable
         throw new AssetRefusedException(AssetErrors.UnsafePath, "Confined asset reads exist on Windows and Linux only.");
     }
 
+    /// <summary>
+    /// Opens a write's staged file, <see cref="AssetStoreHost.TemporaryName"/> of <paramref name="assetId"/> at
+    /// <paramref name="generation"/>, with exactly the confinement of <see cref="Open(string, IReadOnlyList{string}, string)"/>
+    /// (a plain file with one link whose final path is the held root's plus that name): its bytes are verified before it is
+    /// published (S8 large media M5). Only that name shape: the id is the kernel's grammar, the generation 0 or more.
+    /// </summary>
+    public static ConfinedFile OpenStaged(string trustedBase, IReadOnlyList<string> below, string assetId, long generation)
+    {
+        if (!AssetIds.IsAssetId(assetId) || generation < 0) throw new AssetRefusedException(AssetErrors.IdInvalid, "The name is not an asset id.");
+        var name = AssetStoreHost.TemporaryName(assetId, generation);
+        if (!IsPlainName(name)) throw new AssetRefusedException(AssetErrors.IdInvalid, "The staged name is not a plain file name.");
+        if (string.IsNullOrEmpty(trustedBase) || below.Count == 0 || !below.All(IsPlainName))
+            throw new ArgumentException("The root is plain folder names below a base.", nameof(below));
+        if (OperatingSystem.IsWindows()) return OpenWindows(trustedBase, below, name);
+        if (OperatingSystem.IsLinux()) return OpenLinux(trustedBase, below, name, LinuxRootWalk.Auto);
+        throw new AssetRefusedException(AssetErrors.UnsafePath, "Confined asset reads exist on Windows and Linux only.");
+    }
+
     internal static bool IsPlainName(string component) =>
         component is { Length: > 0 and <= 255 } and not ("." or "..")
         && component.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.');

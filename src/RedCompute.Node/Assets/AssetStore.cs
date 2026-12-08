@@ -80,6 +80,10 @@ public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
     /// <summary>Opens a stored file by handle, confined below the node's data folder (<see cref="ConfinedFile"/>).</summary>
     public ConfinedFile OpenConfined(string nodeId, string assetId) => ConfinedFile.Open(paths.Data, Below(nodeId), assetId);
 
+    /// <summary>A write's staged file (<see cref="AssetStoreHost.TemporaryName"/>), opened by handle with the files' confinement.</summary>
+    public ConfinedFile OpenStaged(string nodeId, string assetId, long generation) =>
+        ConfinedFile.OpenStaged(paths.Data, Below(nodeId), assetId, generation);
+
     /// <summary>The pairing's <c>files</c> folder, held for writes (<see cref="ConfinedFolder"/>).</summary>
     public ConfinedFolder OpenFolder(string nodeId) => ConfinedFolder.Open(paths.Data, Below(nodeId));
 
@@ -229,6 +233,50 @@ public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
             var assets = new Dictionary<string, StoredAsset>(state.Assets, StringComparer.Ordinal) { [assetId] = asset };
             return state with { Assets = assets };
         });
+    }
+
+    /// <summary>
+    /// Publishes a write whose staged file <paramref name="temporary"/> (in the held <paramref name="files"/>) was verified,
+    /// and records it, in one short step under <c>store.lock</c> (S8 large media M5), so a delete (<see cref="Delete"/>, the
+    /// same lock) or the owner turning the store off is ordered entirely before or after it:
+    /// <list type="number">
+    /// <item>the store is still on (<see cref="AssetErrors.Withdrawn"/>) and holds no newer generation
+    /// (<see cref="AssetErrors.GenerationStale"/>): nothing published, the caller deletes its temporary file;</item>
+    /// <item>the rename over the id, the published file opened through the confinement at the expected length, the block
+    /// list kept, the manifest entry saved;</item>
+    /// <item>any failure after the rename withdraws this write's file and block list under the same lock (the manifest is
+    /// not changed: an older generation's entry the rename replaced the bytes of then names a missing file, never other
+    /// bytes), and is rethrown.</item>
+    /// </list>
+    /// The full hash ran on the staged file before this (<see cref="OpenStaged"/>), so the lock is never held for it.
+    /// </summary>
+    public void Publish(string nodeId, string assetId, StoredAsset asset, ConfinedFolder files, string temporary, ConfinedFolder blocks,
+        byte[] hashList)
+    {
+        var root = Root(nodeId);
+        if (!Directory.Exists(root)) throw new AssetRefusedException(AssetErrors.Disabled, "This Leaf's store was never turned on here.");
+        using var held = Lock(Path.Combine(root, LockFileName));
+        var state = Load(nodeId);
+        if (!state.Enabled) throw new AssetRefusedException(AssetErrors.Withdrawn, "The node's owner turned the store off during the write.");
+        if (state.Assets.TryGetValue(assetId, out var stored) && stored.Generation > asset.Generation)
+            throw new AssetRefusedException(AssetErrors.GenerationStale, $"Generation {stored.Generation} was stored meanwhile.");
+        files.Replace(temporary, assetId);
+        try
+        {
+            using (var published = OpenConfined(nodeId, assetId))
+                if (published.Length != asset.Size)
+                    throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The published file is not the bytes written.");
+            KeepBlockList(blocks, assetId, asset.Generation, hashList);
+            Save(state with { Assets = new Dictionary<string, StoredAsset>(state.Assets, StringComparer.Ordinal) { [assetId] = asset } });
+        }
+        catch
+        {
+            // Withdrawn under the lock: no delete or later write saw the unrecorded file. A file or list that does not go
+            // stays named by no entry, as an interrupted write before M5 left one.
+            blocks.Delete(assetId);
+            files.Delete(assetId);
+            throw;
+        }
     }
 
     /// <summary>

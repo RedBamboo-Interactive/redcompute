@@ -25,11 +25,14 @@ namespace RedCompute.Node.Assets;
 /// new <c>.&lt;id&gt;.&lt;generation&gt;.tmp</c> in the confined folder (<see cref="TemporaryName"/>: the leading dot is a name no
 /// asset id can take, so a write never deletes or overwrites another asset; one write per asset id at a time) (a wrong block: <see cref="AssetErrors.IntegrityMismatch"/>
 /// naming its index); at the server's CLOSE, every block present, the server's trailer, and last the whole file's size
-/// and SHA-256 against the grant; the file is flushed, renamed over the id, opened again through the confined open and
-/// hashed, its block list kept in <c>blocks/&lt;id&gt;</c> (replacing an older generation's), then recorded in the manifest
-/// (with the block size and root) and the node closes with
-/// <see cref="AssetWriteTrailer"/>. A RESET, a refusal or any failure deletes the temporary file and records nothing.</item>
-/// <item><b>delete</b>: only when the manifest holds exactly the grant's generation; CLOSE <c>{"deleted": bool}</c>.</item>
+/// and SHA-256 against the grant; the file is flushed, opened again under its staged name through the confined open and
+/// hashed (cancellable: nothing is published yet), then committed in one short step under the store's lock
+/// (<see cref="AssetStore.Publish"/>: renamed over the id, its block list kept in <c>blocks/&lt;id&gt;</c>, replacing an
+/// older generation's, and recorded in the manifest with the block size and root, or withdrawn whole), and the node
+/// closes with <see cref="AssetWriteTrailer"/>. A RESET, a refusal or any failure before the commit deletes the temporary
+/// file and records nothing; a RESET during the commit does not interrupt it.</item>
+/// <item><b>delete</b>: after any write of the same id in flight has ended (<see cref="DeleteWaitsForWrite"/>), only when
+/// the manifest holds exactly the grant's generation; CLOSE <c>{"deleted": bool}</c>.</item>
 /// <item><b>range</b> (S8 large media M1, only on a link that negotiated <see cref="LinkFeatures.AssetStoreRangeV1"/>, in
 /// its own pool of <see cref="MaxConcurrentRanges"/>): the store on, the id's grammar, the stored generation, size,
 /// SHA-256 and block-list root against the grant, the kept list (<see cref="AssetErrors.BlockListMissing"/> when the
@@ -68,10 +71,19 @@ public sealed class AssetStoreHost
     private readonly ConcurrentDictionary<Exchange, LinkChannelHandle> _live = new();
 
     /// <summary>
-    /// The asset ids a write is in flight for, compared without case (a Windows folder does): a second write of one
-    /// would share its temporary name or race its publish, so it is refused <see cref="AssetErrors.Busy"/>.
+    /// The asset ids a write is in flight for, compared without case (a Windows folder does), each with a task that
+    /// completes when that write has ended (published and recorded, or cleaned up): a second write of one would share its
+    /// temporary name or race its publish, so it is refused <see cref="AssetErrors.Busy"/>; a delete of one waits for it
+    /// (<see cref="DeleteWaitsForWrite"/>).
     /// </summary>
-    private readonly ConcurrentDictionary<string, byte> _writing = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, TaskCompletionSource> _writing = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// How long a delete waits for a write of the same asset id to end before it is refused <see cref="AssetErrors.Busy"/>
+    /// (inside RedCompute's 10 s idle bound). A write the server reset ends at once, or after its short commit
+    /// (<see cref="AssetStore.Publish"/>), so a withdrawal that follows a cancelled write never runs beside it.
+    /// </summary>
+    public static readonly TimeSpan DeleteWaitsForWrite = TimeSpan.FromSeconds(5);
     private int _active;
     private int _activeRanges;
     private long _pendingBytes;
@@ -99,10 +111,16 @@ public sealed class AssetStoreHost
     internal AssetReplayGuard ReplayGuard => _replay;
 
     /// <summary>
-    /// Tests only: awaited when a write's file is flushed to disk, before it is published and hashed again (the finishing
-    /// stage RedCompute bounds after the last byte, M5).
+    /// Tests only: awaited when a write's file is flushed to disk, before its staged bytes are hashed again (the
+    /// finishing stage RedCompute bounds after the last byte, M5); a RESET here, as during the hash, publishes nothing.
     /// </summary>
     internal Func<CancellationToken, Task>? BeforePublish { get; set; }
+
+    /// <summary>
+    /// Tests only: called once a write's staged file verified, just before its commit (<see cref="AssetStore.Publish"/>),
+    /// which no RESET interrupts from here on.
+    /// </summary>
+    internal Action? BeforeCommit { get; set; }
 
     /// <summary>Tests only: called with each range OPEN this node accepted.</summary>
     internal Action<ChannelOpenInfo>? RangeAccepted { get; set; }
@@ -554,6 +572,7 @@ public sealed class AssetStoreHost
         private long _reserved;
         private int _cleaned;
         private bool _claimed;
+        private readonly TaskCompletionSource _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         private string TemporaryName => AssetStoreHost.TemporaryName(Open.AssetId, Open.Grant.Generation);
 
@@ -568,7 +587,7 @@ public sealed class AssetStoreHost
                 var state = Host.LoadFor(NodeId, Open);
                 if (AssetStore.CaseAlias(state, Open.AssetId) is not null)
                     throw new AssetRefusedException(AssetErrors.IdConflict, "The store holds an asset whose id differs from this one only in case.");
-                if (!Host._writing.TryAdd(Open.AssetId, 0))
+                if (!Host._writing.TryAdd(Open.AssetId, _done))
                     throw new AssetRefusedException(AssetErrors.Busy, "Another write of this asset is in flight.");
                 _claimed = true;
                 if (state.Assets.TryGetValue(Open.AssetId, out var stored))
@@ -684,15 +703,30 @@ public sealed class AssetStoreHost
                 Cancellation.Token.ThrowIfCancellationRequested();
                 if (Host.BeforePublish is { } beforePublish) await beforePublish(Cancellation.Token);
 
-                _folder!.Replace(TemporaryName, Open.AssetId);
-                using (var published = Host._store.OpenConfined(NodeId, Open.AssetId))
-                    if (published.Length != Open.Grant.Size || published.ComputeSha256(Cancellation.Token) != Open.Grant.Sha256)
-                        throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The published file is not the bytes written.");
-                // The list received (it hashed to the grant's root and every block matched it) is kept for later ranges.
-                AssetStore.KeepBlockList(_blocks!, Open.AssetId, Open.Grant.Generation, _list);
-                Host._store.RecordWrite(NodeId, Open.AssetId,
-                    new StoredAsset(Open.Grant.Generation, Open.Grant.Size, sha, Host._time.GetUtcNow(), AssetBlocks.BlockSize, root));
-                channel.Close(new AssetWriteTrailer(_bytes, sha, AssetBlocks.BlockSize, root).Encode());
+                // The bytes on the disk, read back through the confinement under their staged name, while a RESET still
+                // stops everything (S8 large media M5: at 4 GiB this is the long step). Nothing is published yet, so a
+                // RESET here only deletes the temporary file.
+                using (var staged = Host._store.OpenStaged(NodeId, Open.AssetId, Open.Grant.Generation))
+                    if (staged.Length != Open.Grant.Size || staged.ComputeSha256(Cancellation.Token) != Open.Grant.Sha256)
+                        throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The file written is not the bytes received.");
+                Cancellation.Token.ThrowIfCancellationRequested();
+
+                // The commit, short and under the store's lock: the store still on, no newer generation, the rename, the
+                // published file's confined open and length, the block list kept (for later ranges), the manifest entry;
+                // a failure after the rename withdraws this write's file and list. From here a RESET no longer interrupts:
+                // the write is recorded, or nothing of it stays.
+                Host.BeforeCommit?.Invoke();
+                Host._store.Publish(NodeId, Open.AssetId,
+                    new StoredAsset(Open.Grant.Generation, Open.Grant.Size, sha, Host._time.GetUtcNow(), AssetBlocks.BlockSize, root),
+                    _folder!, TemporaryName, _blocks!, _list);
+                try
+                {
+                    channel.Close(new AssetWriteTrailer(_bytes, sha, AssetBlocks.BlockSize, root).Encode());
+                }
+                catch (Exception error) when (error is InvalidOperationException or ObjectDisposedException or LinkChannelResetException)
+                {
+                    // Reset meanwhile: the write is recorded all the same; a delete of this generation removes it.
+                }
                 Clean();
                 End("ok", _bytes);
                 Host.StoreChanged?.Invoke();
@@ -776,18 +810,32 @@ public sealed class AssetStoreHost
             _blocks?.Dispose();
             Interlocked.Add(ref Host._pendingBytes, -_reserved);
             _reserved = 0;
-            if (_claimed) Host._writing.TryRemove(Open.AssetId, out _);
+            if (_claimed) Host._writing.TryRemove(new KeyValuePair<string, TaskCompletionSource>(Open.AssetId, _done));
+            _done.TrySetResult();
         }
     }
 
     private sealed class DeleteExchange(AssetStoreHost host, string nodeId, AssetOpen open, string linkSessionId)
         : Exchange(host, nodeId, open, linkSessionId)
     {
-        protected override Task RunAsync(LinkChannelHandle channel)
+        protected override async Task RunAsync(LinkChannelHandle channel)
         {
             try
             {
                 Host.LoadFor(NodeId, Open);
+                // A write of this id in flight ends first (published and recorded, or nothing of it kept), so a withdrawal
+                // never answers "absent" while that write is about to record its file.
+                if (Host._writing.TryGetValue(Open.AssetId, out var write))
+                {
+                    try
+                    {
+                        await write.Task.WaitAsync(DeleteWaitsForWrite, Cancellation.Token);
+                    }
+                    catch (TimeoutException)
+                    {
+                        throw new AssetRefusedException(AssetErrors.Busy, "A write of this asset is in flight.");
+                    }
+                }
                 Cancellation.Token.ThrowIfCancellationRequested();
                 var deleted = Host._store.Delete(NodeId, Open.AssetId, Open.Grant.Generation);
                 channel.Close(AssetStoreClient.DeletedPayload(deleted));
@@ -808,7 +856,6 @@ public sealed class AssetStoreHost
                 TryReset(channel, AssetErrors.WriteFailed, "The node could not delete the asset.");
                 End(AssetErrors.WriteFailed, 0);
             }
-            return Task.CompletedTask;
         }
     }
 }
