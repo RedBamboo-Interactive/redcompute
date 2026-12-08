@@ -471,8 +471,8 @@ public sealed class NodeAssetLargeTests : NodeAssetRouteRig
     public async Task A_node_that_takes_longer_than_the_idle_bound_to_publish_still_answers_within_the_finishing_bound()
     {
         await LinkAsync();
-        var idle = TimeSpan.FromSeconds(1);
-        var routes = LargeRoutes(idle: idle, finishingFixed: TimeSpan.FromSeconds(15));
+        var idle = TimeSpan.FromSeconds(3); // comfortably above any gap between two chunks under load
+        var routes = LargeRoutes(idle: idle, finishingFixed: TimeSpan.FromSeconds(20));
         var host = await HostAsync(routes);
         BeforePublish(ct => Task.Delay(idle + TimeSpan.FromSeconds(3), ct));
         var asset = Asset(2 * MiB + 3);
@@ -491,7 +491,7 @@ public sealed class NodeAssetLargeTests : NodeAssetRouteRig
     public async Task Without_a_finishing_bound_the_same_node_times_out_and_keeps_nothing()
     {
         await LinkAsync();
-        var idle = TimeSpan.FromSeconds(1);
+        var idle = TimeSpan.FromSeconds(3); // comfortably above any gap between two chunks under load
         var routes = LargeRoutes(idle: idle, finishingFixed: TimeSpan.Zero, finishingRate: double.PositiveInfinity);
         var host = await HostAsync(routes);
         BeforePublish(ct => Task.Delay(idle + TimeSpan.FromSeconds(3), ct));
