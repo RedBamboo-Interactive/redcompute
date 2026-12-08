@@ -69,7 +69,8 @@ public sealed class ExecutionHostGuardTests
         ("the durable writer (N23): the one way a file is replaced, beneath the local host's ReplaceAtomically and SetAside and the allowlisted stores here; it writes only the path its caller already owns", [
             "RedCompute.Core.Storage.DurableFile",
         ]),
-        ("server state: node storage (S8 product surface): the kernel's switch, one small file written through DurableFile under RedCompute's data root, and the read and write routes' spool, private temporary files under the data root deleted on close and swept at startup; no path comes from a request", [
+        ("server state: node storage (S8 product surface): the kernel's switch, one small file written through DurableFile under RedCompute's data root, and the read and write routes' spool, private temporary files under the data root deleted on close and swept at startup, and the spool room (M5), which creates that spool folder and asks the OS for the free space and size of the filesystem holding it (GetDiskFreeSpaceExW or statvfs); no path comes from a request", [
+            "RedCompute.App.Services.Nodes.NodeAssetSpoolRoom",
             "RedCompute.App.Services.Nodes.NodeAssetStorage",
             "RedCompute.App.Services.Nodes.NodeAssetStoreRoutes",
         ]),
