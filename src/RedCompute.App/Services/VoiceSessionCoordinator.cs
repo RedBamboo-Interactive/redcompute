@@ -69,7 +69,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         public required IVoiceSessionProvider Provider { get; init; }
         public required string ProviderName { get; init; }
         public required string Model { get; init; }
-        public required string Voice { get; init; }
+        public required string Voice { get; set; }
         public required string DiscussionId { get; init; }
         public required string AiSessionId { get; init; }
         public required JobProvenance Provenance { get; init; }
@@ -269,6 +269,25 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                 throw;
             }
             return true;
+        }
+        finally { state.Gate.Release(); }
+    }
+
+    public async Task<VoiceBackendUpdateOutcome> SetNextVoiceAsync(string id, string voice, string? userId,
+        bool trustedInfrastructure, CancellationToken ct)
+    {
+        if (!_sessions.TryGetValue(id, out var state) || !CanAccess(state, userId, trustedInfrastructure))
+            return VoiceBackendUpdateOutcome.NotFound;
+        if (state.Provider is not IVoicePipelineOptions pipeline) return VoiceBackendUpdateOutcome.Unsupported;
+        await state.Gate.WaitAsync(ct);
+        try
+        {
+            if (state.Status is "closing" or "closed" or "error") return VoiceBackendUpdateOutcome.Closed;
+            try { await pipeline.SetNextVoiceAsync(state.ProviderSessionId, voice, ct); }
+            catch (KeyNotFoundException) { return VoiceBackendUpdateOutcome.Closed; }
+            var slash = state.Voice.IndexOf('/');
+            state.Voice = slash > 0 ? state.Voice[..(slash + 1)] + voice : voice;
+            return VoiceBackendUpdateOutcome.Sent;
         }
         finally { state.Gate.Release(); }
     }

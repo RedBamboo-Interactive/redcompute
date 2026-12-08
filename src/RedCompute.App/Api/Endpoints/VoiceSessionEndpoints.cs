@@ -13,6 +13,12 @@ public static class VoiceSessionEndpoints
     public static void Map(EndpointRegistry endpoints, CapabilityRegistry registry,
         VoiceSessionCoordinator coordinator)
     {
+        endpoints.MapGet("/voice-session/options", "List local Voice Session and speech provider choices", async (HttpContext ctx) =>
+        {
+            NoStore(ctx);
+            return Results.Ok(await VoiceCallOptions.ReadAsync(registry, ctx.RequestAborted));
+        });
+
         endpoints.MapPost("/voice-session/sessions", "Create a provider-neutral WebRTC voice session", async (HttpContext ctx) =>
         {
             NoStore(ctx);
@@ -34,6 +40,20 @@ public static class VoiceSessionEndpoints
                 : CapabilityPreflight.FindProviderByReference(capability!, requestedProvider);
             if (backend is not IVoiceSessionProvider provider)
                 return Error(503, "provider_not_configured", "No voice-session provider is configured");
+            var voice = String(body, "voice");
+            if (String(body, "speechProvider") is { } speechProvider)
+            {
+                if (provider is not IVoicePipelineOptions pipeline || !VoiceId.IsValid(voice))
+                    return Error(422, "invalid_voice_selection", "Select a speech provider and voice supported by this call provider");
+                if (VoiceCallOptions.ResolveSpeech(registry, pipeline, speechProvider) is not { } speech)
+                    return Error(422, "speech_provider_unavailable", "Allow a live speech provider in Voice Pipeline settings");
+                var choices = await VoiceCallOptions.ReadAsync(registry, ctx.RequestAborted);
+                var selected = choices.Providers.FirstOrDefault(option => option.Id == provider.VoiceProviderId);
+                var issue = selected?.UnavailableReason ?? await VoiceCallOptions.UnavailableAsync(registry, "tts", speech.Backend, ctx.RequestAborted);
+                if (issue is not null) return Error(503, "voice_provider_unavailable", issue);
+                voice = $"{speech.Reference}/{voice}";
+            }
+
             var provenance = JobProvenanceHttp.Resolve(ctx, "/voice-session/sessions");
             var callbackAccessToken = SessionExecutionToken.Issue(
                 ctx, provider.VoiceProviderId, provider.VoiceProviderId, CallbackTokenLifetime);
@@ -44,7 +64,7 @@ public static class VoiceSessionEndpoints
             {
                 var admission = await coordinator.CreateAsync(provider, new(
                     offerSdp!, String(body, "model") ?? provider.DefaultModel,
-                    String(body, "voice") ?? provider.DefaultVoice, instructions!, discussionId!, aiSessionId!, provenance,
+                    voice ?? provider.DefaultVoice, instructions!, discussionId!, aiSessionId!, provenance,
                     History(body), callbackAccessToken),
                     ctx.RequestAborted);
                 return Results.Json(new
@@ -159,6 +179,25 @@ public static class VoiceSessionEndpoints
                     delivery = new { type = "string", @enum = new[] { "sent", "queued", "duplicate" } },
                 },
             });
+
+        endpoints.MapPost("/voice-session/sessions/{id}/voice", "Change the pipeline voice for subsequent replies", async (HttpContext ctx, string id) =>
+        {
+            NoStore(ctx);
+            JsonElement body;
+            try { body = await ctx.Request.ReadFromJsonAsync<JsonElement>(ctx.RequestAborted); }
+            catch { return Error(400, "invalid_body", "Request body must be valid JSON"); }
+            var voice = String(body, "voice");
+            if (!VoiceId.IsValid(voice)) return Error(422, "invalid_voice", "Select a valid voice ID");
+            var result = await coordinator.SetNextVoiceAsync(id, voice!, UserInfoHelper.ResolveUserId(ctx),
+                IsTrustedInfrastructure(ctx), ctx.RequestAborted);
+            return result switch
+            {
+                VoiceBackendUpdateOutcome.NotFound => Results.NotFound(new { error = "not_found" }),
+                VoiceBackendUpdateOutcome.Unsupported => Error(409, "reconnect_required", "Reconnect to change this provider's voice"),
+                VoiceBackendUpdateOutcome.Closed => Error(409, "voice_session_closed", "The voice session is closed"),
+                _ => Results.Ok(new { voice, effective = "next_reply" }),
+            };
+        });
 
         endpoints.MapPost("/voice-session/sessions/{id}/close", "Gracefully close a voice session", async (HttpContext ctx, string id) =>
         {

@@ -10,7 +10,7 @@ public static class EphemeralErrorCodes
     /// <summary>The named provider does not exist on this node. An ephemeral call never falls back to another one.</summary>
     public const string ProviderNotFound = "provider_not_found";
     public const string ProviderNotRunning = "provider_not_running";
-    /// <summary>Only providers that proxy a local backend can be called ephemerally.</summary>
+    /// <summary>Only local proxy providers or explicitly supported live speech engines can be called ephemerally.</summary>
     public const string ProviderNotSupported = "provider_not_supported";
     public const string ValidationFailed = "validation_failed";
     public const string PrepareFailed = "prepare_failed";

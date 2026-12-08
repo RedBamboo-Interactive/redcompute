@@ -20,7 +20,8 @@ internal sealed class SpeechCapabilities
     private readonly IVoiceCapabilityCalls _calls;
     private readonly VoiceCallAuthorization _authorization;
     private readonly VoicePipelineSettings _settings;
-    private readonly string _ttsProvider, _voice;
+    private readonly string _ttsProvider;
+    public string InitialVoice { get; }
 
     public SpeechCapabilities(IVoiceCapabilityCalls calls, VoiceCallAuthorization authorization,
         VoicePipelineSettings settings, string ttsProvider, string voice)
@@ -29,7 +30,7 @@ internal sealed class SpeechCapabilities
         _authorization = authorization;
         _settings = settings;
         _ttsProvider = ttsProvider;
-        _voice = voice;
+        InitialVoice = voice;
     }
 
     public async Task<SttOutcome> TranscribeAsync(short[] pcm16k, CancellationToken ct)
@@ -74,7 +75,7 @@ internal sealed class SpeechCapabilities
     }
 
     /// <summary>Opens the streamed synthesis of one sentence. The caller reads and disposes the stream (disposing cuts the call).</summary>
-    public async Task<EphemeralStream> OpenSpeechAsync(string text, CancellationToken ct)
+    public async Task<EphemeralStream> OpenSpeechAsync(string text, string voice, CancellationToken ct)
     {
         var invocation = new EphemeralInvocation
         {
@@ -84,7 +85,7 @@ internal sealed class SpeechCapabilities
             Parameters = new Dictionary<string, object?>
             {
                 ["text"] = text,
-                ["voice"] = _voice,
+                ["voice"] = voice,
                 ["language"] = _settings.TtsLanguage,
                 ["stream"] = true,
             },

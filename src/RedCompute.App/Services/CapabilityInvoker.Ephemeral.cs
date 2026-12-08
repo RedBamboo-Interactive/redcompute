@@ -47,11 +47,11 @@ public sealed partial class CapabilityInvoker : IVoiceCapabilityCalls
         var (call, refusal) = await BeginEphemeralAsync(invocation, ct);
         if (call is null) return new EphemeralResult { ErrorCode = refusal };
         string? error = null;
-        long inputBytes = call.Json.Length, outputBytes = 0;
+        long inputBytes = call.InputBytes, outputBytes = 0;
         TimeSpan? firstByte = null;
         try
         {
-            using var response = await StreamingProxy.PostJsonForResponseAsync(call.Url, call.Path, call.Json, call.Client, call.Token);
+            using var response = await call.OpenAsync();
             firstByte = started.Elapsed;
             if (!response.IsSuccessStatusCode)
             {
@@ -80,15 +80,15 @@ public sealed partial class CapabilityInvoker : IVoiceCapabilityCalls
     public async Task<EphemeralStream> InvokeEphemeralStreamAsync(EphemeralInvocation invocation, CancellationToken ct)
     {
         var started = Stopwatch.StartNew();
-        var (call, refusal) = await BeginEphemeralAsync(invocation, ct);
+        var (call, refusal) = await BeginEphemeralAsync(invocation, ct, streamed: true);
         if (call is null) return new EphemeralStream { ErrorCode = refusal };
         HttpResponseMessage? response = null;
         try
         {
-            response = await StreamingProxy.PostJsonForResponseAsync(call.Url, call.Path, call.Json, call.Client, call.Token);
+            response = await call.OpenAsync();
             if (!response.IsSuccessStatusCode)
             {
-                call.Trace.Record(EphemeralErrorCodes.BackendError, started.Elapsed, started.Elapsed, call.Json.Length, 0);
+                call.Trace.Record(EphemeralErrorCodes.BackendError, started.Elapsed, started.Elapsed, call.InputBytes, 0);
                 response.Dispose();
                 call.Dispose();
                 return new EphemeralStream { ErrorCode = EphemeralErrorCodes.BackendError };
@@ -104,7 +104,7 @@ public sealed partial class CapabilityInvoker : IVoiceCapabilityCalls
         catch (Exception ex)
         {
             var error = CodeFor(ex);
-            call.Trace.Record(error, started.Elapsed, null, call.Json.Length, 0);
+            call.Trace.Record(error, started.Elapsed, null, call.InputBytes, 0);
             response?.Dispose();
             call.Dispose();
             return new EphemeralStream { ErrorCode = error };
@@ -113,7 +113,7 @@ public sealed partial class CapabilityInvoker : IVoiceCapabilityCalls
 
     // ---- gate ---------------------------------------------------------------------------------------------
 
-    private async Task<(EphemeralCall? Call, string? Refusal)> BeginEphemeralAsync(EphemeralInvocation invocation, CancellationToken ct)
+    private async Task<(EphemeralCall? Call, string? Refusal)> BeginEphemeralAsync(EphemeralInvocation invocation, CancellationToken ct, bool streamed = false)
     {
         ArgumentNullException.ThrowIfNull(invocation);
         if (invocation.CapabilitySlug is null || !EphemeralCapabilities.Contains(invocation.CapabilitySlug))
@@ -128,8 +128,12 @@ public sealed partial class CapabilityInvoker : IVoiceCapabilityCalls
                 ? EphemeralErrorCodes.ProviderNotRunning : EphemeralErrorCodes.ProviderNotFound);
         if (CapabilityPreflight.FindProviderByReference(entry!, invocation.ProviderName) is not { } provider)
             return (null, EphemeralErrorCodes.ProviderNotFound);
-        if (provider is not IPluginProvider { IsProxy: true } plugin)
+        var proxy = provider as IPluginProvider;
+        var speech = streamed && invocation.CapabilitySlug == "tts" ? provider as ILiveSpeechSynthesis : null;
+        if (speech is null && proxy is not { IsProxy: true })
             return (null, EphemeralErrorCodes.ProviderNotSupported);
+        if (speech is { LiveSpeechConfigured: false })
+            return (null, EphemeralErrorCodes.ProviderNotRunning);
 
         var body = new Dictionary<string, object?>(invocation.Parameters);
         if (CapabilityPreflight.Validate(provider, body).Count > 0)
@@ -141,8 +145,9 @@ public sealed partial class CapabilityInvoker : IVoiceCapabilityCalls
         {
             // A proxy provider with no backend to reach is a provider that is not running (it has no address
             // while it is stopped), not one that cannot be called: admission comes before the address.
-            if (await CapabilityPreflight.AdmitAsync(_registry, provider, linked.Token) != BackendStatus.Running
-                || provider.GetProxyTargetUrl() is not { } url)
+            var status = await CapabilityPreflight.AdmitAsync(_registry, provider, linked.Token);
+            var url = speech is null ? provider.GetProxyTargetUrl() : null;
+            if (status != BackendStatus.Running || (speech is null && url is null))
             {
                 linked.Dispose();
                 return (null, EphemeralErrorCodes.ProviderNotRunning);
@@ -161,16 +166,24 @@ public sealed partial class CapabilityInvoker : IVoiceCapabilityCalls
             }
 
             trace.Begin();
-            body = plugin.TransformParameters(body);
+            if (speech is not null)
+            {
+                var inputBytes = JsonSerializer.SerializeToUtf8Bytes(body).Length;
+                return (new EphemeralCall(trace, inputBytes, linked, token => speech.OpenLiveSpeechAsync(body, token)), null);
+            }
+
+            body = proxy!.TransformParameters(body);
             // The preparation can load a voice; whatever it answers, only that it failed is kept.
-            if (await plugin.PrepareAsync(body, url, linked.Token) != null)
+            if (await proxy.PrepareAsync(body, url!, linked.Token) != null)
             {
                 trace.Record(EphemeralErrorCodes.PrepareFailed, TimeSpan.Zero, null, 0, 0);
                 linked.Dispose();
                 return (null, EphemeralErrorCodes.PrepareFailed);
             }
             var json = JsonSerializer.SerializeToUtf8Bytes(body);
-            return (new EphemeralCall(trace, url, plugin.ProxyGeneratePath, json, (provider as IServiceProxyClient)?.ProxyClient, linked), null);
+            var client = (provider as IServiceProxyClient)?.ProxyClient;
+            return (new EphemeralCall(trace, json.Length, linked,
+                token => StreamingProxy.PostJsonForResponseAsync(url!, proxy.ProxyGeneratePath, json, client, token)), null);
         }
         catch (Exception ex)
         {
@@ -188,15 +201,13 @@ public sealed partial class CapabilityInvoker : IVoiceCapabilityCalls
         _ => EphemeralErrorCodes.InternalError,
     };
 
-    private sealed class EphemeralCall(EphemeralTrace trace, string url, string path, byte[] json, HttpClient? client,
-        CancellationTokenSource linked) : IDisposable
+    private sealed class EphemeralCall(EphemeralTrace trace, int inputBytes, CancellationTokenSource linked,
+        Func<CancellationToken, Task<HttpResponseMessage>> open) : IDisposable
     {
         public EphemeralTrace Trace { get; } = trace;
-        public string Url { get; } = url;
-        public string Path { get; } = path;
-        public byte[] Json { get; } = json;
-        public HttpClient? Client { get; } = client;
+        public int InputBytes { get; } = inputBytes;
         public CancellationToken Token => linked.Token;
+        public Task<HttpResponseMessage> OpenAsync() => open(Token);
         public void Dispose() => linked.Dispose();
     }
 
@@ -396,7 +407,7 @@ public sealed partial class CapabilityInvoker : IVoiceCapabilityCalls
         private void Finish(string? error)
         {
             if (Interlocked.Exchange(ref _finished, 1) != 0) return;
-            call.Trace.Record(error, started.Elapsed, _firstByte, call.Json.Length, _bytes);
+            call.Trace.Record(error, started.Elapsed, _firstByte, call.InputBytes, _bytes);
         }
 
         protected override void Dispose(bool disposing)

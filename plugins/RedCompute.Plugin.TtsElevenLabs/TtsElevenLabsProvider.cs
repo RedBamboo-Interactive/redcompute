@@ -13,22 +13,34 @@ using RedCompute.PluginSdk;
 
 namespace RedCompute.Plugin.TtsElevenLabs;
 
-public class TtsElevenLabsProvider : IPluginProvider, ICustomEndpointProvider
+public class TtsElevenLabsProvider : IPluginProvider, ICustomEndpointProvider, ILiveSpeechSynthesis
 {
     private readonly ProviderConfig _config;
     private readonly string _capabilitySlug;
     private readonly Action<string> _log;
     private readonly string _apiKey;
     private readonly string _model;
+    private readonly string _liveModel;
     private readonly HttpClient _http;
+    private readonly HttpClient _liveHttp;
 
     public TtsElevenLabsProvider(ProviderConfig config, string capabilitySlug, Action<string> log)
+        : this(config, capabilitySlug, log, new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        {
+            Timeout = TimeSpan.FromSeconds(60),
+        })
     {
+    }
+
+    internal TtsElevenLabsProvider(ProviderConfig config, string capabilitySlug, Action<string> log, HttpClient liveHttp)
+    {
+        _liveHttp = liveHttp;
         _config = config;
         _capabilitySlug = capabilitySlug;
         _log = log;
         _apiKey = config.ApiKey ?? "";
         _model = config.Model ?? ProviderHelpers.GetExtra(config, "model", "eleven_v3");
+        _liveModel = ProviderHelpers.GetExtra(config, "liveModel", "eleven_flash_v2_5");
         // xi-api-key is attached per request, and only for the URL RedLeaf bound it to.
         _http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
     }
@@ -46,6 +58,39 @@ public class TtsElevenLabsProvider : IPluginProvider, ICustomEndpointProvider
         Task.FromResult(string.IsNullOrWhiteSpace(_apiKey) ? BackendStatus.Stopped : BackendStatus.Running);
 
     public string? GetProxyTargetUrl() => null;
+
+    public bool LiveSpeechConfigured => !string.IsNullOrWhiteSpace(
+        ProviderKeyBindings.Release(_config, new Uri("https://api.elevenlabs.io/v1/text-to-speech")));
+
+    public async Task<HttpResponseMessage> OpenLiveSpeechAsync(IReadOnlyDictionary<string, object?> parameters, CancellationToken ct)
+    {
+        var voice = parameters.GetValueOrDefault("voice")?.ToString();
+        var text = parameters.GetValueOrDefault("text")?.ToString();
+        if (string.IsNullOrWhiteSpace(text) || !VoiceId.IsValid(voice))
+            return new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest);
+
+        var target = new Uri($"https://api.elevenlabs.io/v1/text-to-speech/{Uri.EscapeDataString(voice!)}/stream?output_format=pcm_24000");
+        var key = ProviderKeyBindings.Release(_config, target);
+        if (string.IsNullOrWhiteSpace(key)) return new HttpResponseMessage(System.Net.HttpStatusCode.Forbidden);
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, target)
+        {
+            Content = JsonContent.Create(new { text, model_id = _liveModel }),
+        };
+        request.Headers.Add("xi-api-key", key);
+        var response = await _liveHttp.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (response.IsSuccessStatusCode)
+        {
+            var type = response.Content.Headers.ContentType?.MediaType;
+            if (type is not ("audio/pcm" or "audio/raw" or "application/octet-stream"))
+            {
+                response.Dispose();
+                return new HttpResponseMessage(System.Net.HttpStatusCode.BadGateway);
+            }
+            response.Content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse("audio/pcm; rate=24000");
+        }
+        return response;
+    }
 
     public async Task<JobResult?> ExecuteAsync(JobRequest request, CancellationToken ct = default)
     {
@@ -122,6 +167,7 @@ public class TtsElevenLabsProvider : IPluginProvider, ICustomEndpointProvider
     public ValueTask DisposeAsync()
     {
         _http.Dispose();
+        _liveHttp.Dispose();
         return ValueTask.CompletedTask;
     }
 

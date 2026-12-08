@@ -636,6 +636,61 @@ public sealed class EphemeralInvokerTests
 
     // ---- kit ----------------------------------------------------------------------------------------------
 
+    [Fact]
+    public async Task In_process_live_synthesis_requires_a_live_grant_and_keeps_output_ephemeral()
+    {
+        await using var kit = await EphemeralKit.StartAsync();
+        var handler = new LivePcmHandler();
+        var config = new RedCompute.Core.Configuration.ProviderConfig
+        {
+            Type = "TtsElevenLabs",
+            ApiKey = "fixture-key",
+            KeyBinding = new("fixture-key", "https://api.elevenlabs.io:443"),
+        };
+        await using var provider = new RedCompute.Plugin.TtsElevenLabs.TtsElevenLabsProvider(config, "tts", _ => { }, new HttpClient(handler));
+        kit.Harness.Registry.Get("tts")!.Providers["elevenlabs"] = provider;
+
+        static EphemeralInvocation Call(VoiceCallAuthorization token) => new()
+        {
+            CapabilitySlug = "tts",
+            ProviderName = "elevenlabs",
+            Authorization = token,
+            Parameters = new Dictionary<string, object?> { ["text"] = "Voice fixture canary 1208", ["voice"] = "FixtureVoice" },
+        };
+
+        await using var denied = await kit.Invoker.InvokeEphemeralStreamAsync(Call(new ForgedAuthorization()), default);
+        Assert.Equal(EphemeralErrorCodes.SessionNotAuthorized, denied.ErrorCode);
+        Assert.Equal(0, handler.Requests);
+        var session = await kit.OpenAsync();
+        await using (var stream = await kit.Invoker.InvokeEphemeralStreamAsync(Call(session.Token), default))
+        {
+            Assert.True(stream.Success, stream.ErrorCode);
+            Assert.Equal("audio/pcm; rate=24000", stream.ContentType);
+            var samples = new byte[4];
+            await stream.Body.ReadExactlyAsync(samples);
+            Assert.Equal(new byte[] { 1, 0, 2, 0 }, samples);
+        }
+        await kit.CloseAsync(session);
+        await using var closed = await kit.Invoker.InvokeEphemeralStreamAsync(Call(session.Token), default);
+        Assert.Equal(EphemeralErrorCodes.SessionNotAuthorized, closed.ErrorCode);
+        Assert.Equal(1, handler.Requests);
+        Assert.Equal(0, kit.StoredOutputs);
+        Assert.DoesNotContain(kit.Log, line => line.Contains("Voice fixture canary 1208", StringComparison.Ordinal));
+    }
+
+    private sealed class LivePcmHandler : HttpMessageHandler
+    {
+        public int Requests { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Requests++;
+            var pcm = new ByteArrayContent([1, 0, 2, 0]);
+            pcm.Headers.ContentType = new("audio/pcm");
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = pcm });
+        }
+    }
+
     private sealed record OpenSession(string Id, JobProvenance Provenance, VoiceCallAuthorization Token);
 
     /// <summary>A plugin cannot make an authorization RedCompute recognizes, whatever it derives.</summary>

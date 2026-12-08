@@ -1,0 +1,75 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text.Json;
+using RedCompute.Core.Configuration;
+using RedCompute.Plugin.TtsElevenLabs;
+using RedCompute.PluginSdk;
+using Xunit;
+
+namespace RedCompute.App.Tests;
+
+public sealed class ElevenLabsLiveSpeechTests
+{
+    [Theory]
+    [InlineData("audio/pcm", HttpStatusCode.OK)]
+    [InlineData("application/octet-stream", HttpStatusCode.OK)]
+    [InlineData("audio/mpeg", HttpStatusCode.BadGateway)]
+    public async Task Request_uses_bound_key_and_live_PCM_contract(string type, HttpStatusCode status)
+    {
+        var handler = new LiveSpeechHandler(type);
+        await using var provider = new TtsElevenLabsProvider(Config("https://api.elevenlabs.io:443"), "tts", _ => { }, new HttpClient(handler));
+        Assert.True(provider.LiveSpeechConfigured);
+        using var response = await provider.OpenLiveSpeechAsync(new Dictionary<string, object?>
+        {
+            ["text"] = "Fixture speech.",
+            ["voice"] = "FixtureVoice",
+        }, default);
+        Assert.Equal(status, response.StatusCode);
+        Assert.Equal("/v1/text-to-speech/FixtureVoice/stream?output_format=pcm_24000", handler.Path);
+        Assert.Equal("eleven_flash_v2_5", handler.Model);
+        if (response.IsSuccessStatusCode)
+        {
+            Assert.Equal("audio/pcm; rate=24000", response.Content.Headers.ContentType!.ToString());
+            Assert.Equal(new byte[] { 1, 0, 2, 0 }, await response.Content.ReadAsByteArrayAsync());
+        }
+        Assert.Equal("audio/mpeg", provider.OutputSchema.ContentType);
+    }
+
+    [Fact]
+    public async Task Binding_mismatch_blocks_outbound_request()
+    {
+        var handler = new LiveSpeechHandler("audio/pcm");
+        await using var provider = new TtsElevenLabsProvider(Config("https://elsewhere.invalid:443"), "tts", _ => { }, new HttpClient(handler));
+        Assert.False(provider.LiveSpeechConfigured);
+        using var result = await provider.OpenLiveSpeechAsync(new Dictionary<string, object?> { ["voice"] = "Voice", ["text"] = "Fixture." }, default);
+        Assert.Equal(HttpStatusCode.Forbidden, result.StatusCode);
+        Assert.Null(handler.Path);
+    }
+
+    private static ProviderConfig Config(string destination) => new()
+    {
+        Type = "TtsElevenLabs",
+        ApiKey = "fixture-key",
+        KeyBinding = new ProviderKeyBinding("fixture-key", destination),
+    };
+
+    private sealed class LiveSpeechHandler(string contentType) : HttpMessageHandler
+    {
+        public string? Path { get; private set; }
+        public string? Model { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Assert.Equal("api.elevenlabs.io", request.RequestUri!.Host);
+            Assert.Equal("fixture-key", Assert.Single(request.Headers.GetValues("xi-api-key")));
+            Path = request.RequestUri.PathAndQuery;
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+            Assert.Equal("Fixture speech.", body.RootElement.GetProperty("text").GetString());
+            Model = body.RootElement.GetProperty("model_id").GetString();
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent([1, 0, 2, 0]) { Headers = { ContentType = MediaTypeHeaderValue.Parse(contentType) } },
+            };
+        }
+    }
+}

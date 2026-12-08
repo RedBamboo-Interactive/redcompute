@@ -18,7 +18,7 @@ public sealed class VoicePipelineBusyException(int limit)
 /// the user, delegates it to Nova, and says Nova's replies a sentence at a time. See the design note (v0.6) and
 /// <see cref="PipelineSession"/>.
 /// </summary>
-public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvider
+public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvider, IVoicePipelineOptions
 {
     public static string ProviderTypeName => "VoicePipeline";
 
@@ -58,6 +58,19 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
     public string DefaultModel => "pipeline";
     /// <summary>Encodes <c>tts-provider/voice</c>; without the provider part, the setting <c>ttsProvider</c> serves.</summary>
     public string DefaultVoice => "Serena";
+    public string SpeechToTextProvider => VoicePipelineSettings.From(_config).SttProvider;
+    public string DefaultSpeechProvider => VoicePipelineSettings.From(_config).TtsProvider;
+
+    public bool AllowsSpeechProvider(string provider)
+        => VoicePipelineSettings.From(_config).AllowsTtsProvider(provider);
+
+    public Task SetNextVoiceAsync(string providerSessionId, string voice, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!_sessions.TryGetValue(providerSessionId, out var session) || !session.TrySetNextVoice(voice))
+            throw new KeyNotFoundException("Voice session is not connected");
+        return Task.CompletedTask;
+    }
     public string CapabilitySlug { get; private set; } = "voice-session";
     public Dictionary<string, ParameterSchema> InputParameters => new();
     public ReturnSchema OutputSchema => new() { ContentType = "application/json" };

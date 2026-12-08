@@ -34,6 +34,7 @@ internal sealed class PipelineSession
         public required bool Delta { get; init; }
         public required CancellationTokenSource Cts { get; init; }
         public required int Epoch { get; init; }
+        public required string Voice { get; init; }
         public Task<short[]?>? Precomputed { get; init; }
     }
 
@@ -41,6 +42,7 @@ internal sealed class PipelineSession
     {
         public required string Id { get; init; }
         public required CancellationTokenSource Cts { get; init; }
+        public string Voice { get; set; } = "";
         public volatile bool Answered;
         public bool FillerSpoken, ThinkingSpoken;
     }
@@ -60,6 +62,7 @@ internal sealed class PipelineSession
     private readonly VoicePipelineSettings _settings;
     private readonly IVoicePeer _peer;
     private readonly SpeechCapabilities _speech;
+    private string _nextVoice;
     private readonly Func<VoiceProviderEvent, Task> _onEvent;
     private readonly Action<string> _log;
     private readonly Action<string, string, DateTimeOffset>? _trace;
@@ -101,6 +104,7 @@ internal sealed class PipelineSession
         _settings = settings;
         _peer = peer;
         _speech = speech;
+        _nextVoice = speech.InitialVoice;
         _onEvent = onEvent;
         _log = log;
         _trace = trace;
@@ -118,6 +122,16 @@ internal sealed class PipelineSession
     public string Id => _id;
     public Task Closed => _closed.Task;
     public bool IsClosing => Volatile.Read(ref _closeStarted) != 0;
+
+    public bool TrySetNextVoice(string voice)
+    {
+        lock (_state)
+        {
+            if (IsClosing) return false;
+            _nextVoice = voice;
+            return true;
+        }
+    }
 
     public PipelineMetrics Metrics => new(_delegations, _interrupts, _stale, _sentences, _speechFailures, _sttFailures,
         _rateLimited, _closed.Task.IsCompleted);
@@ -156,7 +170,7 @@ internal sealed class PipelineSession
         var wait = _settings.WaitPhrase;
         _waitAudio = Task.Run(async () =>
         {
-            try { return await SynthesizeAsync(wait, _life.Token).ConfigureAwait(false); }
+            try { return await SynthesizeAsync(wait, _speech.InitialVoice, _life.Token).ConfigureAwait(false); }
             catch { return null; }
         });
     }
@@ -372,6 +386,7 @@ internal sealed class PipelineSession
         {
             Interrupt("new_delegation", countAsBargeIn: false);
             CancelActiveDelegation();
+            delegation.Voice = _nextVoice;
             _active = delegation;
             _delegationTimes.Enqueue(_clock.ElapsedMilliseconds);
             Interlocked.Exchange(ref _bargeInLatch, 0);
@@ -399,7 +414,8 @@ internal sealed class PipelineSession
         if (!d.Answered)
         {
             d.FillerSpoken = true;
-            var precomputed = _waitAudio is { IsCompletedSuccessfully: true, Result: not null } && _settings.WaitPhrase == Phrases.Wait ? _waitAudio : null;
+            var precomputed = d.Voice == _speech.InitialVoice && _waitAudio is { IsCompletedSuccessfully: true, Result: not null }
+                && _settings.WaitPhrase == Phrases.Wait ? _waitAudio : null;
             EnqueueSpeech(ItemKind.Filler, _settings.WaitPhrase, delta: false, precomputed, d);
         }
         try { await Task.Delay(Math.Max(0, _settings.NovaTimeoutMs - _settings.WaitPhraseDelayMs), d.Cts.Token).ConfigureAwait(false); }
@@ -525,6 +541,7 @@ internal sealed class PipelineSession
             var item = new SpeechItem
             {
                 Kind = kind, Sentences = sentences, Delta = delta, Precomputed = precomputed,
+                Voice = delegation?.Voice ?? _nextVoice,
                 Epoch = _epoch, Cts = CancellationTokenSource.CreateLinkedTokenSource(_life.Token),
             };
             if (kind == ItemKind.Filler) _fillers.Add(item);
@@ -576,7 +593,7 @@ internal sealed class PipelineSession
     {
         var ct = item.Cts.Token;
         var sentences = item.Sentences;
-        var current = StartSentence(sentences[0], item.Precomputed, ct);
+        var current = StartSentence(sentences[0], item.Voice, item.Precomputed, ct);
         for (int i = 0; i < sentences.Count; i++)
         {
             bool any = false;
@@ -602,7 +619,7 @@ internal sealed class PipelineSession
             ct.ThrowIfCancellationRequested();
             if (!any) throw new TtsFailure("tts_no_audio");
             _ttsFailStreak = 0;
-            if (i + 1 < sentences.Count) current = StartSentence(sentences[i + 1], null, ct);
+            if (i + 1 < sentences.Count) current = StartSentence(sentences[i + 1], item.Voice, null, ct);
             Interlocked.Increment(ref _sentences);
             if (item.Kind == ItemKind.Filler && i == sentences.Count - 1)
             {
@@ -625,7 +642,7 @@ internal sealed class PipelineSession
         }
     }
 
-    private ChannelReader<short[]> StartSentence(string text, Task<short[]?>? precomputed, CancellationToken ct)
+    private ChannelReader<short[]> StartSentence(string text, string voice, Task<short[]?>? precomputed, CancellationToken ct)
     {
         var channel = Channel.CreateUnbounded<short[]>(new() { SingleWriter = true });
         _ = Task.Run(async () =>
@@ -636,7 +653,7 @@ internal sealed class PipelineSession
                     channel.Writer.TryWrite(ready);
                 else
                 {
-                    await using var stream = await _speech.OpenSpeechAsync(text, ct).ConfigureAwait(false);
+                    await using var stream = await _speech.OpenSpeechAsync(text, voice, ct).ConfigureAwait(false);
                     if (!stream.Success) throw new TtsFailure(stream.ErrorCode!);
                     await foreach (var chunk in TtsAudioReader.ReadAsync(stream.Body, stream.ContentType, ct).ConfigureAwait(false))
                         channel.Writer.TryWrite(chunk);
@@ -648,9 +665,9 @@ internal sealed class PipelineSession
         return channel.Reader;
     }
 
-    private async Task<short[]?> SynthesizeAsync(string text, CancellationToken ct)
+    private async Task<short[]?> SynthesizeAsync(string text, string voice, CancellationToken ct)
     {
-        await using var stream = await _speech.OpenSpeechAsync(text, ct).ConfigureAwait(false);
+        await using var stream = await _speech.OpenSpeechAsync(text, voice, ct).ConfigureAwait(false);
         if (!stream.Success) return null;
         var all = new List<short>();
         await foreach (var chunk in TtsAudioReader.ReadAsync(stream.Body, stream.ContentType, ct).ConfigureAwait(false))

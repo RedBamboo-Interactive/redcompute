@@ -77,6 +77,32 @@ public sealed class VoicePipelineProviderTests
     }
 
     [Fact(Timeout = 30_000)]
+    public async Task Changing_voice_pins_the_earlier_reply_and_only_changes_the_next_reply()
+    {
+        var calls = new FakeCalls();
+        var peer = new FakePeer();
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log);
+        try
+        {
+            peer.Say();
+            var first = (await log.WaitForType("session.delegation.created")).DelegationId!;
+            await provider.SetNextVoiceAsync(id, "Dylan", default);
+            await provider.SendDelegationUpdateAsync(id, first, Update("voice1", "commentary", "Première réponse."), default);
+            await log.WaitAsync(evt => evt.Type == "session.output_transcript.delta" && evt.Delta == "Première réponse. ");
+
+            peer.Say();
+            var second = (await log.WaitAsync(evt => evt.Type == "session.delegation.created" && evt.DelegationId != first)).DelegationId!;
+            await provider.SendDelegationUpdateAsync(id, second, Update("voice2", "commentary", "Deuxième réponse."), default);
+            await log.WaitAsync(evt => evt.Type == "session.output_transcript.delta" && evt.Delta == "Deuxième réponse. ");
+
+            Assert.Equal("Serena", calls.TtsCalls.Single(call => Equals(call.Parameters["text"], "Première réponse.")).Parameters["voice"]);
+            Assert.Equal("Dylan", calls.TtsCalls.Single(call => Equals(call.Parameters["text"], "Deuxième réponse.")).Parameters["voice"]);
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    [Fact(Timeout = 30_000)]
     public async Task Sending_an_update_returns_at_once_even_when_the_host_is_stuck_on_its_gate()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
