@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using RedCompute.Core.Storage;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace RedCompute.App.Tests;
 
@@ -8,7 +9,7 @@ namespace RedCompute.App.Tests;
 /// One test per error Windows was measured to give while another handle holds a file (see <see cref="TransientFileLocks"/>):
 /// each first pins the raw error, so a Windows that answers otherwise shows here, then shows the helper waiting the hold out.
 /// </summary>
-public sealed class TransientFileLocksTests : IDisposable
+public sealed class TransientFileLocksTests(ITestOutputHelper output) : IDisposable
 {
     private const int AccessDenied = unchecked((int)0x80070005);
     private const int SharingViolation = unchecked((int)0x80070020);
@@ -23,14 +24,17 @@ public sealed class TransientFileLocksTests : IDisposable
     }
 
     /// <summary>A scanner on its own thread: holds <paramref name="path"/> with <paramref name="share"/> until <paramref name="release"/> is set.</summary>
-    private static Thread Hold(string path, FileShare share, ManualResetEventSlim release)
+    private static Thread Hold(string path, FileShare share, ManualResetEventSlim release, Action? onClosed = null)
     {
         using var held = new ManualResetEventSlim();
         var holder = new Thread(() =>
         {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, share);
-            held.Set();
-            release.Wait();
+            using (new FileStream(path, FileMode.Open, FileAccess.Read, share))
+            {
+                held.Set();
+                release.Wait();
+            }
+            onClosed?.Invoke();
         }) { IsBackground = true };
         holder.Start();
         held.Wait();
@@ -38,16 +42,49 @@ public sealed class TransientFileLocksTests : IDisposable
     }
 
     /// <summary>Holds <paramref name="path"/> for 300 ms from another thread while <paramref name="operation"/> runs through the helper.</summary>
-    private static void RetriedWhileHeldFor300Ms(string path, FileShare share, Action operation)
+    private void RetriedWhileHeldFor300Ms(string path, FileShare share, Action operation)
     {
         using var release = new ManualResetEventSlim();
-        var holder = Hold(path, share, release);
-        var releaser = Task.Delay(300).ContinueWith(_ => release.Set());
-        try { TransientFileLocks.Retry(operation, TransientFileLocks.SmallFile); }
+        var clock = Stopwatch.StartNew();
+        var attempts = new List<(TimeSpan At, int? HResult)>();
+        TimeSpan releaseSignalledAt = default;
+        TimeSpan handleClosedAt = default;
+        var holder = Hold(path, share, release, () => handleClosedAt = clock.Elapsed);
+        var releaser = Task.Delay(300).ContinueWith(_ =>
+        {
+            releaseSignalledAt = clock.Elapsed;
+            release.Set();
+        });
+        var retryStartedAt = clock.Elapsed;
+        try
+        {
+            TransientFileLocks.Retry(() =>
+            {
+                var attemptedAt = clock.Elapsed;
+                try
+                {
+                    operation();
+                    attempts.Add((attemptedAt, null));
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    attempts.Add((attemptedAt, error.HResult));
+                    throw;
+                }
+            }, TransientFileLocks.SmallFile);
+        }
         finally
         {
-            releaser.Wait();
+            var retryEndedAt = clock.Elapsed;
+            releaser.GetAwaiter().GetResult();
             holder.Join();
+
+            output.WriteLine($"Retry from {retryStartedAt.TotalMilliseconds:F1} to {retryEndedAt.TotalMilliseconds:F1} ms. Release signalled at {releaseSignalledAt.TotalMilliseconds:F1} ms, handle closed by {handleClosedAt.TotalMilliseconds:F1} ms.");
+            foreach (var attempt in attempts)
+            {
+                var result = attempt.HResult is { } hresult ? $"HRESULT 0x{hresult:X8}" : "success";
+                output.WriteLine($"Attempt at {attempt.At.TotalMilliseconds:F1} ms: {result}");
+            }
         }
     }
 
@@ -140,6 +177,47 @@ public sealed class TransientFileLocksTests : IDisposable
 
         RetriedWhileHeldFor300Ms(backup, FileShare.Read, () => File.Replace(temp, target, backup, ignoreMetadataErrors: true));
 
+        Assert.Equal("new", File.ReadAllText(target));
+        Assert.Equal("old", File.ReadAllText(backup));
+        Assert.False(File.Exists(temp));
+    }
+
+    [Fact]
+    public void A_replace_retries_after_the_held_backup_is_closed_before_the_next_attempt()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (temp, target, backup) = Files(withBackup: true);
+        using var held = new FileStream(backup, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var clock = Stopwatch.StartNew();
+        int? firstHResult = null;
+        TimeSpan? handleClosedAt = null;
+        var attempts = 0;
+        try
+        {
+            TransientFileLocks.Retry(() =>
+            {
+                attempts++;
+                try
+                {
+                    File.Replace(temp, target, backup, ignoreMetadataErrors: true);
+                }
+                catch (IOException error) when (attempts == 1)
+                {
+                    firstHResult = error.HResult;
+                    // Dispose synchronously before the retry helper observes the first failure.
+                    held.Dispose();
+                    handleClosedAt = clock.Elapsed;
+                    throw;
+                }
+            }, TransientFileLocks.SmallFile);
+        }
+        finally
+        {
+            output.WriteLine($"First HRESULT 0x{firstHResult:X8}, backup handle closed at {handleClosedAt?.TotalMilliseconds:F1} ms, {attempts} attempts.");
+        }
+
+        Assert.Equal(UnableToRemoveReplaced, firstHResult);
+        Assert.Equal(2, attempts);
         Assert.Equal("new", File.ReadAllText(target));
         Assert.Equal("old", File.ReadAllText(backup));
         Assert.False(File.Exists(temp));
