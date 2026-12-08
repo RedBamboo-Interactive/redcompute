@@ -500,7 +500,7 @@ public sealed class NodeAssetLargeTests : NodeAssetRouteRig
         var total = 100L * 1024 * MiB;
         var room = new NodeAssetSpoolRoom(Spool, _ => new SpoolVolume(NodeAssetSpoolRoom.FloorFor(total) + 10 * GiB4 + 7, total));
         var granted = new ConcurrentBag<NodeAssetSpoolRoom.Reservation>();
-        await Task.WhenAll(Enumerable.Range(0, 64).Select(_ => Task.Run(() =>
+        await Task.WhenAll(Enumerable.Range(0, 64).Select(i => Task.Run(() =>
         {
             if (room.TryReserve(GiB4, out _) is { } reservation) granted.Add(reservation);
         })));

@@ -604,10 +604,10 @@ public sealed class NodeAssetStoreRouteTests : NodeAssetRouteRig
             await Refused(Body(flipped, list), "asset_block_mismatch", $"Block {k} ");
         }
 
-        // Short and long bodies with no declared length: the list or a block never completes, or bytes are left over.
-        await Refused(list[..^1], "body_mismatch", "block list", length: -1);
-        await Refused(Body(bytes)[..^1], "body_mismatch", "stops at", length: -1);
-        await Refused([.. Body(bytes), 1], "body_mismatch", "more than", length: -1);
+        // Short, whole and long bodies with no declared length (S8 large media M5): refused unread, whatever they hold, since
+        // the declared length is what the body cap is raised to and a body of unknown length never reaches the spool.
+        foreach (var undeclared in new byte[][] { list[..^1], Body(bytes)[..^1], Body(bytes), [.. Body(bytes), 1] })
+            await Refused(undeclared, "body_mismatch", "declares its Content-Length", length: -1);
 
         // The list and the bytes agree; the descriptor's whole SHA-256 does not: the final step refuses.
         await Refused(Body(bytes), "body_mismatch", "size or SHA-256", withQuery: Query(bytes, id, sha: Sha(Png(10, seed: 1))));

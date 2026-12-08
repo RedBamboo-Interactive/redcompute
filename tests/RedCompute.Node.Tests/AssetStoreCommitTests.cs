@@ -206,7 +206,12 @@ public sealed class AssetStoreCommitTests : AssetStoreRig
         Assert.Null(deleted);
         Assert.Equal(AssetErrors.Busy, code);
         Assert.True(DateTime.UtcNow - started >= AssetStoreHost.DeleteWaitsForWrite - TimeSpan.FromMilliseconds(200));
-        AssertOldIntact(old);
+        // The stored generation is untouched; the write in flight holds only its own staged file.
+        var entry = Store.Load(NodeId).Assets[old.Id];
+        Assert.Equal((old.Generation, old.Sha256), (entry.Generation, entry.Sha256));
+        Assert.Equal(old.Bytes, File.ReadAllBytes(Path.Combine(FilesFolder, old.Id)));
+        Assert.Equal([AssetStoreHost.TemporaryName(next.Id, next.Generation)],
+            Directory.GetFiles(FilesFolder, "*.tmp").Select(Path.GetFileName).ToArray());
 
         release.Cancel();
         Assert.Null((await write).Code);
