@@ -120,7 +120,14 @@ public abstract class NodeAssetRouteRig : IAsyncLifetime
             PerMiB = perMiB ?? NodeAssetStoreRoutes.DefaultPerMiB,
             Idle = idle ?? NodeAssetStoreRoutes.DefaultIdle,
             Window = window,
+            SpoolRoom = AmpleRoom(),
         };
+
+    /// <summary>
+    /// A spool room on a fake volume with room for anything: the route tests that are not about the room (M5) never depend
+    /// on the test disk's free space or its 1 GiB floor. NodeAssetLargeTests covers the room, and the real measurement.
+    /// </summary>
+    private protected NodeAssetSpoolRoom AmpleRoom() => new(Spool, _ => new SpoolVolume(1L << 50, 1L << 52));
 
     private protected void Seed(byte[] bytes, string id, long generation)
     {

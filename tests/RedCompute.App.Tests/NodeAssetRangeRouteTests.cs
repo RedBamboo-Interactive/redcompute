@@ -85,6 +85,7 @@ public sealed class NodeAssetRangeRouteTests : NodeAssetRouteRig
             RangeBudget = budget ?? NodeAssetStoreRoutes.DefaultRangeBudget,
             RangePerBlock = perBlock ?? NodeAssetStoreRoutes.DefaultRangePerBlock,
             RangeIdle = idle ?? NodeAssetStoreRoutes.DefaultRangeIdle,
+            SpoolRoom = AmpleRoom(), // StoreVideoAsync writes through these routes
         };
 
     /// <summary>

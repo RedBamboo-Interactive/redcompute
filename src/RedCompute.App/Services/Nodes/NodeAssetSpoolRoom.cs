@@ -69,7 +69,7 @@ public sealed class NodeAssetSpoolRoom
             {
                 measured = _volume(_directory);
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or OverflowException)
             {
                 measured = null;
             }
@@ -106,18 +106,42 @@ public sealed class NodeAssetSpoolRoom
         lock (_gate) _held.Remove(reservation);
     }
 
-    /// <summary>The volume holding <paramref name="directory"/>: its free space for this user, and its size.</summary>
-    private static SpoolVolume? Measure(string directory)
+    /// <summary>
+    /// The filesystem that holds <paramref name="directory"/> itself (created first): its free space for this user and its
+    /// size, asked of the OS for that directory, never matched from a list of drives or mount points by path prefix (a
+    /// folder with another volume mounted on it, or a link to one, would otherwise be measured on its parent's figures).
+    /// <list type="bullet">
+    /// <item>Windows: <c>GetDiskFreeSpaceExW</c> on the directory, which answers for the volume mounted there, follows a
+    /// symbolic link or junction to its target, and counts this user's quota.</item>
+    /// <item>Elsewhere: <c>statvfs</c> on the directory (.NET's <see cref="DriveInfo"/> built on a path calls it on that
+    /// path as given), which resolves links and mount points in the kernel.</item>
+    /// </list>
+    /// Any shape the OS refuses (a path past MAX_PATH where long paths are off, a share that is gone) measures null, and so
+    /// does a filesystem that reports no size (a pseudo filesystem such as <c>/proc</c>): the room then refuses
+    /// (<see cref="TryReserve"/>), never falling back to another volume's figures.
+    /// </summary>
+    internal static SpoolVolume? Measure(string directory)
     {
+        directory = Path.GetFullPath(directory);
         Directory.CreateDirectory(directory);
-        // The longest mount point that contains the folder, as Leaf Node measures its store (AssetStore.Volume).
-        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        var drive = DriveInfo.GetDrives()
-            .Where(d => d.IsReady && directory.StartsWith(d.RootDirectory.FullName, comparison))
-            .OrderByDescending(d => d.RootDirectory.FullName.Length)
-            .FirstOrDefault();
-        return drive is null ? null : new SpoolVolume(drive.AvailableFreeSpace, drive.TotalSize);
+        if (OperatingSystem.IsWindows())
+        {
+            if (!GetDiskFreeSpaceExW(Path.EndsInDirectorySeparator(directory) ? directory : directory + Path.DirectorySeparatorChar,
+                    out var available, out var total, out _))
+                return null;
+            return Volume(available, total);
+        }
+        var filesystem = new DriveInfo(directory);
+        return Volume((ulong)Math.Max(0, filesystem.AvailableFreeSpace), (ulong)Math.Max(0, filesystem.TotalSize));
     }
+
+    private static SpoolVolume? Volume(ulong available, ulong total)
+        => total == 0 ? null : new SpoolVolume((long)Math.Min(available, long.MaxValue), (long)Math.Min(total, long.MaxValue));
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true,
+        SetLastError = true)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool GetDiskFreeSpaceExW(string directory, out ulong availableToCaller, out ulong totalToCaller, out ulong totalFree);
 
     /// <summary>One transfer's bytes on the spool volume, released once when disposed.</summary>
     public sealed class Reservation : IDisposable

@@ -20,6 +20,7 @@ using RedCompute.Node;
 using RedCompute.Node.Assets;
 using RedCompute.NodeLink;
 using RedCompute.NodeLink.Assets;
+using RedCompute.Tests;
 using Xunit;
 using static RedCompute.App.Tests.NodeTestKit;
 
@@ -95,7 +96,7 @@ public sealed class NodeAssetLargeTests : NodeAssetRouteRig
             Idle = idle ?? NodeAssetStoreRoutes.DefaultIdle,
             FinishingFixed = finishingFixed ?? NodeAssetStoreRoutes.DefaultFinishingFixed,
             FinishingRate = finishingRate ?? NodeAssetStoreRoutes.DefaultFinishingRate,
-            SpoolRoom = room ?? new NodeAssetSpoolRoom(Spool, _ => new SpoolVolume(1L << 50, 1L << 52)),
+            SpoolRoom = room ?? AmpleRoom(),
         };
         return routes;
     }
@@ -451,6 +452,49 @@ public sealed class NodeAssetLargeTests : NodeAssetRouteRig
     }
 
     [Fact]
+    public void The_room_measures_the_spool_directory_itself_never_its_drive_or_a_prefix()
+    {
+        var asked = new ConcurrentQueue<string>();
+        var nested = Path.Combine(Spool, "a", "..", "deeper");
+        var room = new NodeAssetSpoolRoom(nested, path =>
+        {
+            asked.Enqueue(path);
+            return new SpoolVolume(1L << 40, 1L << 41);
+        });
+        using (room.TryReserve(1, out _)) { }
+        Assert.Equal(Path.GetFullPath(nested), Assert.Single(asked)); // the directory, normalized, not Path.GetPathRoot of it
+        Assert.NotEqual(Path.GetPathRoot(Path.GetFullPath(nested)), asked.Single());
+
+        // The real measurement: the directory is created, and the figures are those of a filesystem with a size.
+        var real = Path.Combine(Spool, "measured");
+        var volume = NodeAssetSpoolRoom.Measure(real);
+        Assert.True(Directory.Exists(real));
+        Assert.NotNull(volume);
+        Assert.True(volume!.TotalBytes > 0 && volume.FreeBytes >= 0 && volume.FreeBytes <= volume.TotalBytes, $"{volume}");
+
+        // One room per spool folder in the process, however the path is spelled.
+        Assert.Same(NodeAssetSpoolRoom.For(Spool), NodeAssetSpoolRoom.For(Path.Combine(Spool, "x", "..")));
+    }
+
+    /// <summary>
+    /// The filesystem of the directory itself, links followed: <c>/proc</c> reports no size, so a spool there, or reached
+    /// through a link to it, measures null and the room refuses. Matching mount points by path prefix would have answered
+    /// with the figures of <c>/</c> or of the link's own folder.
+    /// </summary>
+    [NonWindowsFact("statvfs of a pseudo filesystem and a symbolic link to it")]
+    public void Off_windows_the_room_measures_the_target_filesystem_and_refuses_one_without_a_size()
+    {
+        Assert.Null(NodeAssetSpoolRoom.Measure("/proc"));
+        Directory.CreateDirectory(Spool);
+        var link = Path.Combine(Spool, "to-proc");
+        Directory.CreateSymbolicLink(link, "/proc");
+        Assert.Null(NodeAssetSpoolRoom.Measure(link));
+        Assert.Null(new NodeAssetSpoolRoom(link).TryReserve(1, out var problem));
+        Assert.Contains("could not measure", problem);
+        Assert.NotNull(NodeAssetSpoolRoom.Measure(Spool)); // the link's own folder does have a size
+    }
+
+    [Fact]
     public async Task Concurrent_reservations_never_promise_more_than_the_volume_has()
     {
         var total = 100L * 1024 * MiB;
@@ -525,6 +569,8 @@ public sealed class NodeAssetLargeTests : NodeAssetRouteRig
         var request = host.WriteAsync(LargeQuery(asset, id, _node), content, ct: abort.Token);
         await content.Held.WaitAsync(TimeSpan.FromSeconds(30));
         await WaitAsync(() => routes.SpoolRoom.Held == 1 && Directory.GetFiles(Spool, "*.part").Length == 1, "the spooled part");
+        // Partly spooled: the two verified blocks are on the disk, so only the rest is still counted against the volume.
+        await WaitAsync(() => routes.SpoolRoom.Outstanding == asset.BodyLength - 2 * MiB, "the two spooled blocks to be counted as written");
         abort.Cancel();
         content.Fail();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
