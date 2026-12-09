@@ -1,3 +1,4 @@
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 using RedCompute.Plugin.VoicePipeline.Interop;
@@ -7,7 +8,12 @@ namespace RedCompute.Plugin.VoicePipeline;
 
 internal sealed unsafe partial class WebRtcPeer
 {
-    private bool MediaAllowed => _settings.RelayIceServer is null || (_relaySelected && !_failedRaised);
+    private readonly HashSet<IPEndPoint> _offeredBrowserRelays = [];
+    private volatile bool _hasRelayAnswer;
+    private volatile bool _browserRelaySelected;
+
+    private bool MediaAllowed => _settings.RelayIceServer is null
+        || (_hasRelayAnswer && _browserRelaySelected && !_failedRaised);
 
     private static int CreateRelayPeer(ref Rtc.RtcConfiguration config, VoiceIceServer relay)
     {
@@ -32,25 +38,35 @@ internal sealed unsafe partial class WebRtcPeer
         }
     }
 
-    private bool ConfirmRelayPair()
+    private bool ConfirmBrowserRelay()
     {
         const int size = 1024;
         byte* local = stackalloc byte[size];
         byte* remote = stackalloc byte[size];
-        _relaySelected = Rtc.rtcGetSelectedCandidatePair(_pc, local, size, remote, size) > 0
-            && IsRelayCandidate(Encoding.UTF8.GetString(MemoryMarshal.CreateReadOnlySpanFromNullTerminated(local)))
-            && IsRelayCandidate(Encoding.UTF8.GetString(MemoryMarshal.CreateReadOnlySpanFromNullTerminated(remote)));
-        return _relaySelected;
+        // libdatachannel's relay policy filters SDP. libjuice may still reach the browser's
+        // TURN allocation directly from its native socket, so check the browser endpoint.
+        _browserRelaySelected = Rtc.rtcGetSelectedCandidatePair(_pc, local, size, remote, size) > 0
+            && IsAdmittedBrowserRelay(
+                Encoding.UTF8.GetString(MemoryMarshal.CreateReadOnlySpanFromNullTerminated(remote)), _offeredBrowserRelays);
+        return _browserRelaySelected;
     }
 
-    internal static string RelayOnlySdp(string sdp, bool offer)
+    internal static bool IsAdmittedBrowserRelay(string candidate, IReadOnlySet<IPEndPoint> offeredRelays)
+        => ReadUdpCandidate(candidate, out var type) is { } endpoint
+            && type is "relay" or "prflx" && offeredRelays.Contains(endpoint);
+
+    internal static string RelayOnlySdp(string sdp, bool offer, HashSet<IPEndPoint>? offeredRelays = null)
     {
         var lines = sdp.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
         var relayCount = 0;
         for (var i = 0; i < lines.Length; i++)
         {
             if (!lines[i].StartsWith("a=candidate:", StringComparison.OrdinalIgnoreCase)) continue;
-            if (IsRelayCandidate(lines[i])) relayCount++;
+            if (ReadUdpCandidate(lines[i], out var type) is { } endpoint && type == "relay")
+            {
+                offeredRelays?.Add(endpoint);
+                relayCount++;
+            }
             else lines[i] = "";
         }
         if (relayCount == 0)
@@ -61,10 +77,16 @@ internal sealed unsafe partial class WebRtcPeer
         return string.Join("\r\n", lines.Where(line => line.Length > 0)) + "\r\n";
     }
 
-    private static bool IsRelayCandidate(string candidate)
+    private static IPEndPoint? ReadUdpCandidate(string candidate, out string? type)
     {
+        type = null;
         var parts = candidate.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        return parts.Length >= 8 && parts[2].Equals("UDP", StringComparison.OrdinalIgnoreCase)
-            && parts[6] == "typ" && parts[7] == "relay";
+        if (parts.Length < 8 || parts[1] != "1"
+            || !parts[2].Equals("UDP", StringComparison.OrdinalIgnoreCase)
+            || parts[6] != "typ" || !IPAddress.TryParse(parts[4], out var address)
+            || !ushort.TryParse(parts[5], out var port) || port == 0)
+            return null;
+        type = parts[7];
+        return new(address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address, port);
     }
 }

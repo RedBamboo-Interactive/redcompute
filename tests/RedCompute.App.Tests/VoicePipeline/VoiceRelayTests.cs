@@ -133,7 +133,7 @@ public sealed class VoiceRelayTests
         var clock = new TestClock();
         var tickets = new VoiceRelayTickets(clock);
         var scope = new VoiceRelayScope("user", "agent", "discussion");
-        var provider = new VoicePipelineProvider(new(), "voice-session", _ => { });
+        var provider = new VoicePipelineProvider(VoicePipelineTestKit.Config(), "voice-session", _ => { });
         var credentials = Credentials();
         var (ticket, expiry) = tickets.Issue(scope, provider, credentials);
         var results = await Task.WhenAll(Enumerable.Range(0, 16)
@@ -175,6 +175,26 @@ public sealed class VoiceRelayTests
         Assert.Throws<ArgumentException>(() => WebRtcPeer.RelayOnlySdp(host, offer: true));
         Assert.Throws<VoiceRelayCandidateException>(() => WebRtcPeer.RelayOnlySdp(host, offer: false));
         Assert.Equal(relay, WebRtcPeer.RelayOnlySdp(host + relay, offer: false));
+    }
+
+    [Theory]
+    [InlineData("UDP", "192.0.2.1", 23456, "relay", true)]
+    [InlineData("udp", "192.0.2.1", 23456, "prflx", true)]
+    [InlineData("UDP", "::ffff:192.0.2.1", 23456, "prflx", true)]
+    [InlineData("UDP", "192.0.2.1", 23457, "prflx", false)]
+    [InlineData("UDP", "192.0.2.2", 23456, "relay", false)]
+    [InlineData("UDP", "192.0.2.1", 23456, "host", false)]
+    [InlineData("TCP", "192.0.2.1", 23456, "relay", false)]
+    public void Only_an_offered_browser_relay_endpoint_can_pass_media(
+        string protocol, string address, int port, string type, bool allowed)
+    {
+        HashSet<IPEndPoint> offered = [];
+        WebRtcPeer.RelayOnlySdp(
+            "a=candidate:1 1 UDP 16777215 192.0.2.1 23456 typ relay\r\n"
+            + "a=candidate:2 1 UDP 16777215 192.0.2.1 23457 typ host\r\n",
+            offer: true, offered);
+        Assert.Equal(allowed, WebRtcPeer.IsAdmittedBrowserRelay(
+            $"a=candidate:3 1 {protocol} 16777215 {address} {port} typ {type}", offered));
     }
 
     [NativeFact(Timeout = 20_000)]

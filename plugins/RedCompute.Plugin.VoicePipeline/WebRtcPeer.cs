@@ -71,7 +71,6 @@ internal sealed unsafe partial class WebRtcPeer : IVoicePeer
     private int _pc = -1, _dc = -1, _tr = -1, _opusPt = 111;
     private int _disposedFlag;
     private volatile bool _dcOpen, _trOpen, _failedRaised;
-    private volatile bool _relaySelected;
     private long _tick;
     private uint _txTs0;
     private IntPtr _bindAddr;
@@ -165,7 +164,7 @@ internal sealed unsafe partial class WebRtcPeer : IVoicePeer
         }
         else if (state == Rtc.RTC_DISCONNECTED)
         {
-            _relaySelected = false;
+            _browserRelaySelected = false;
             // A disconnection may heal (a tab in the background, a Wi-Fi change): wait before giving up.
             _disconnectTimer?.Dispose();
             _disconnectTimer = new Timer(_ => Safe.Run(() => RaiseFailed("peer_disconnected")), null, TimeSpan.FromSeconds(10), Timeout.InfiniteTimeSpan);
@@ -174,7 +173,7 @@ internal sealed unsafe partial class WebRtcPeer : IVoicePeer
         {
             _disconnectTimer?.Dispose();
             _disconnectTimer = null;
-            if (_settings.RelayIceServer is not null && !ConfirmRelayPair()) RaiseFailed("relay_pair_required");
+            if (_settings.RelayIceServer is not null && !ConfirmBrowserRelay()) RaiseFailed("relay_pair_required");
         }
     }
 
@@ -199,7 +198,7 @@ internal sealed unsafe partial class WebRtcPeer : IVoicePeer
 
     private void OnDcOpen()
     {
-        if (_settings.RelayIceServer is not null && !ConfirmRelayPair())
+        if (_settings.RelayIceServer is not null && !ConfirmBrowserRelay())
         {
             RaiseFailed("relay_pair_required");
             return;

@@ -97,8 +97,10 @@ before storing the TURN secret in its existing vaulted `api_key` field. The plug
 Cloudflare credential endpoint. It mints separate browser and native credentials with 20-minute lifetimes
 and an eight-second deadline for the pair. The browser receives only Cloudflare TURN UDP on 3478 and TURN over
 TLS on 443. The shipped libdatachannel v0.25.0 uses libjuice and receives only UDP/3478. The native peer binds
-outbound-capable IPv4 interfaces and verifies a relayed pair before passing media. Cloudflare Tunnel carries
-signaling while TURN carries WebRTC media. [Cloudflare Realtime TURN credential generation](https://developers.cloudflare.com/realtime/turn/generate-credentials/)
+outbound-capable IPv4 interfaces and advertises a relay-only answer. Media requires the selected browser endpoint
+to match a UDP relay candidate in the offer, including a matching endpoint reported as peer-reflexive. libjuice can
+reach the browser's TURN allocation from its native base socket. Cloudflare Tunnel carries signaling while TURN
+carries browser WebRTC media. [Cloudflare Realtime TURN credential generation](https://developers.cloudflare.com/realtime/turn/generate-credentials/)
 
 ### OpenAI GPT-Live provider
 
