@@ -548,7 +548,19 @@ public class RelayServer
         localHost.Containment.ConfigureSessionLimits(_config.SessionLimits);
         localHost.Containment.SweepLedgers();
         LongLivedProcessEndpoints.Map(registry, longLived);
-        VoiceSessionEndpoints.Map(registry, _registry, _voiceSessions);
+        VoiceSessionEndpoints.Map(registry, _registry, _voiceSessions, (context, sessionId) =>
+        {
+            try
+            {
+                return VoiceSessionEndpoints.BoundSessionSupportsExactTurnResults(
+                    context, sessionId, bindingCommands, _nodes, _jobTracker);
+            }
+            catch (Exception ex)
+            {
+                _log($"[Voice] Exact turn-result capability could not be resolved ({ex.GetType().Name})", null);
+                return false;
+            }
+        });
         _ = DetachedWork.Start(() => RunAttachmentCleanupAsync(ct));
         GenericCapabilityEndpoints.Map(_app, registry, _registry, _jobTracker, _log, _hardwareMonitor, _config, _nodes);
 

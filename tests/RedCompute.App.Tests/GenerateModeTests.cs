@@ -21,6 +21,49 @@ namespace RedCompute.App.Tests;
 public sealed class GenerateModeTests
 {
     [Fact]
+    public async Task Ollama_voice_target_requires_the_call_grant_and_cannot_fall_through_to_generic_inference()
+    {
+        var provider = CreateProvider(SessionCapabilities.Generate | SessionCapabilities.ToolFreeGenerate);
+        var fixture = (GenerateProvider)(object)provider;
+        int calls = 0;
+        string? raw = """{"route":"speak","text":"Salut !"}""";
+        var invoker = new CapabilityInvoker(null!, (_, _) => { }, "", (_, _, _) => throw new InvalidOperationException(),
+            registry: Register(provider))
+        {
+            OllamaVoiceCompletion = (model, system, messages, ct) =>
+            {
+                ct.ThrowIfCancellationRequested();
+                Assert.Equal("qwen3.5:4b", model);
+                Assert.Equal("Use French.", system);
+                Assert.Equal(new[] { ("assistant", "Bonjour."), ("user", "Salut.") }, messages);
+                calls++;
+                return Task.FromResult<string?>(raw);
+            },
+        };
+        using var lifetime = new CancellationTokenSource();
+        var authorization = new SessionCallAuthorization("call");
+        var authority = new VoiceInferenceAuthority(authorization, new("call", null!, lifetime.Token,
+            new("ollama-local", "qwen3.5:4b", null)));
+        invoker.AttachVoiceAuthority(authority);
+        VoiceHistoryMessage[] history = [new("assistant", "Bonjour."), new("user", "Salut.")];
+
+        Assert.Null(await invoker.DecideVoiceTurnAsync(new SessionCallAuthorization("call"), "Use French.", history, default));
+        Assert.Null(await invoker.DecideVoiceTurnAsync(authorization, "Use French.",
+            [new("user", new string('a', 1_501))], default));
+        Assert.Equal(0, calls);
+        Assert.Equal("Salut !", (await invoker.DecideVoiceTurnAsync(authorization, "Use French.", history, default))!.Speech);
+
+        raw = """{"route":"speak","text":"Salut !","tool":"anything"}""";
+        Assert.Null(await invoker.DecideVoiceTurnAsync(authorization, "Use French.", history, default));
+        raw = null;
+        Assert.Null(await invoker.DecideVoiceTurnAsync(authorization, "Use French.", history, default));
+        lifetime.Cancel();
+        Assert.Null(await invoker.DecideVoiceTurnAsync(authorization, "Use French.", history, default));
+        Assert.Equal(3, calls);
+        Assert.Equal(0, fixture.GenerateCalls);
+    }
+
+    [Fact]
     public async Task Voice_inference_uses_the_grants_exact_model_and_validates_each_tool_free_completion()
     {
         var provider = CreateProvider(SessionCapabilities.Generate | SessionCapabilities.ToolFreeGenerate);

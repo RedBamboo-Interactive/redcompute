@@ -3,6 +3,8 @@ using System.Reflection;
 using System.Security.Claims;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using Microsoft.AspNetCore.Http;
+using RedCompute.App.Api.Endpoints;
 using RedCompute.App.Services;
 using RedCompute.App.Services.Nodes;
 using RedCompute.App.Services.SessionBindings;
@@ -87,6 +89,9 @@ public sealed class SessionBindingSwitchTests
         Assert.Equal("claude-code", listed.Provider);
         Assert.Equal("codex", listed.TranscriptProvider);
         Assert.Equal("codex", stored.Provider);
+        Assert.True(old.Capabilities.HasFlag(SessionCapabilities.ExactTurnResults));
+        Assert.False(VoiceSessionEndpoints.BoundSessionSupportsExactTurnResults(
+            new DefaultHttpContext(), Logical, commands, null, null));
         Assert.Equal((null, null), commands.Find(destination.RuntimeSessionId));
         Assert.Null(commands.ProjectEvent(old.GetSessionInfo(Original.RuntimeSessionId)!));
         Assert.Equal(Logical, commands.ProjectEvent(next.GetSessionInfo(destination.RuntimeSessionId)!)?.Id);
@@ -114,6 +119,7 @@ public sealed class SessionBindingSwitchTests
         protected override object? Invoke(MethodInfo? method, object?[]? args) => method?.Name switch
         {
             "get_ProviderId" => Info.Provider,
+            "get_Capabilities" => Info.Provider == "codex" ? SessionCapabilities.ExactTurnResults : SessionCapabilities.None,
             nameof(ISessionProvider.GetSessionInfo) => (string)args![0]! == Info.Id ? Info : null,
             nameof(ISessionProvider.StopSessionAsync) => Stop((string)args![0]!),
             _ => throw new InvalidOperationException($"Unexpected call to {method?.Name}"),

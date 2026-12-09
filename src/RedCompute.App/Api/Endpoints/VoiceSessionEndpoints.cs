@@ -2,6 +2,8 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using RedBamboo.AppHost.Discovery;
 using RedCompute.App.Services;
+using RedCompute.App.Services.SessionBindings;
+using RedCompute.Core.Sessions;
 using RedCompute.PluginSdk;
 
 namespace RedCompute.App.Api.Endpoints;
@@ -11,7 +13,7 @@ public static class VoiceSessionEndpoints
     private static readonly TimeSpan CallbackTokenLifetime = TimeSpan.FromMinutes(20);
 
     public static void Map(EndpointRegistry endpoints, CapabilityRegistry registry,
-        VoiceSessionCoordinator coordinator)
+        VoiceSessionCoordinator coordinator, Func<HttpContext, string, bool>? boundSessionSupportsExactTurnResults = null)
     {
         endpoints.MapGet("/voice-session/options", "List local Voice Session and speech provider choices", async (HttpContext ctx) =>
         {
@@ -69,13 +71,15 @@ public static class VoiceSessionEndpoints
                     "Voice sessions require a signed execution identity for durable callbacks");
             try
             {
+                bool supportsExactResults = provider.SupportsExactTurnResults
+                    && (boundSessionSupportsExactTurnResults?.Invoke(ctx, aiSessionId!) ?? false);
                 var admission = await coordinator.CreateAsync(provider, new(
                     offerSdp!, String(body, "model") ?? provider.DefaultModel,
                     voice ?? provider.DefaultVoice, instructions!, discussionId!, aiSessionId!, provenance,
                     History(body), callbackAccessToken, listeningLanguage, replyLanguage,
                     body.TryGetProperty("acceptsExactTurnResults", out var acceptsExact)
                         && acceptsExact.ValueKind == JsonValueKind.True),
-                    ctx.RequestAborted);
+                    ctx.RequestAborted, supportsExactResults);
                 return Results.Json(new
                 {
                     id = admission.Session.Id,
@@ -217,6 +221,22 @@ public static class VoiceSessionEndpoints
             var closed = await coordinator.CloseAsync(id, UserInfoHelper.ResolveUserId(ctx), IsTrustedInfrastructure(ctx), ctx.RequestAborted);
             return closed ? Results.Ok(new { closed = true }) : Results.NotFound(new { error = "not_found" });
         });
+    }
+
+    internal static bool BoundSessionSupportsExactTurnResults(HttpContext context, string sessionId,
+        SessionBindingCommands bindings, INodeRegistry? nodes, IJobTracker? jobs)
+    {
+        // Find resolves the current committed binding, including local rebinding, and does not
+        // return a provider for remote runtimes whose transcript proof is not carried by this host.
+        var (provider, session) = bindings.Find(sessionId);
+        if (session is null || session.Id != sessionId
+            || provider?.Capabilities.HasFlag(SessionCapabilities.ExactTurnResults) != true)
+            return false;
+        if (session.NodeId is { } node && node != INodeRegistry.LocalAlias
+            && node != nodes?.LocalNodeId && node != nodes?.LegacyNodeId)
+            return false;
+        return ComputeResourceAccess.CanReadSession(context, session,
+            session.Confidential && session.JobId is { } jobId ? jobs?.GetJob(jobId) : null);
     }
 
     private static string? String(JsonElement element, string name)

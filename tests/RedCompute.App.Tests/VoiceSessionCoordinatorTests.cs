@@ -1,7 +1,12 @@
 using System.Net;
+using System.Security.Claims;
 using System.Text.Json;
+using Microsoft.AspNetCore.Http;
+using RedCompute.App.Api.Endpoints;
 using RedCompute.App.Services;
+using RedCompute.App.Services.SessionBindings;
 using RedCompute.Core.Jobs;
+using RedCompute.Core.Sessions;
 using RedCompute.PluginSdk;
 using Xunit;
 
@@ -10,27 +15,70 @@ namespace RedCompute.App.Tests;
 public sealed class VoiceSessionCoordinatorTests
 {
     [Theory]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task Only_mutual_exact_result_support_authorizes_hybrid_inference(bool serverSupports, bool clientAccepts)
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public async Task Only_mutual_exact_result_support_authorizes_hybrid_inference(
+        bool voiceSupports, bool boundSessionSupports, bool clientAccepts)
     {
         var coordinator = NewCoordinator(new RecordingHandler());
         var provider = new FakeVoiceProvider
         {
-            SupportsExactTurnResults = serverSupports,
+            SupportsExactTurnResults = voiceSupports,
             InferenceTarget = new("fixture", "fixture-model", null),
         };
         var created = await coordinator.CreateAsync(provider, Start("offer") with
         {
             AcceptsExactTurnResults = clientAccepts,
-        }, default);
+        }, default, boundSessionSupports);
+        bool serverSupports = voiceSupports && boundSessionSupports;
         Assert.Equal(serverSupports, created.SupportsExactTurnResults);
         var request = Assert.IsType<VoiceSessionCreateRequest>(provider.Request);
         var grant = Assert.IsType<VoiceCallGrant>(coordinator.Authorize(request.CallAuthorization));
         Assert.Equal(serverSupports && clientAccepts, request.AcceptsExactTurnResults);
         Assert.Equal(serverSupports && clientAccepts ? provider.InferenceTarget : null, grant.InferenceTarget);
         await coordinator.CloseAsync(created.Session.Id, "user-1", false, default);
+    }
+
+    [Theory]
+    [InlineData("codex", true, null, "owner", true)]
+    [InlineData("codex", false, null, "owner", false)]
+    [InlineData("codex", true, "paired-node", "owner", false)]
+    [InlineData("codex", true, null, "someone-else", false)]
+    [InlineData("claude-code", false, null, "owner", false)]
+    [InlineData("opencode", false, null, "owner", false)]
+    public async Task Exact_result_admission_uses_the_authorized_canonical_binding(
+        string canonicalProvider, bool canStamp, string? node, string actor, bool expected)
+    {
+        using var runtime = new SessionRecoveryTests.Fixture("completed");
+        runtime.Runtime.Info = new()
+        {
+            Id = "session", Provider = canonicalProvider, UserId = "owner", NodeId = node,
+            ProjectName = "Test", ProjectPath = ".", Status = SessionStatus.Idle,
+        };
+        runtime.Runtime.ExtraCapabilities = canStamp ? SessionCapabilities.ExactTurnResults : SessionCapabilities.None;
+        var bindings = new SessionBindingCommands(runtime.Registry, new SessionBindingTranscriptRoutes(runtime.Store));
+        var context = new DefaultHttpContext
+        {
+            User = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", actor)], "signed")),
+        };
+        bool supports = VoiceSessionEndpoints.BoundSessionSupportsExactTurnResults(context, "session", bindings, null, null);
+        Assert.Equal(expected, supports);
+        Assert.False(VoiceSessionEndpoints.BoundSessionSupportsExactTurnResults(context, "unknown", bindings, null, null));
+
+        var coordinator = NewCoordinator(new RecordingHandler());
+        var voice = new FakeVoiceProvider
+        {
+            SupportsExactTurnResults = true,
+            InferenceTarget = new("ollama-local", "fixture", null),
+        };
+        var call = await coordinator.CreateAsync(voice,
+            Start("offer") with { AiSessionId = "session", AcceptsExactTurnResults = true }, default, supports);
+        Assert.Equal(expected, call.SupportsExactTurnResults);
+        Assert.Equal(expected, voice.Request!.AcceptsExactTurnResults);
+        Assert.Equal(expected ? voice.InferenceTarget : null, coordinator.Authorize(voice.Request.CallAuthorization)!.InferenceTarget);
+        await coordinator.CloseAsync(call.Session.Id, "user-1", false, default);
     }
 
     [Fact]

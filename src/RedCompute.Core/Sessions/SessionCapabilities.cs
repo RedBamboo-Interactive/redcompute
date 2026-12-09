@@ -37,4 +37,6 @@ public enum SessionCapabilities
     SupportsRollback = 1 << 16,
     /// <summary>Native, answerable structured questions in interactive persistent turns.</summary>
     StructuredQuestions = 1 << 17,
+    /// <summary>Publishes the exact input, assistant UID and canonical final text proof when a turn ends.</summary>
+    ExactTurnResults = 1 << 18,
 }

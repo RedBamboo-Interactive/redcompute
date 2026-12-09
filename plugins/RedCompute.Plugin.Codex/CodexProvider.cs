@@ -59,6 +59,7 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
         | SessionCapabilities.SupportsSteering
         | SessionCapabilities.SupportsRollback
         | SessionCapabilities.StructuredQuestions
+        | SessionCapabilities.ExactTurnResults
         | SessionCapabilities.ImageAttachments
         | SessionCapabilities.FileAttachments
         | SessionCapabilities.ImageOutputs

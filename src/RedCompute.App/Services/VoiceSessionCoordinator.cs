@@ -193,13 +193,15 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
     public async Task<VoiceSessionAdmission> CreateAsync(
         IVoiceSessionProvider provider,
         VoiceSessionStart request,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool boundSessionSupportsExactTurnResults = false)
     {
         PurgeClosedSessions();
         request.Provenance.ValidateForNewJob();
         var id = $"vs_{Guid.NewGuid():N}";
         var now = _utcNow();
-        bool exactResults = provider.SupportsExactTurnResults && request.AcceptsExactTurnResults;
+        bool supportsExactResults = provider.SupportsExactTurnResults && boundSessionSupportsExactTurnResults;
+        bool exactResults = supportsExactResults && request.AcceptsExactTurnResults;
         var state = new SessionState
         {
             Id = id,
@@ -232,7 +234,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                 evt => HandleProviderEventAsync(state, evt), ct);
             state.ProviderSessionId = created.ProviderSessionId;
             _ = DetachedWork.Start(() => WatchSessionLifetimeAsync(state));
-            return new(Snapshot(state), created.AnswerSdp, provider.SupportsExactTurnResults);
+            return new(Snapshot(state), created.AnswerSdp, supportsExactResults);
         }
         catch
         {
