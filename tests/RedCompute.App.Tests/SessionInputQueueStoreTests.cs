@@ -105,6 +105,33 @@ public sealed class SessionInputQueueStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task Completed_assistant_identity_is_durable_and_requires_the_exact_turn_input()
+    {
+        var (_, queue) = Stores();
+        var voice = (await queue.EnqueueAsync(Submission("delegate this", "owner-a", []))).Item;
+        var lease = await queue.ClaimBatchAsync("session-a", "lease", TimeSpan.FromSeconds(20));
+        await queue.MarkDeliveredAsync(lease, voice.MessageUid);
+        queue.MarkTurnActive("session-a");
+        queue.CloseTurn("session-a", new("Idle", "completed", SessionTurnOutcomes.Completed, DateTimeOffset.UtcNow, 0,
+            Transcript: new(voice.MessageUid, "assistant-voice")));
+
+        var another = (await queue.EnqueueAsync(Submission("an independent turn", "owner-a", []))).Item;
+        lease = await queue.ClaimBatchAsync("session-a", "lease", TimeSpan.FromSeconds(20));
+        await queue.MarkDeliveredAsync(lease, another.MessageUid);
+        queue.MarkTurnActive("session-a");
+        queue.CloseTurn("session-a", new("Idle", "completed", SessionTurnOutcomes.Completed, DateTimeOffset.UtcNow, 0,
+            Transcript: new(voice.MessageUid, "stale-assistant")));
+
+        var (_, reopened) = Stores();
+        var receipt = await reopened.GetAsync("session-a", voice.Id, "owner-a");
+        Assert.Equal(voice.MessageUid, receipt!.TurnId);
+        var exact = reopened.GetTurn("session-a", receipt.TurnId!);
+        Assert.Equal(SessionTurnOutcomes.Completed, exact!.Outcome);
+        Assert.Equal("assistant-voice", exact.AssistantMessageUid);
+        Assert.Null(reopened.GetTurn("session-a", another.MessageUid)!.AssistantMessageUid);
+    }
+
+    [Fact]
     public async Task Remote_start_reservation_and_exact_receipt_survive_reopening_the_queue()
     {
         var (_, first) = Stores();

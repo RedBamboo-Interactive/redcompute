@@ -36,7 +36,15 @@ public sealed record VoiceProviderEvent(
     long? OffsetMs = null,
     string? ErrorCode = null,
     string? ErrorMessage = null,
-    string? ClientEventId = null);
+    string? ClientEventId = null)
+{
+    // Providers with explicit playback ownership use these fields on committed transcript events.
+    public string? UtteranceId { get; init; }
+    public string? SpeechId { get; init; }
+    public string? UpdateId { get; init; }
+    public bool TranscriptFinal { get; init; }
+    public string? TranscriptReason { get; init; }
+}
 
 public sealed record VoiceDelegationUpdate(
     string EventId,
@@ -72,6 +80,7 @@ public interface IVoiceSessionProvider
     string VoiceProviderId { get; }
     string DefaultModel { get; }
     string DefaultVoice { get; }
+    VoiceInferenceTarget? InferenceTarget => null;
     Task<VoiceSessionCreateResult> CreateVoiceSessionAsync(
         VoiceSessionCreateRequest request,
         Func<VoiceProviderEvent, Task> onEvent,

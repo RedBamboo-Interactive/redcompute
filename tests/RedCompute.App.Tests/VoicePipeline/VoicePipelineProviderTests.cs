@@ -221,6 +221,8 @@ public sealed class VoicePipelineProviderTests
         using var peer = new FakePeer(manualPlayback: true);
         var log = new EventLog();
         var (provider, id) = await OpenAsync(calls, peer, log, c => c["waitPhraseDelayMs"] = 100);
+        using var releaseFrame = new ManualResetEventSlim();
+        Task<bool>? firstFrame = null;
         try
         {
             peer.Say();
@@ -230,7 +232,18 @@ public sealed class VoicePipelineProviderTests
             // The streaming resampler keeps one look-ahead sample at the end.
             int cueSamples = cueFrames * frame.Length - 1;
             Assert.True(await UntilAsync(() => peer.Playback.QueuedSamples == cueSamples));
-            if (transmitFirst) Assert.True(peer.TakeFrame(frame));
+            if (transmitFirst)
+            {
+                var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                // Stop Take immediately after it claims the first PCM, before its item callbacks run.
+                peer.Playback.PlaybackStarted = () =>
+                {
+                    entered.TrySetResult();
+                    releaseFrame.Wait(TimeSpan.FromSeconds(10));
+                };
+                firstFrame = Task.Run(() => peer.TakeFrame(frame));
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            }
 
             await provider.SendDelegationUpdateAsync(id, d, Update("c1", "commentary", answer), default);
             await provider.SendDelegationUpdateAsync(id, d, Update("c1", "commentary", answer), default);
@@ -239,6 +252,9 @@ public sealed class VoicePipelineProviderTests
             {
                 // TTS begins in parallel. Only the remainder of the cue belongs in the buffer.
                 Assert.Equal(cueSamples - frame.Length, peer.Playback.QueuedSamples);
+                peer.Playback.PlaybackStarted = null;
+                releaseFrame.Set();
+                Assert.True(await firstFrame!);
                 for (int i = 1; i < cueFrames; i++) Assert.True(peer.TakeFrame(frame));
             }
 
@@ -255,6 +271,8 @@ public sealed class VoicePipelineProviderTests
         }
         finally
         {
+            releaseFrame.Set();
+            if (firstFrame is not null) await firstFrame;
             await provider.CloseVoiceSessionAsync(id, default);
         }
     }

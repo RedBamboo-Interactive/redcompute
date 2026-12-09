@@ -103,6 +103,11 @@ internal sealed class FakeCalls : IVoiceCapabilityCalls
     /// <summary>When set, the synthesis of every sentence waits for it (a slow synthesis), then answers.</summary>
     public Task? TtsGate { get; set; }
     public Func<EphemeralInvocation, Stream?>? TtsBody { get; set; }
+    public Func<IReadOnlyList<VoiceHistoryMessage>, CancellationToken, Task<VoiceConversationDecision?>>? Decide { get; set; }
+
+    public Task<VoiceConversationDecision?> DecideVoiceTurnAsync(VoiceCallAuthorization authorization, string system,
+        IReadOnlyList<VoiceHistoryMessage> messages, CancellationToken ct)
+        => Decide?.Invoke(messages, ct) ?? Task.FromResult<VoiceConversationDecision?>(null);
 
     public string[] SpokenTexts { get { lock (_lock) return TtsCalls.Select(c => (string)c.Parameters["text"]!).ToArray(); } }
 

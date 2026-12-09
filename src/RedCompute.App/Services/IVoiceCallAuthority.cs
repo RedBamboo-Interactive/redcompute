@@ -20,7 +20,8 @@ public interface IVoiceCallAuthority
 /// <param name="SessionId">The session the call is made for.</param>
 /// <param name="Provenance">The session's provenance, which the aggregate trace inherits.</param>
 /// <param name="SessionToken">Cancelled when the session stops being open.</param>
-public sealed record VoiceCallGrant(string SessionId, JobProvenance Provenance, CancellationToken SessionToken);
+public sealed record VoiceCallGrant(string SessionId, JobProvenance Provenance, CancellationToken SessionToken,
+    VoiceInferenceTarget? InferenceTarget = null);
 
 /// <summary>The authorization a <see cref="VoiceSessionCoordinator"/> issues for one session. Only it recognizes it.</summary>
 internal sealed class SessionCallAuthorization(string sessionId) : VoiceCallAuthorization

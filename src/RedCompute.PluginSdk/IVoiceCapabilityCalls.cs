@@ -42,6 +42,12 @@ public abstract class VoiceCallAuthorization
     protected internal VoiceCallAuthorization() { }
 }
 
+/// <summary>One explicitly configured stateless model target for an open voice call.</summary>
+public sealed record VoiceInferenceTarget(string Provider, string Model, string? Effort);
+
+/// <summary>A verified routing decision. Null speech delegates the utterance to the discussion.</summary>
+public sealed record VoiceConversationDecision(string? Speech);
+
 /// <summary>
 /// One call of <c>stt</c> or <c>tts</c> made on behalf of an open voice session. It leaves no content behind:
 /// no job input or result, no output file, no content log, no raw error text. Only measures and error codes are kept,
@@ -98,4 +104,9 @@ public interface IVoiceCapabilityCalls
 
     /// <summary>An ephemeral call whose answer is read as the backend produces it.</summary>
     Task<EphemeralStream> InvokeEphemeralStreamAsync(EphemeralInvocation invocation, CancellationToken ct);
+
+    /// <summary>Run the call's pinned tool-free model in memory, using bounded context from its voice provider.</summary>
+    Task<VoiceConversationDecision?> DecideVoiceTurnAsync(VoiceCallAuthorization authorization, string system,
+        IReadOnlyList<VoiceHistoryMessage> messages, CancellationToken ct)
+        => Task.FromResult<VoiceConversationDecision?>(null);
 }

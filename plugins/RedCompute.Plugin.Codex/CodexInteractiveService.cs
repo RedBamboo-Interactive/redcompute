@@ -808,6 +808,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
                 session.Info.LastTurnOutcome = Core.Sessions.SessionTurnOutcomes.Failed;
                 session.Info.LastTurnError = Core.Sessions.SessionTurnErrors.Clip(memoryMessage);
                 session.Info.LastTurnFailure = null;
+                session.Info.LastTurnTranscript = null;
                 session.Info.LastTurnEndedAt = DateTimeOffset.UtcNow;
             }
             _jobLifecycle.Fail(session.Info, memoryMessage);
@@ -1466,6 +1467,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         // The interrupt ended this turn by replacing the app-server; the resumed session starts with
         // a fresh info, so RedCompute's record of the requested interrupt carries the outcome there.
         session.Info.LastTurnOutcome = Core.Sessions.SessionTurnOutcomes.Interrupted;
+        session.Info.LastTurnTranscript = null;
         session.Info.LastTurnEndedAt = DateTimeOffset.UtcNow;
         session.Info.LastTurnError = null;
         session.Info.LastTurnFailure = null;
@@ -1695,6 +1697,9 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         // Same vocabulary as Claude Code: a clean end says "completed", anything else clears
         // the previous turn's reason so callbacks never inherit a stale one.
         session.Info.StopReason = outcome == Core.Sessions.SessionTurnOutcomes.Completed ? "completed" : null;
+        session.Info.LastTurnTranscript = outcome == SessionTurnOutcomes.Completed && session.HasFinalOutput
+            && session.InputMessageUid is { } input && session.CurrentTurnUid is { } assistant
+            ? new(input, assistant) : null;
         session.Info.LastTurnEndedAt = DateTimeOffset.UtcNow;
         session.ActiveTurnId = null;
         session.StreamedItems.Clear();

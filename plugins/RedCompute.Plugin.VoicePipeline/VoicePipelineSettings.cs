@@ -23,6 +23,8 @@ internal sealed record VoicePipelineSettings
     public string Language { get; init; } = "fr";
     public string? ListeningLanguage { get; init; }
     public string? ReplyLanguage { get; init; }
+    public VoiceInferenceTarget? InferenceTarget { get; init; }
+    public int ConversationTimeoutMs { get; init; } = 900;
 
     // Turn detection
     public double VadThresholdDbfs { get; init; } = -45;
@@ -63,12 +65,18 @@ internal sealed record VoicePipelineSettings
         var extra = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
         if (config.Extra is not null) foreach (var (key, value) in config.Extra) extra[key] = value;
         var d = new VoicePipelineSettings();
+        var inferenceProvider = Str(extra, "conversationProvider", "");
+        var inferenceModel = Str(extra, "conversationModel", "");
+        var inferenceEffort = Str(extra, "conversationEffort", "");
         return d with
         {
             SttProvider = Str(extra, "sttProvider", d.SttProvider),
             TtsProvider = Str(extra, "ttsProvider", d.TtsProvider),
             TtsProviders = List(extra, "ttsProviders"),
             Language = Str(extra, "language", d.Language),
+            InferenceTarget = Bool(extra, "conversationEnabled", false) && inferenceProvider.Length > 0 && inferenceModel.Length > 0
+                ? new(inferenceProvider, inferenceModel, inferenceEffort.Length > 0 ? inferenceEffort : null) : null,
+            ConversationTimeoutMs = Int(extra, "conversationTimeoutMs", d.ConversationTimeoutMs, 100, 5_000),
             VadThresholdDbfs = Dbl(extra, "vadThresholdDbfs", d.VadThresholdDbfs),
             VadHoldMs = Int(extra, "vadHoldMs", d.VadHoldMs, 0, 1000),
             SilenceMs = Int(extra, "silenceMs", d.SilenceMs, 100, 5000),

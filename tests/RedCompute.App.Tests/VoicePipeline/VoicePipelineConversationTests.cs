@@ -1,0 +1,247 @@
+using RedCompute.Plugin.VoicePipeline.Audio;
+using RedCompute.PluginSdk;
+using Xunit;
+using static RedCompute.App.Tests.VoicePipeline.VoicePipelineTestKit;
+
+namespace RedCompute.App.Tests.VoicePipeline;
+
+[Collection("VoicePipeline")]
+public sealed class VoicePipelineConversationTests
+{
+    private static void Enable(Dictionary<string, object?> options)
+    {
+        options["conversationEnabled"] = true;
+        options["conversationProvider"] = "fixture";
+        options["conversationModel"] = "fixture-model";
+        options["conversationTimeoutMs"] = 150;
+        options["fullDuplex"] = true;
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task Direct_turn_has_its_own_identity_and_the_exact_result_waits_for_the_floor()
+    {
+        const string question = "Check my calendar.";
+        const string greeting = "Hello there.";
+        const string direct = "Hello, good to hear you.";
+        const string answer = "Your calendar is clear.";
+        var calls = new FakeCalls { SttDefaultText = question, TtsDurationMs = 200 };
+        IReadOnlyList<VoiceHistoryMessage>? greetingContext = null;
+        var decisionStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDecision = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        calls.Decide = async (history, ct) =>
+        {
+            if (history[^1].Content != greeting) return new(null);
+            greetingContext = history;
+            decisionStarted.SetResult();
+            await releaseDecision.Task.WaitAsync(ct);
+            return new(direct);
+        };
+        var peer = new FakePeer(manualPlayback: true);
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, options =>
+        {
+            Enable(options);
+            options["conversationTimeoutMs"] = 3_000;
+        });
+        try
+        {
+            peer.Say();
+            var task = await log.WaitForType("session.delegation.created");
+            var first = Assert.Single(log.Of("session.input_transcript.delta"));
+            Assert.Equal(task.UtteranceId, first.UtteranceId);
+            Assert.Equal(task.DelegationId, first.DelegationId);
+
+            await provider.SendBackendUpdateAsync(id, new("typed", "typed-1", VoiceBackendUpdateModes.Context, "A typed fixture note."), default);
+            calls.SttDefaultText = greeting;
+            peer.Say();
+            await decisionStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Contains(greetingContext!, m => m.Content.Contains("A typed fixture note."));
+            Assert.Contains(greetingContext!, m => m.Content == question);
+            await provider.SendDelegationUpdateAsync(id, task.DelegationId!, Update("exact", "commentary", answer), default);
+            Assert.True(await UntilAsync(() => log.Of("session.delegation.update.accepted").Any(e => e.ClientEventId == "exact")));
+            Assert.DoesNotContain(answer, calls.SpokenTexts);
+            releaseDecision.SetResult();
+
+            var second = await log.WaitAsync(e => e.Type == "session.input_transcript.delta" && e.Delta == greeting);
+            Assert.Null(second.DelegationId);
+            Assert.NotEqual(first.UtteranceId, second.UtteranceId);
+            await DrainItemAsync(peer, log, direct);
+            await DrainItemAsync(peer, log, answer);
+
+            var captions = log.Of("session.output_transcript.delta");
+            Assert.Equal([direct + " ", answer + " "], captions.Select(c => c.Delta));
+            Assert.Equal(second.UtteranceId, captions[0].UtteranceId);
+            Assert.Null(captions[0].DelegationId);
+            Assert.Equal(first.UtteranceId, captions[1].UtteranceId);
+            Assert.Equal(task.DelegationId, captions[1].DelegationId);
+            Assert.Empty(log.Of("session.delegation.cancelled"));
+            Assert.Single(log.Of("session.delegation.created"));
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    private static async Task DrainItemAsync(FakePeer peer, EventLog log, string text)
+    {
+        Assert.True(await UntilAsync(() => peer.Playback.QueuedSamples > 0));
+        var caption = log.WaitAsync(e => e.Type == "session.output_transcript.delta" && e.Delta == text + " ");
+        var frame = new short[PlaybackBuffer.FrameSamples];
+        while (!caption.IsCompleted)
+        {
+            peer.TakeFrame(frame);
+            await Task.Delay(1);
+        }
+        await caption;
+    }
+
+    [Theory(Timeout = 30_000)]
+    [InlineData("unconfigured")]
+    [InlineData("unavailable")]
+    [InlineData("timeout")]
+    [InlineData("invalid")]
+    [InlineData("tts")]
+    public async Task Failed_direct_path_delegates_once_with_the_same_utterance(string failure)
+    {
+        var delayed = new TaskCompletionSource<VoiceConversationDecision?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int inferences = 0;
+        var calls = new FakeCalls
+        {
+            SttDefaultText = "Hello.",
+            TtsError = failure == "tts" ? "backend_error" : null,
+            Decide = (_, _) =>
+            {
+                Interlocked.Increment(ref inferences);
+                return failure switch
+                {
+                    "timeout" => delayed.Task,
+                    "invalid" => Task.FromResult<VoiceConversationDecision?>(new("`invalid`")),
+                    "tts" => Task.FromResult<VoiceConversationDecision?>(new("Hello, Laurent.")),
+                    _ => Task.FromResult<VoiceConversationDecision?>(null),
+                };
+            },
+        };
+        var peer = new FakePeer();
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, options =>
+        {
+            Enable(options);
+            if (failure == "unconfigured") options.Remove("conversationModel");
+        });
+        try
+        {
+            peer.Say();
+            var created = await log.WaitForType("session.delegation.created");
+            delayed.SetResult(new("A late reply."));
+            var input = Assert.Single(log.Of("session.input_transcript.delta"));
+            Assert.Equal("Hello.", input.Delta);
+            Assert.Equal(input.UtteranceId, created.UtteranceId);
+            Assert.Equal(input.DelegationId, created.DelegationId);
+            Assert.Equal(failure == "unconfigured" ? 0 : 1, Volatile.Read(ref inferences));
+            Assert.Empty(log.Of("session.output_transcript.delta"));
+            Assert.Equal(0, peer.Playback.PlayedSamples);
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task Failure_after_the_first_direct_sentence_keeps_its_caption_and_never_delegates()
+    {
+        const string first = "I am glad you called.";
+        const string second = "You sound cheerful today.";
+        var calls = new FakeCalls
+        {
+            Decide = (_, _) => Task.FromResult<VoiceConversationDecision?>(new($"{first} {second}")),
+            TtsBody = invocation => (string)invocation.Parameters["text"]! == second
+                ? throw new InvalidOperationException("fixture synthesis failure") : null,
+        };
+        var peer = new FakePeer();
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, Enable);
+        try
+        {
+            peer.Say();
+            var input = await log.WaitForType("session.input_transcript.delta");
+            var sentence = await log.WaitForType("session.output_transcript.delta");
+            var ended = await log.WaitForType("session.output_transcript.ended");
+            Assert.Equal(first + " ", sentence.Delta);
+            Assert.Equal("error", ended.TranscriptReason);
+            Assert.Equal(sentence.SpeechId, ended.SpeechId);
+            Assert.Equal(input.UtteranceId, ended.UtteranceId);
+            Assert.Null(ended.DelegationId);
+            Assert.Empty(log.Of("session.delegation.created"));
+            Assert.Single(log.Of("session.output_transcript.delta"));
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task Closing_a_call_while_a_decision_is_in_flight_rejects_late_speech()
+    {
+        var decisionStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lateDecision = new TaskCompletionSource<VoiceConversationDecision?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new FakeCalls
+        {
+            Decide = (_, _) =>
+            {
+                decisionStarted.SetResult();
+                return lateDecision.Task;
+            },
+        };
+        var peer = new FakePeer();
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, options =>
+        {
+            Enable(options);
+            options["conversationTimeoutMs"] = 5_000;
+        });
+        peer.Say();
+        await decisionStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await provider.CloseVoiceSessionAsync(id, default);
+        lateDecision.SetResult(new("This decision belongs to the retired call."));
+        Assert.Single(log.Of("session.closed"));
+        Assert.Empty(log.Of("session.output_transcript.delta"));
+        Assert.Empty(log.Of("session.delegation.created"));
+        Assert.DoesNotContain("This decision belongs to the retired call.", calls.SpokenTexts);
+        Assert.Equal(0, peer.Playback.PlayedSamples);
+    }
+
+    [Theory(Timeout = 30_000)]
+    [InlineData("Stop.", false)]
+    [InlineData("No, I meant next Tuesday.", true)]
+    public async Task Barge_in_preserves_work_until_an_exact_control_utterance(string spokenControl, bool redelegate)
+    {
+        var calls = new FakeCalls { SttDefaultText = "Please check Tuesday.", TtsDurationMs = 1500 };
+        var peer = new FakePeer(manualPlayback: true);
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, options =>
+        {
+            Enable(options);
+            options["waitPhraseDelayMs"] = 50;
+        });
+        try
+        {
+            peer.Say();
+            var task = await log.WaitForType("session.delegation.created");
+            Assert.True(await UntilAsync(() => peer.Playback.QueuedSamples > 0));
+            Assert.True(peer.TakeFrame(new short[PlaybackBuffer.FrameSamples]));
+            calls.SttDefaultText = spokenControl;
+            peer.Voice(400);
+            Assert.True(await UntilAsync(() => provider.MetricsOf(id)!.Interrupts == 1));
+            Assert.Empty(log.Of("session.delegation.cancelled"));
+            Assert.Equal(0, peer.Playback.QueuedSamples);
+            peer.Silence(400);
+            var cancelled = await log.WaitForType("session.delegation.cancelled");
+            Assert.Equal(task.DelegationId, cancelled.DelegationId);
+            var input = await log.WaitAsync(e => e.Type == "session.input_transcript.delta" && e.Delta == spokenControl);
+            if (redelegate)
+            {
+                var correction = await log.WaitAsync(e => e.Type == "session.delegation.created" && e.DelegationId != task.DelegationId);
+                Assert.Equal(input.UtteranceId, correction.UtteranceId);
+            }
+            else Assert.Null(input.DelegationId);
+            await provider.SendDelegationUpdateAsync(id, task.DelegationId!, Update("stale", "commentary", "A stale answer."), default);
+            Assert.True(await UntilAsync(() => provider.MetricsOf(id)!.StaleUpdatesIgnored == 1));
+            Assert.DoesNotContain("A stale answer.", calls.SpokenTexts);
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+}

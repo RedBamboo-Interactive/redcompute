@@ -1977,7 +1977,8 @@ public static partial class UnifiedSessionEndpoints
             var item = await _inputQueue!.GetAsync(id, itemId, userId ?? "local-user", ctx.RequestAborted);
             return item is null
                 ? Error(404, "queue_item_not_found", $"Queue item '{itemId}' was not found")
-                : Results.Json(await PublicQueueItemAsync(item, userId ?? "local-user", ctx.RequestAborted));
+                : Results.Json(await PublicQueueItemAsync(item, userId ?? "local-user", ctx.RequestAborted,
+                    _inputQueue.GetBoundTurn(item)));
         })
             .WithParam("id", "string", required: true, location: ParamLocation.Path, description: "Session id")
             .WithParam("itemId", "string", required: true, location: ParamLocation.Path,
@@ -3981,7 +3982,7 @@ public static partial class UnifiedSessionEndpoints
         });
 
     private static async Task<object> PublicQueueItemAsync(
-        SessionInputQueueItem item, string ownerUserId, CancellationToken ct)
+        SessionInputQueueItem item, string ownerUserId, CancellationToken ct, SessionTurnRecord? turn = null)
     {
         var attachments = new List<StagedInputAttachment>();
         foreach (var attachmentId in item.AttachmentIds)
@@ -3989,11 +3990,11 @@ public static partial class UnifiedSessionEndpoints
             var attachment = await _attachmentStore!.GetAuthorizedAsync(attachmentId, ownerUserId, ct);
             if (attachment is not null) attachments.Add(attachment);
         }
-        return PublicQueueItem(item, attachments);
+        return PublicQueueItem(item, attachments, turn);
     }
 
     private static object PublicQueueItem(
-        SessionInputQueueItem item, IEnumerable<StagedInputAttachment>? attachments = null) => new
+        SessionInputQueueItem item, IEnumerable<StagedInputAttachment>? attachments = null, SessionTurnRecord? turn = null) => new
     {
         id = item.Id,
         kind = item.BindingChange is not null ? "execution-binding" : item.InferenceChange is not null ? "inference-settings" : "message",
@@ -4031,6 +4032,13 @@ public static partial class UnifiedSessionEndpoints
         requestedDelivery = PublicDelivery(item.Requested),
         deliveryReason = item.DeliveryReason,
         turnId = item.TurnId,
+        turn = turn is null ? null : new
+        {
+            turnId = turn.TurnId,
+            outcome = turn.Outcome,
+            endedAt = turn.EndedAt,
+            assistantMessageUid = turn.AssistantMessageUid,
+        },
         interruptResult = item.InterruptResult,
     };
 
@@ -4411,6 +4419,7 @@ public static partial class UnifiedSessionEndpoints
             requestedDelivery = new { type = "string", @enum = new[] { "after-current", "steer-current", "interrupt-current" }, description = "The policy the caller asked for; delivery is the effective one" },
             deliveryReason = new { type = new[] { "string", "null" }, @enum = new[] { "steer_unavailable", "no_active_turn", "promoted" }, description = "Why delivery differs from requestedDelivery" },
             turnId = new { type = new[] { "string", "null" }, description = "The provider turn that carried this input; every input one turn carried shares it" },
+            turn = new { type = new[] { "object", "null" }, description = "On an exact receipt read, the bound turn's turnId, outcome, endedAt and assistantMessageUid. Read assistant records by that UID when present." },
             interruptResult = new { type = new[] { "string", "null" }, description = "interrupt-current: what asking the running turn to stop returned" },
         },
     };

@@ -115,6 +115,42 @@ public sealed class VoiceSessionCoordinatorTests
     }
 
     [Fact]
+    public async Task Explicit_speech_ownership_survives_interleaved_deliveries_and_retries()
+    {
+        var callbacks = new RecordingHandler();
+        var provider = new FakeVoiceProvider();
+        var coordinator = NewCoordinator(callbacks);
+        var call = await coordinator.CreateAsync(provider, Start("offer"), default);
+        await provider.Emit(new("session.input_transcript.delta", "in-deep", "Check it.", DelegationId: "task-1")
+            { UtteranceId = "deep", TranscriptFinal = true });
+        await provider.Emit(new("session.delegation.created", "delegate", DelegationId: "task-1") { UtteranceId = "deep" });
+        await provider.Emit(new("session.input_transcript.delta", "in-direct", "Hello again.")
+            { UtteranceId = "direct", TranscriptFinal = true });
+        await provider.Emit(new("session.output_transcript.delta", "part-1", "Hi, good to hear you. ")
+            { UtteranceId = "direct", SpeechId = "speech-direct" });
+        await coordinator.UpdateDelegationAsync(call.Session.Id, "task-1",
+            new("result", "commentary", "The task is done."), "user-1", false, default);
+        await provider.Emit(new("session.output_transcript.ended", "cut")
+            { UtteranceId = "direct", SpeechId = "speech-direct", TranscriptReason = "barge_in" });
+        var delivery = new VoiceProviderEvent("session.output_transcript.delta", "result-delivered", "The task is done.",
+            DelegationId: "task-1") { UtteranceId = "deep", SpeechId = "speech-deep", TranscriptFinal = true };
+        await provider.Emit(delivery);
+        await provider.Emit(delivery);
+        await coordinator.CloseAsync(call.Session.Id, "user-1", false, default);
+
+        var transcripts = callbacks.Bodies.Where(b => b.GetProperty("type").GetString() == "voice.utterance.finalized")
+            .Select(b => b.GetProperty("data")).ToArray();
+        Assert.Equal(4, transcripts.Length);
+        Assert.Equal($"voice:{call.Session.Id}:task-1:user", transcripts[0].GetProperty("messageUid").GetString());
+        Assert.Equal($"voice:{call.Session.Id}:direct:user", transcripts[1].GetProperty("messageUid").GetString());
+        Assert.Equal($"voice:{call.Session.Id}:direct:assistant", transcripts[2].GetProperty("messageUid").GetString());
+        Assert.Equal("barge_in", transcripts[2].GetProperty("reason").GetString());
+        Assert.Equal(JsonValueKind.Null, transcripts[2].GetProperty("delegationId").ValueKind);
+        Assert.Equal("task-1", transcripts[3].GetProperty("delegationId").GetString());
+        Assert.Equal("deep", transcripts[3].GetProperty("utteranceId").GetString());
+    }
+
+    [Fact]
     public async Task Delegation_result_marks_an_assistant_utterance_that_was_already_open()
     {
         var callbacks = new RecordingHandler();

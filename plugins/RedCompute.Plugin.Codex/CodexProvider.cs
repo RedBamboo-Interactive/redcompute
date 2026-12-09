@@ -643,6 +643,7 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
         SupportsRollback = CodexInteractiveService.SupportsRollback(s.HistoryMode),
         LastTurnOutcome = s.LastTurnOutcome,
         LastTurnEndedAt = s.LastTurnEndedAt,
+        LastTurnTranscript = s.LastTurnTranscript,
         LastTurnError = s.LastTurnError,
         LastTurnFailure = s.LastTurnFailure,
     };

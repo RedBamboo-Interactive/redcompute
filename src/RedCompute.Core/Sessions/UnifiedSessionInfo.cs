@@ -143,6 +143,8 @@ public class UnifiedSessionInfo
     // Live provider state; an outcome older than the turn being closed is not that turn's.
     public string? LastTurnOutcome { get; set; }
     public DateTimeOffset? LastTurnEndedAt { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public SessionTurnTranscript? LastTurnTranscript { get; set; }
     // The provider's error when that turn failed (SessionTurnErrors); null for any other outcome.
     public string? LastTurnError { get; set; }
     [System.Text.Json.Serialization.JsonIgnore]

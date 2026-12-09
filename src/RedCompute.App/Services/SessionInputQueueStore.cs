@@ -118,7 +118,7 @@ public sealed record SessionTurnRecord(
     string? InterruptSource, string? InterruptedByMessageUid,
     // The provider's error, recorded only for a failed turn.
     string? Error = null,
-    SessionTurnFailureMetadata? Failure = null)
+    SessionTurnFailureMetadata? Failure = null, string? AssistantMessageUid = null)
 {
     public bool Interrupted => Outcome == SessionTurnOutcomes.Interrupted;
 
@@ -146,7 +146,7 @@ public sealed record SessionTurnFailureMetadata(SessionTurnFailure Kind, Session
 /// <summary>The session state a turn ended in, as handed to <see cref="SessionInputQueueStore.CloseTurn"/>.</summary>
 public sealed record SessionTurnEnd(string Status, string? StopReason, string? ProviderOutcome,
     DateTimeOffset? ProviderEndedAt, int BackgroundTasksRunning, string? ProviderError = null,
-    SessionTurnFailureMetadata? Failure = null)
+    SessionTurnFailureMetadata? Failure = null, SessionTurnTranscript? Transcript = null)
 {
     /// <param name="endedStatus">"Ended" when the session itself ended; the live status otherwise.</param>
     public static SessionTurnEnd From(UnifiedSessionInfo session, string? endedStatus = null) => new(
@@ -157,7 +157,7 @@ public sealed record SessionTurnEnd(string Status, string? StopReason, string? P
         session.LastTurnFailure is { } kind ? new(kind,
             kind is SessionTurnFailure.Reconnect or SessionTurnFailure.ReplaceKey
                 ? new(session.Provider, session.ProviderEntity, session.NodeId, session.ProviderSessionId)
-                : null) : null);
+                : null) : null, session.LastTurnTranscript);
 }
 
 public sealed record SessionInputQueueSubmission(
@@ -1462,7 +1462,7 @@ public sealed partial class SessionInputQueueStore
         cmd.CommandText = "PRAGMA table_info(SessionTurns)";
         using (var reader = cmd.ExecuteReader())
             while (reader.Read()) turnColumns.Add(reader.GetString(1));
-        foreach (var column in new[] { "Error", "FailureMetadata" })
+        foreach (var column in new[] { "Error", "FailureMetadata", "AssistantMessageUid" })
         {
             if (turnColumns.Contains(column)) continue;
             cmd.CommandText = $"ALTER TABLE SessionTurns ADD COLUMN {column} TEXT NULL";
@@ -1530,7 +1530,8 @@ public sealed partial class SessionInputQueueStore
             close.Transaction = transaction;
             close.CommandText = """
                 UPDATE SessionTurns SET EndedAt=$now, Status=$status, StopReason=$stopReason, Outcome=$outcome,
-                    BackgroundTasksRunning=$background, Error=$error, FailureMetadata=$failure
+                    BackgroundTasksRunning=$background, Error=$error, FailureMetadata=$failure,
+                    AssistantMessageUid=$assistantMessageUid
                 WHERE SessionId=$sessionId AND TurnId=$turnId AND EndedAt IS NULL
                 """;
             Add(close, "$now", now.ToString("O")); Add(close, "$status", end.Status);
@@ -1538,6 +1539,9 @@ public sealed partial class SessionInputQueueStore
             AddNullable(close, "$error", error);
             AddNullable(close, "$failure", providerOutcome == SessionTurnOutcomes.Failed && end.Failure is { } failure
                 ? JsonSerializer.Serialize(failure) : null);
+            AddNullable(close, "$assistantMessageUid", providerOutcome == SessionTurnOutcomes.Completed
+                && end.Transcript is { } transcript && transcript.InputMessageUid == open.TurnId
+                ? transcript.AssistantMessageUid : null);
             Add(close, "$background", end.BackgroundTasksRunning);
             Add(close, "$sessionId", sessionId); Add(close, "$turnId", open.TurnId);
             close.ExecuteNonQuery();
@@ -1720,7 +1724,8 @@ public sealed partial class SessionInputQueueStore
                 Text("Status"), Text("StopReason"), Text("Outcome"),
                 reader.GetInt32(reader.GetOrdinal("BackgroundTasksRunning")),
                 Text("InterruptSource"), Text("InterruptedByMessageUid"), Text("Error"),
-                Text("FailureMetadata") is { } failure ? JsonSerializer.Deserialize<SessionTurnFailureMetadata>(failure) : null));
+                Text("FailureMetadata") is { } failure ? JsonSerializer.Deserialize<SessionTurnFailureMetadata>(failure) : null,
+                Text("AssistantMessageUid")));
         }
         return turns;
     }

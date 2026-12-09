@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net.Http;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using RedCompute.Core.Jobs;
 using RedCompute.PluginSdk;
@@ -65,6 +66,18 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         string? PreviousActiveUpdateId,
         string? PreviousOpenUpdateId);
 
+    private sealed class ExplicitTranscript(string role, VoiceProviderEvent evt)
+    {
+        public string Role { get; } = role;
+        public string? UtteranceId { get; } = evt.UtteranceId;
+        public string? SpeechId { get; } = evt.SpeechId;
+        public string? DelegationId { get; } = evt.DelegationId;
+        public string? UpdateId { get; } = evt.UpdateId;
+        public long? StartMs { get; } = evt.StartMs;
+        public long? EndMs { get; set; } = evt.EndMs;
+        public StringBuilder Text { get; } = new();
+    }
+
     private sealed class SessionState
     {
         public required string Id { get; init; }
@@ -93,6 +106,8 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         public long? OpenStartMs { get; set; }
         public long? OpenEndMs { get; set; }
         public HashSet<string> SeenProviderEvents { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, ExplicitTranscript> ExplicitTranscripts { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> FinalizedExplicitTranscripts { get; } = new(StringComparer.Ordinal);
         public HashSet<string> SeenUpdates { get; } = new(StringComparer.Ordinal);
         public HashSet<string> CancelledDelegations { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, PendingDelegationUpdate> PendingDelegationUpdates { get; } =
@@ -115,6 +130,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         public int EndedRaised;
         /// <summary>The authorization handed to the provider; only this object opens ephemeral calls for the session.</summary>
         public required SessionCallAuthorization CallAuthorization { get; init; }
+        public VoiceInferenceTarget? InferenceTarget { get; init; }
     }
 
     public event Action<string>? SessionEnded;
@@ -128,7 +144,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
             || state.Status is not ("connecting" or "connected" or "degraded")
             || state.Ended.IsCancellationRequested)
             return null;
-        return new VoiceCallGrant(state.Id, state.Provenance, state.Ended.Token);
+        return new VoiceCallGrant(state.Id, state.Provenance, state.Ended.Token, state.InferenceTarget);
     }
 
     /// <summary>Ends what was started for the session, once: its calls are cancelled and listeners told.</summary>
@@ -193,6 +209,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
             Provenance = request.Provenance,
             CallbackAccessToken = request.CallbackAccessToken,
             CallAuthorization = new SessionCallAuthorization(id),
+            InferenceTarget = provider.InferenceTarget,
             CreatedAt = now,
             LastActivityAt = now,
         };
@@ -544,19 +561,31 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                         new { }, CancellationToken.None);
                     break;
                 case "session.input_transcript.delta":
-                    await AppendTranscriptAsync(state, "user", evt, CancellationToken.None);
+                    if (evt.UtteranceId is { } utteranceId)
+                        await AppendExplicitTranscriptAsync(state, "user", $"user:{utteranceId}", evt);
+                    else
+                        await AppendTranscriptAsync(state, "user", evt, CancellationToken.None);
                     break;
                 case "session.output_transcript.delta":
-                    await AppendTranscriptAsync(state, "assistant", evt, CancellationToken.None);
+                    if (evt.SpeechId is { } speechId)
+                        await AppendExplicitTranscriptAsync(state, "assistant", $"assistant:{speechId}", evt);
+                    else
+                        await AppendTranscriptAsync(state, "assistant", evt, CancellationToken.None);
+                    break;
+                case "session.output_transcript.ended":
+                    if (evt.SpeechId is { } endedSpeech)
+                        await FinalizeExplicitTranscriptAsync(state, $"assistant:{endedSpeech}", evt.TranscriptReason ?? "interrupted");
                     break;
                 case "session.delegation.created":
                     if (string.IsNullOrWhiteSpace(evt.DelegationId)) break;
                     state.DelegationCount++;
-                    await FlushUtteranceAsync(state, "delegation", evt.DelegationId, CancellationToken.None);
+                    if (evt.UtteranceId is null)
+                        await FlushUtteranceAsync(state, "delegation", evt.DelegationId, CancellationToken.None);
                     await NotifyAsync(state, "voice.delegation.created",
                         evt.EventId ?? $"delegation:{evt.DelegationId}", new
                         {
                             delegationId = evt.DelegationId,
+                            utteranceId = evt.UtteranceId,
                             offsetMs = evt.OffsetMs,
                         }, CancellationToken.None);
                     break;
@@ -580,6 +609,8 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                     break;
                 case "session.closed":
                     await FlushUtteranceAsync(state, "provider_close", null, CancellationToken.None);
+                    foreach (var key in state.ExplicitTranscripts.Keys.ToArray())
+                        await FinalizeExplicitTranscriptAsync(state, key, "provider_close");
                     state.Status = "closed";
                     state.ClosedAt ??= DateTimeOffset.UtcNow;
                     EndSession(state);
@@ -619,6 +650,41 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
             }
         }
         finally { state.Gate.Release(); }
+    }
+
+    private async Task AppendExplicitTranscriptAsync(SessionState state, string role, string key, VoiceProviderEvent evt)
+    {
+        if (string.IsNullOrEmpty(evt.Delta) || state.FinalizedExplicitTranscripts.Contains(key)) return;
+        if (!state.ExplicitTranscripts.TryGetValue(key, out var transcript))
+            state.ExplicitTranscripts[key] = transcript = new(role, evt);
+        if (transcript.UtteranceId != evt.UtteranceId || transcript.DelegationId != evt.DelegationId
+            || transcript.UpdateId != evt.UpdateId) return;
+        transcript.Text.Append(evt.Delta);
+        transcript.EndMs = evt.EndMs ?? transcript.EndMs;
+        if (evt.TranscriptFinal)
+            await FinalizeExplicitTranscriptAsync(state, key, evt.TranscriptReason ?? "completed");
+    }
+
+    private async Task FinalizeExplicitTranscriptAsync(SessionState state, string key, string reason)
+    {
+        if (!state.ExplicitTranscripts.Remove(key, out var transcript) || !state.FinalizedExplicitTranscripts.Add(key)) return;
+        var role = transcript.Role;
+        string identity = role == "user" ? transcript.DelegationId ?? transcript.UtteranceId!
+            : transcript.DelegationId is null && transcript.UpdateId is null && transcript.UtteranceId is { } utterance
+                ? utterance : transcript.SpeechId!;
+        await NotifyAsync(state, "voice.utterance.finalized", $"utterance:{state.Id}:{key}", new
+        {
+            role,
+            content = transcript.Text.ToString(),
+            messageUid = $"voice:{state.Id}:{identity}:{role}",
+            startMs = transcript.StartMs,
+            endMs = transcript.EndMs,
+            reason,
+            utteranceId = transcript.UtteranceId,
+            speechId = transcript.SpeechId,
+            delegationId = transcript.DelegationId,
+            updateId = transcript.UpdateId,
+        }, CancellationToken.None);
     }
 
     private async Task AppendTranscriptAsync(SessionState state, string role,

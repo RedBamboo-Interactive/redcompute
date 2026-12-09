@@ -314,6 +314,10 @@ public sealed partial class SessionInputQueueService
         string sessionId, string itemId, string ownerUserId, CancellationToken ct = default) =>
         _store.GetAsync(sessionId, itemId, ownerUserId, ct);
 
+    internal SessionTurnRecord? GetBoundTurn(SessionInputQueueItem item)
+        => item.State == SessionInputQueueState.Delivered && item.TurnId is { } turnId
+            ? _store.GetTurn(item.SessionId, turnId) : null;
+
     public async Task<SessionInputQueueItem?> CancelAsync(
         string sessionId, string itemId, string ownerUserId, CancellationToken ct = default)
     {

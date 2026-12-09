@@ -56,6 +56,7 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
     public string ProviderType => ProviderTypeName;
     public string VoiceProviderId => _config.EntitySlug ?? "voice-pipeline";
     public string DefaultModel => "pipeline";
+    public VoiceInferenceTarget? InferenceTarget => VoicePipelineSettings.From(_config).InferenceTarget;
     /// <summary>Encodes <c>tts-provider/voice</c>; without the provider part, the setting <c>ttsProvider</c> serves.</summary>
     public string DefaultVoice => "Serena";
     public string SpeechToTextProvider => VoicePipelineSettings.From(_config).SttProvider;
@@ -143,7 +144,8 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
             peer = _peerFactory(settings);
             var speech = new SpeechCapabilities(_calls, request.CallAuthorization, settings, ttsProvider, voice);
             var providerSessionId = $"vp_{Guid.NewGuid():N}"[..19];
-            session = new PipelineSession(providerSessionId, settings, peer, speech, onEvent, _log, Trace);
+            var conversation = settings.InferenceTarget is null ? null : new PipelineConversation(_calls, request, settings);
+            session = new PipelineSession(providerSessionId, settings, peer, speech, onEvent, _log, Trace, conversation);
             var answer = await peer.NegotiateAsync(request.OfferSdp, ct).ConfigureAwait(false);
             if (!_sessions.TryAdd(providerSessionId, session)) throw new InvalidOperationException("duplicate session id");
             registered = true;

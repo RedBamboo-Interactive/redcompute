@@ -148,6 +148,7 @@ public sealed class CodexTurnCompletionTests
         harness.AssistantItem("turn-1", "committed", "Committed commentary", "commentary");
         harness.SetInterrupt();
         harness.Complete("interrupted", turnId: "turn-1");
+        Assert.Null(harness.Info.LastTurnTranscript);
         harness.AssistantItem("turn-1", "late-idle", "Stale while idle");
 
         harness.Start("turn-2", "input-2");
@@ -174,6 +175,9 @@ public sealed class CodexTurnCompletionTests
             && !string.IsNullOrWhiteSpace(e.Content)).Select(e => e.Content));
         Assert.Contains(harness.Events, e => e.Type == "status" && e.Content == "interrupted");
         Assert.Equal(SessionTurnOutcomes.Completed, harness.Info.LastTurnOutcome);
+        var final = Assert.Single(harness.Store.Messages, m => m.Content == "Third reply");
+        Assert.NotNull(final.MessageUid);
+        Assert.Equal(new SessionTurnTranscript("input-3", final.MessageUid), harness.Info.LastTurnTranscript);
     }
 
     [Fact]
@@ -560,6 +564,7 @@ public sealed class CodexTurnCompletionTests
         public void Start(string id, string? inputUid = null)
         {
             _sessionType.GetProperty("PendingTurnUid")!.SetValue(_session, inputUid);
+            _sessionType.GetProperty("InputMessageUid")!.SetValue(_session, inputUid);
             Notify("turn/started", new { turn = new { id } });
         }
 

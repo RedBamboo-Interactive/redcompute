@@ -20,6 +20,54 @@ namespace RedCompute.App.Tests;
 [Collection("Unified session endpoint mapping")]
 public sealed class GenerateModeTests
 {
+    [Fact]
+    public async Task Voice_inference_uses_the_grants_exact_model_and_validates_each_tool_free_completion()
+    {
+        var provider = CreateProvider(SessionCapabilities.Generate | SessionCapabilities.ToolFreeGenerate);
+        var fixture = (GenerateProvider)(object)provider;
+        fixture.Isolation = SessionIsolation.VerifiedToolFree;
+        fixture.Text = """{"route":"speak","text":"Hello there."}""";
+        var invoker = new CapabilityInvoker(null!, (_, _) => { }, "",
+            (_, _, _) => throw new InvalidOperationException("The ephemeral path must not write output"), registry: Register(provider));
+        using var lifetime = new CancellationTokenSource();
+        var authorization = new SessionCallAuthorization("call");
+        var authority = new VoiceInferenceAuthority(authorization, new("call", null!, lifetime.Token,
+            new("missing", "pinned-model", null)));
+        invoker.AttachVoiceAuthority(authority);
+        VoiceHistoryMessage[] history = [new("user", "Hello.")];
+
+        Assert.Null(await invoker.DecideVoiceTurnAsync(authorization, "Fixture persona.", history, default));
+        Assert.Equal(0, fixture.GenerateCalls);
+        authority.Grant = authority.Grant with { InferenceTarget = new("test", "pinned-model", "low") };
+        Assert.Null(await invoker.DecideVoiceTurnAsync(new SessionCallAuthorization("call"), "Fixture persona.", history, default));
+        Assert.Equal(0, fixture.GenerateCalls);
+
+        var decision = await invoker.DecideVoiceTurnAsync(authorization, "Fixture persona.", history, default);
+        Assert.Equal("Hello there.", decision!.Speech);
+        Assert.Equal("pinned-model", fixture.LastRequest!.Model);
+        Assert.Equal("low", fixture.LastRequest.Effort);
+        Assert.True(fixture.LastRequest.RequireToolFree);
+        Assert.NotNull(fixture.LastRequest.ResponseSchema);
+        Assert.Equal(120, fixture.LastRequest.MaxTokens);
+
+        fixture.Isolation = SessionIsolation.SandboxedBestEffort;
+        Assert.Null(await invoker.DecideVoiceTurnAsync(authorization, "Fixture persona.", history, default));
+        fixture.Isolation = SessionIsolation.VerifiedToolFree;
+        fixture.Text = """{"route":"speak","text":"Hello there.","tool":"anything"}""";
+        Assert.Null(await invoker.DecideVoiceTurnAsync(authorization, "Fixture persona.", history, default));
+        lifetime.Cancel();
+        Assert.Null(await invoker.DecideVoiceTurnAsync(authorization, "Fixture persona.", history, default));
+        Assert.Equal(3, fixture.GenerateCalls);
+    }
+
+    private sealed class VoiceInferenceAuthority(VoiceCallAuthorization issued, VoiceCallGrant grant) : IVoiceCallAuthority
+    {
+        public VoiceCallGrant Grant { get; set; } = grant;
+        public VoiceCallGrant? Authorize(VoiceCallAuthorization? authorization)
+            => ReferenceEquals(authorization, issued) && !Grant.SessionToken.IsCancellationRequested ? Grant : null;
+        public event Action<string>? SessionEnded { add { } remove { } }
+    }
+
     [Theory]
     [InlineData("{}", true)]
     [InlineData("{\"mode\":\"oneshot\"}", true)]
@@ -603,6 +651,7 @@ public sealed class GenerateModeTests
                 "get_Name" => "Test",
                 "get_CapabilitySlug" => "ai-session",
                 "get_HealthCheckInterval" => TimeSpan.FromSeconds(10),
+                nameof(IBackendProvider.GetStatusAsync) => Task.FromResult(BackendStatus.Running),
                 nameof(ISessionProvider.GetAvailableModels) => new List<ModelInfo>(),
                 nameof(ISessionProvider.GenerateAsync) => Generate(args),
                 _ => throw new NotSupportedException(method.Name),

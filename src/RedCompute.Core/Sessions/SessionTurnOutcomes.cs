@@ -1,5 +1,8 @@
 namespace RedCompute.Core.Sessions;
 
+/// <summary>A completed provider turn's exact input and durable assistant transcript identity.</summary>
+public sealed record SessionTurnTranscript(string InputMessageUid, string AssistantMessageUid);
+
 /// <summary>
 /// How a session turn ended. Providers report <see cref="Completed"/>, <see cref="Interrupted"/> or
 /// <see cref="Failed"/> through <see cref="UnifiedSessionInfo.LastTurnOutcome"/>; RedCompute adds
