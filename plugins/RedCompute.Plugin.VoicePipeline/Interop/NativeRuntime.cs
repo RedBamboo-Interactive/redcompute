@@ -59,7 +59,8 @@ internal static class NativeRuntime
             Interlocked.Increment(ref _suppressedSendFailures);
             return;
         }
-        _sink?.Invoke($"[voice-pipeline] libdatachannel {level}: {text}");
+        // Native exception messages can contain SDP or an ICE URL with TURN userinfo.
+        _sink?.Invoke($"[voice-pipeline] libdatachannel reported severity {level}");
     });
 
     public static readonly NativeLifecycle Lifecycle = new(

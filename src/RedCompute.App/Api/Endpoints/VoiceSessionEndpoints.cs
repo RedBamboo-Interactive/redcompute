@@ -8,13 +8,16 @@ using RedCompute.PluginSdk;
 
 namespace RedCompute.App.Api.Endpoints;
 
-public static class VoiceSessionEndpoints
+public static partial class VoiceSessionEndpoints
 {
     private static readonly TimeSpan CallbackTokenLifetime = TimeSpan.FromMinutes(20);
 
     public static void Map(EndpointRegistry endpoints, CapabilityRegistry registry,
         VoiceSessionCoordinator coordinator, Func<HttpContext, string, bool>? boundSessionSupportsExactTurnResults = null)
     {
+        var relayTickets = new VoiceRelayTickets();
+        MapRelayCredentials(endpoints, registry, relayTickets);
+
         endpoints.MapGet("/voice-session/options", "List local Voice Session and speech provider choices", async (HttpContext ctx) =>
         {
             NoStore(ctx);
@@ -38,8 +41,23 @@ public static class VoiceSessionEndpoints
             if (CapabilityPreflight.FindEntry(registry, "voice-session", out var capability) is { } failure)
                 return Error(failure.Status, failure.Code, failure.Message);
             var requestedProvider = String(body, "provider");
-            var backend = requestedProvider is null ? capability!.ActiveProvider
-                : CapabilityPreflight.FindProviderByReference(capability!, requestedProvider);
+            var backend = ResolveProvider(capability!, requestedProvider);
+            var hasRelayTicket = body.TryGetProperty("relayTicket", out var ticketValue)
+                && ticketValue.ValueKind != JsonValueKind.Null;
+            VoiceRelayScope? relayScope = null;
+            string? relayTicket = null;
+            if (hasRelayTicket)
+            {
+                relayTicket = String(body, "relayTicket");
+                if (relayTicket is not { Length: 64 })
+                    return Error(400, "invalid_relay_ticket", "A valid relay ticket is required");
+                relayScope = VoiceRelayScope.Resolve(ctx, "/voice-session/sessions", discussionId!);
+                if (relayScope is null) return RelayIdentityRequired();
+                if (backend is not IVoiceRelayProvider
+                    || (requestedProvider is null && body.TryGetProperty("provider", out var suppliedProvider)
+                        && suppliedProvider.ValueKind != JsonValueKind.Null))
+                    return InvalidRelayTicket();
+            }
             if (backend is not IVoiceSessionProvider provider)
                 return Error(503, "provider_not_configured", "No voice-session provider is configured");
             var listeningLanguage = String(body, "listeningLanguage");
@@ -73,12 +91,21 @@ public static class VoiceSessionEndpoints
             {
                 bool supportsExactResults = provider.SupportsExactTurnResults
                     && (boundSessionSupportsExactTurnResults?.Invoke(ctx, aiSessionId!) ?? false);
+                VoiceIceServer? relay = null;
+                if (relayScope is not null)
+                {
+                    ctx.RequestAborted.ThrowIfCancellationRequested();
+                    var relayProvider = (IVoiceRelayProvider)backend!;
+                    if (!relayProvider.RelayAvailable) return RelayUnavailable();
+                    relay = relayTickets.Consume(relayTicket!, relayScope, relayProvider);
+                    if (relay is null) return InvalidRelayTicket();
+                }
                 var admission = await coordinator.CreateAsync(provider, new(
                     offerSdp!, String(body, "model") ?? provider.DefaultModel,
                     voice ?? provider.DefaultVoice, instructions!, discussionId!, aiSessionId!, provenance,
                     History(body), callbackAccessToken, listeningLanguage, replyLanguage,
                     body.TryGetProperty("acceptsExactTurnResults", out var acceptsExact)
-                        && acceptsExact.ValueKind == JsonValueKind.True),
+                        && acceptsExact.ValueKind == JsonValueKind.True) { RelayIceServer = relay },
                     ctx.RequestAborted, supportsExactResults);
                 return Results.Json(new
                 {
@@ -92,6 +119,18 @@ public static class VoiceSessionEndpoints
                     answerSdp = admission.AnswerSdp,
                 }, statusCode: StatusCodes.Status201Created);
             }
+            catch (VoiceRelayCandidateException)
+            {
+                return Error(502, "relay_candidate_unavailable", "The native voice peer could not gather a TURN relay candidate");
+            }
+            catch (ArgumentException) when (hasRelayTicket)
+            {
+                return Error(400, "invalid_relay_offer", "A valid WebRTC offer with a TURN relay candidate and Opus audio is required");
+            }
+            catch (Exception) when (hasRelayTicket)
+            {
+                return Error(502, "voice_provider_failed", "The voice provider could not create the relay session");
+            }
             catch (InvalidOperationException ex) when (ex.Message.Contains("API key", StringComparison.OrdinalIgnoreCase))
             {
                 return Error(503, "provider_not_configured", "OpenAI Live needs a vaulted project API key");
@@ -102,6 +141,8 @@ public static class VoiceSessionEndpoints
                 return Error(502, "voice_provider_failed", "The voice provider could not create the session");
             }
         })
+            .WithParam("relayTicket", "string", location: ParamLocation.Body,
+                description: "Optional single-use ticket from /voice-session/relay-credentials.")
             .WithParam("acceptsExactTurnResults", "boolean", defaultValue: false, location: ParamLocation.Body,
                 description: "The client consumes exact queue-turn results. Admission reports supportsExactTurnResults.");
 

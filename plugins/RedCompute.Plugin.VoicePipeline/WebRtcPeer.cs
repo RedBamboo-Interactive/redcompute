@@ -31,7 +31,8 @@ internal interface IVoicePeer : IDisposable
 /// <summary>
 /// One WebRTC session ended in .NET with libdatachannel (P/Invoke of its C API) and Concentus (Opus): the data channel
 /// "oai-events", the user's Opus track decoded to 16 kHz, and an Opus track of the provider's voice fed every 20 ms by
-/// the shared transmit clock. UDP and the passive ICE-TCP candidate are bound to 127.0.0.1 only. No exception goes back
+/// the shared transmit clock. Direct sessions bind UDP and passive ICE-TCP to loopback. Relay sessions use outbound UDP.
+/// No exception goes back
 /// into native code: every callback goes through <see cref="Safe"/>.
 /// </summary>
 internal sealed unsafe partial class WebRtcPeer : IVoicePeer
@@ -70,6 +71,7 @@ internal sealed unsafe partial class WebRtcPeer : IVoicePeer
     private int _pc = -1, _dc = -1, _tr = -1, _opusPt = 111;
     private int _disposedFlag;
     private volatile bool _dcOpen, _trOpen, _failedRaised;
+    private volatile bool _relaySelected;
     private long _tick;
     private uint _txTs0;
     private IntPtr _bindAddr;
@@ -98,8 +100,8 @@ internal sealed unsafe partial class WebRtcPeer : IVoicePeer
     private void CreateAndApplyOffer(string offerSdp)
     {
         NativeRuntime.Lifecycle.EnsureInitialized();
-        // Bound to 127.0.0.1 only, in a bounded port range, no ICE server, no ICE-TCP, no UDP mux.
-        _bindAddr = Marshal.StringToCoTaskMemUTF8("127.0.0.1");
+        var relay = _settings.RelayIceServer;
+        _bindAddr = Marshal.StringToCoTaskMemUTF8(relay is null ? "127.0.0.1" : "0.0.0.0");
         var cfg = new Rtc.RtcConfiguration
         {
             bindAddress = _bindAddr,
@@ -108,8 +110,9 @@ internal sealed unsafe partial class WebRtcPeer : IVoicePeer
             enableIceTcp = false,
             enableIceUdpMux = false,
             forceMediaTransport = true,
+            iceTransportPolicy = relay is null ? 0 : Rtc.RTC_TRANSPORT_POLICY_RELAY,
         };
-        _pc = Rtc.rtcCreatePeerConnection(ref cfg);
+        _pc = relay is null ? Rtc.rtcCreatePeerConnection(ref cfg) : CreateRelayPeer(ref cfg, relay);
         if (_pc < 0) throw new InvalidOperationException("the native peer connection could not be created");
         ByPc[_pc] = this;
         Rtc.rtcSetStateChangeCallback(_pc, OnStateCb);
@@ -162,11 +165,17 @@ internal sealed unsafe partial class WebRtcPeer : IVoicePeer
         }
         else if (state == Rtc.RTC_DISCONNECTED)
         {
+            _relaySelected = false;
             // A disconnection may heal (a tab in the background, a Wi-Fi change): wait before giving up.
             _disconnectTimer?.Dispose();
             _disconnectTimer = new Timer(_ => Safe.Run(() => RaiseFailed("peer_disconnected")), null, TimeSpan.FromSeconds(10), Timeout.InfiniteTimeSpan);
         }
-        else if (state == Rtc.RTC_CONNECTED) { _disconnectTimer?.Dispose(); _disconnectTimer = null; }
+        else if (state == Rtc.RTC_CONNECTED)
+        {
+            _disconnectTimer?.Dispose();
+            _disconnectTimer = null;
+            if (_settings.RelayIceServer is not null && !ConfirmRelayPair()) RaiseFailed("relay_pair_required");
+        }
     }
 
     private void RaiseFailed(string code)
@@ -190,6 +199,11 @@ internal sealed unsafe partial class WebRtcPeer : IVoicePeer
 
     private void OnDcOpen()
     {
+        if (_settings.RelayIceServer is not null && !ConfirmRelayPair())
+        {
+            RaiseFailed("relay_pair_required");
+            return;
+        }
         lock (_lock) { if (_dcOpen) return; _dcOpen = true; }
         OnOpened?.Invoke();
     }
@@ -233,7 +247,7 @@ internal sealed unsafe partial class WebRtcPeer : IVoicePeer
 
     private void OnRtp(byte* p, int size)
     {
-        if (Disposed || size < 12) return;
+        if (Disposed || size < 12 || !MediaAllowed) return;
         int pt = p[1] & 0x7F;
         if (pt != _opusPt) return; // RTCP or another codec
         int cc = p[0] & 0x0F;
@@ -270,7 +284,7 @@ internal sealed unsafe partial class WebRtcPeer : IVoicePeer
     {
         lock (_txLock)
         {
-            if (Disposed || !_trOpen) return;
+            if (Disposed || !_trOpen || !MediaAllowed) return;
             long tick = _tick++; // the timeline follows the wall clock, even in silence
             if (!Playback.Take(_txPcm)) return;
             int len = _encoder.Encode(_txPcm, PlaybackBuffer.FrameSamples, _txPacket, _txPacket.Length);
@@ -284,7 +298,7 @@ internal sealed unsafe partial class WebRtcPeer : IVoicePeer
 
     public bool SendText(string json)
     {
-        if (Disposed || _dc < 0 || !_dcOpen) return false;
+        if (Disposed || _dc < 0 || !_dcOpen || !MediaAllowed) return false;
         var utf8 = Encoding.UTF8.GetBytes(json);
         var buf = new byte[utf8.Length + 1]; // final NUL: size = -1 means a text message
         utf8.CopyTo(buf, 0);

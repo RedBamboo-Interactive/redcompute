@@ -18,7 +18,7 @@ public sealed class VoicePipelineBusyException(int limit)
 /// the user, delegates it to Nova, and says Nova's replies a sentence at a time. See the design note (v0.6) and
 /// <see cref="PipelineSession"/>.
 /// </summary>
-public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvider, IVoicePipelineOptions
+public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvider, IVoicePipelineOptions, IVoiceRelayProvider
 {
     public static string ProviderTypeName => "VoicePipeline";
 
@@ -28,6 +28,8 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
     private readonly Action<string> _log;
     private readonly IVoiceCapabilityCalls? _calls;
     private readonly Func<VoicePipelineSettings, IVoicePeer> _peerFactory;
+    private readonly Func<string, string, CancellationToken, Task<VoiceRelayCredentials>> _mintRelay;
+    private readonly Func<bool> _nativeAvailable;
     private readonly ConcurrentDictionary<string, PipelineSession> _sessions = new(StringComparer.Ordinal);
     private volatile bool _started;
 
@@ -38,13 +40,17 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
     }
 
     internal VoicePipelineProvider(ProviderConfig config, Action<string> log, IVoiceCapabilityCalls? calls,
-        Func<VoicePipelineSettings, IVoicePeer> peerFactory, SessionSlots? slots = null)
+        Func<VoicePipelineSettings, IVoicePeer> peerFactory, SessionSlots? slots = null,
+        Func<string, string, CancellationToken, Task<VoiceRelayCredentials>>? mintRelay = null,
+        Func<bool>? nativeAvailable = null)
     {
         _slots = slots ?? SessionSlots.Shared; // the native library is process-wide, so is the limit (tests give their own)
         _config = config;
         _log = log;
         _calls = calls;
         _peerFactory = peerFactory;
+        _mintRelay = mintRelay ?? CloudflareTurn.MintAsync;
+        _nativeAvailable = nativeAvailable ?? (() => NativeRuntime.IsAvailable(out _));
         NativeRuntime.SetLogSink(log);
     }
 
@@ -83,6 +89,23 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
     public bool SupportsBackendUpdates => true;
     public bool SupportsDelegationCancellation => true;
     public bool SupportsExactTurnResults => true;
+
+    public bool RelayAvailable => RelayKey(VoicePipelineSettings.From(_config)) is not null;
+
+    private string? RelayKey(VoicePipelineSettings settings)
+        => _started && _calls is not null && settings.TurnEnabled && settings.Problem() is null
+            && CloudflareTurn.ValidKeyId(settings.TurnKeyId) && _nativeAvailable()
+            ? ProviderKeyBindings.Release(_config, CloudflareTurn.Origin)
+            : null;
+
+    public async Task<VoiceRelayCredentials> MintRelayCredentialsAsync(CancellationToken ct)
+    {
+        var settings = VoicePipelineSettings.From(_config);
+        var secret = RelayKey(settings) ?? throw new InvalidOperationException("TURN relay is unavailable");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(8));
+        return await _mintRelay(settings.TurnKeyId, secret, timeout.Token).WaitAsync(timeout.Token).ConfigureAwait(false);
+    }
 
     public string? StatusDetail { get; private set; }
 
@@ -132,6 +155,7 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
         {
             ListeningLanguage = request.ListeningLanguage,
             ReplyLanguage = request.ReplyLanguage,
+            RelayIceServer = request.RelayIceServer,
         };
         if (settings.Problem() is { } problem) throw new InvalidOperationException($"voice pipeline: {problem}");
         var (ttsProvider, voice) = ParseVoice(request.Voice, settings);

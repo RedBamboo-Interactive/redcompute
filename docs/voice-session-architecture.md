@@ -74,6 +74,32 @@ RedCompute owns the provider-neutral runtime:
 
 Voice transports are ephemeral. The core keeps active state in memory and emits durable conversational facts to the owning Nova discussion as they become stable. A restart closes active media rather than attempting to resurrect an external call.
 
+### Remote Local Voice Pipeline transport
+
+Nova submits a signed `POST /voice-session/relay-credentials` with `{discussionId, provider:"voice-pipeline"}`
+before creating the browser offer. The signed execution identity names Nova, the Agent, a user beneficiary,
+and the matching discussion. The response is `200 {relayTicket, iceServers, expiresAt}` with
+`Cache-Control: private, no-store`. The browser uses the returned ICE servers with
+`iceTransportPolicy: "relay"`. The response's ISO 8601 timestamp is the ticket deadline.
+
+The preflight only mints credentials. The existing `POST /voice-session/sessions` spends the optional
+`relayTicket` once for the same signed scope and configured provider instance. A ticket lasts at most 90 seconds.
+Each preflight counts against a rolling limit of four attempts per scope and 60 in total per minute. The signed
+requests can carry different execution tokens. Missing or null tickets use the provider's existing direct transport.
+Errors use safe `error` and `message` fields. Preflight reports `relay_unsupported` (422),
+`relay_unavailable` (503), `relay_rate_limited` (429), or `relay_mint_failed` (502).
+Create reports scope or ticket rejection before peer creation and `relay_candidate_unavailable` (502)
+when the native peer cannot gather a relay candidate.
+
+The existing Voice Pipeline Provider settings are `turnEnabled` (default false) and `turnKeyId`.
+For vault destination binding, set the Provider entity's `endpoint_url` to `https://rtc.live.cloudflare.com`
+before storing the TURN secret in its existing vaulted `api_key` field. The plugin sends it only to the fixed
+Cloudflare credential endpoint. It mints separate browser and native credentials with 20-minute lifetimes
+and an eight-second deadline for the pair. The browser receives only Cloudflare TURN UDP on 3478 and TURN over
+TLS on 443. The shipped libdatachannel v0.25.0 uses libjuice and receives only UDP/3478. The native peer binds
+outbound-capable IPv4 interfaces and verifies a relayed pair before passing media. Cloudflare Tunnel carries
+signaling while TURN carries WebRTC media. [Cloudflare Realtime TURN credential generation](https://developers.cloudflare.com/realtime/turn/generate-credentials/)
+
 ### OpenAI GPT-Live provider
 
 The provider plugin owns only OpenAI protocol details:

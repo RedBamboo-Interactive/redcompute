@@ -21,6 +21,7 @@ public sealed record VoiceSessionCreateRequest(
     public string? ListeningLanguage { get; init; }
     public string? ReplyLanguage { get; init; }
     public bool AcceptsExactTurnResults { get; init; }
+    public VoiceIceServer? RelayIceServer { get; init; }
 }
 
 public sealed record VoiceSessionCreateResult(

@@ -152,7 +152,8 @@ public class RelayServer
         {
             ctx.Response.Headers["X-RedCompute-Version"] = RedComputeServiceDescriptor.AppVersion;
             if (ctx.Request.Path.StartsWithSegments("/ai-session")
-                || ctx.Request.Path.StartsWithSegments("/jobs"))
+                || ctx.Request.Path.StartsWithSegments("/jobs")
+                || ctx.Request.Path.StartsWithSegments("/voice-session"))
                 ctx.Response.Headers.CacheControl = "private, no-store";
             await next();
         });

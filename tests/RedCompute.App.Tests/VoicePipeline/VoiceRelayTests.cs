@@ -1,0 +1,218 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Claims;
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
+using RedBamboo.AppHost.Auth;
+using RedBamboo.AppHost.Discovery;
+using RedCompute.App.Api.Endpoints;
+using RedCompute.App.Services;
+using RedCompute.Core.Configuration;
+using RedCompute.Plugin.VoicePipeline;
+using RedCompute.PluginSdk;
+using Xunit;
+
+namespace RedCompute.App.Tests.VoicePipeline;
+
+[Collection("VoicePipeline")]
+public sealed class VoiceRelayTests
+{
+    [Fact]
+    public async Task Preflight_fails_closed_and_a_ticket_reaches_only_the_matching_native_peer_once()
+    {
+        var grants = Credentials();
+        int mints = 0, peers = 0;
+        VoiceIceServer? applied = null;
+        var config = VoicePipelineTestKit.Config(extra =>
+        {
+            extra["turnEnabled"] = true;
+            extra["turnKeyId"] = "test-key";
+        });
+        config.EntitySlug = "voice-pipeline";
+        config.ApiKey = "vault-test";
+        config.KeyBinding = new("vault-test", "https://rtc.live.cloudflare.com:443");
+        var provider = new VoicePipelineProvider(config, _ => { }, new FakeCalls(), settings =>
+        {
+            peers++;
+            applied = settings.RelayIceServer;
+            return new FakePeer(manualPlayback: true) { OpenOnNegotiate = false };
+        }, new SessionSlots(), (id, secret, _) =>
+        {
+            Assert.Equal("test-key", id);
+            Assert.Equal("vault-test", secret);
+            mints++;
+            return Task.FromResult(grants);
+        }, () => true);
+        await provider.StartAsync();
+        var other = new VoicePipelineProvider(config, _ => { }, new FakeCalls(),
+            _ => throw new InvalidOperationException("The mismatched provider must never create a peer"),
+            nativeAvailable: () => true);
+        await other.StartAsync();
+        var registry = new CapabilityRegistry();
+        registry.Register("voice-session", new() { Slug = "voice-session", DisplayName = "Test voice" },
+            new() { Providers = new() { ["pipeline-instance"] = config } },
+            new() { ["pipeline-instance"] = provider, ["other"] = other }, "pipeline-instance");
+        using var http = new HttpClient(new CallbackHandler());
+        var coordinator = new VoiceSessionCoordinator(http, (_, _) => { }, "http://127.0.0.1:18804");
+        var builder = WebApplication.CreateSlimBuilder();
+        var options = new JwtOptions { SigningKey = "voice-turn-endpoint-tests-local-signing-key-12345" };
+        var jwt = new JwtService(options);
+        var issuer = new ExecutionTokenIssuer(jwt, options);
+        builder.Services.AddSingleton(options);
+        builder.Services.AddSingleton<IExecutionTokenIssuer>(issuer);
+        await using var app = builder.Build();
+        VoiceSessionEndpoints.Map(new EndpointRegistry(app), registry, coordinator);
+        const string preflight = "/voice-session/relay-credentials";
+        const string create = "/voice-session/sessions";
+        var prepare = new { discussionId = "discussion-1", provider = "voice-pipeline" };
+        Assert.Equal(403, (await Post(preflight, prepare, null)).Status);
+        Assert.Equal(403, (await Post(preflight, prepare, Identity(discussion: "another"))).Status);
+        Assert.Equal(403, (await Post(preflight, prepare, Identity(app: "codered"))).Status);
+        Assert.Equal(403, (await Post(preflight, prepare, Identity() with { Context = [] })).Status);
+        Assert.Equal(0, mints);
+        config.Extra!["turnEnabled"] = false;
+        Assert.Equal(503, (await Post(preflight, prepare, Identity())).Status);
+        config.Extra["turnEnabled"] = true;
+
+        var issued = await Post(preflight, prepare, Identity());
+        Assert.Equal(200, issued.Status);
+        Assert.Equal(1, mints);
+        Assert.Equal(0, peers);
+        Assert.DoesNotContain("native-password", issued.Body);
+        Assert.DoesNotContain("vault-test", issued.Body);
+        using var response = JsonDocument.Parse(issued.Body);
+        var ticket = response.RootElement.GetProperty("relayTicket").GetString();
+        Assert.Equal("browser-password", response.RootElement.GetProperty("iceServers")[0].GetProperty("credential").GetString());
+        Assert.True(response.RootElement.GetProperty("expiresAt").GetDateTimeOffset() > DateTimeOffset.UtcNow);
+
+        object Start(string? relayTicket, string provider = "pipeline-instance", string discussionId = "discussion-1")
+            => new { relayTicket, provider, discussionId, offerSdp = "offer", aiSessionId = "ai", instructions = "hello" };
+        Assert.Equal(403, (await Post(create, Start(ticket), null)).Status);
+        Assert.Equal(409, (await Post(create, Start(ticket), Identity(agent: "different-agent"))).Status);
+        Assert.Equal(409, (await Post(create, Start(ticket), Identity(user: "different-user"))).Status);
+        Assert.Equal(409, (await Post(create, Start(ticket, discussionId: "other"), Identity(discussion: "other"))).Status);
+        Assert.Equal(409, (await Post(create, Start(ticket, "other"), Identity())).Status);
+        Assert.Equal(0, peers);
+        Assert.Equal(201, (await Post(create, Start(ticket), Identity())).Status);
+        Assert.Same(grants.Native, applied);
+        Assert.Equal(409, (await Post(create, Start(ticket), Identity())).Status);
+        Assert.Equal(1, peers);
+        Assert.Equal(201, (await Post(create, Start(null), Identity())).Status);
+        Assert.Null(applied);
+        Assert.Equal(1, mints);
+        await coordinator.StopAllAsync(default);
+
+        async Task<(int Status, string Body)> Post(string path, object body, ExecutionIdentity? identity)
+        {
+            var endpoint = ((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints)
+                .OfType<RouteEndpoint>().Single(endpoint => endpoint.RoutePattern.RawText == path);
+            var ctx = new DefaultHttpContext { RequestServices = app.Services };
+            if (identity is not null)
+                ctx.User = jwt.ValidateToken(issuer.Issue(identity,
+                    new ExecutionPrincipal(identity.Beneficiary.Id!, "test@example.test", "Test", ["admin"])).AccessToken)!;
+            else
+                ctx.User = new(new ClaimsIdentity([new Claim("sub", "user-1")], "LocalDefault"));
+            ctx.Request.Method = "POST";
+            ctx.Request.ContentType = "application/json";
+            ctx.Request.Body = new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(body));
+            using var stream = new MemoryStream();
+            ctx.Response.Body = stream;
+            using var scope = identity is null ? null : ExecutionContextScope.Push(identity);
+            await endpoint.RequestDelegate!(ctx);
+            Assert.Contains("no-store", ctx.Response.Headers.CacheControl.ToString());
+            return (ctx.Response.StatusCode, System.Text.Encoding.UTF8.GetString(stream.ToArray()));
+        }
+    }
+
+    [Fact]
+    public async Task Ticket_expiry_and_quotas_hold_after_consumption_and_under_concurrency()
+    {
+        var clock = new TestClock();
+        var tickets = new VoiceRelayTickets(clock);
+        var scope = new VoiceRelayScope("user", "agent", "discussion");
+        var provider = new VoicePipelineProvider(new(), "voice-session", _ => { });
+        var credentials = Credentials();
+        var (ticket, expiry) = tickets.Issue(scope, provider, credentials);
+        var results = await Task.WhenAll(Enumerable.Range(0, 16)
+            .Select(_ => Task.Run(() => tickets.Consume(ticket, scope, provider))));
+        Assert.Single(results.OfType<VoiceIceServer>());
+        for (var i = 0; i < 4; i++) Assert.True(tickets.TryReserveIssuance(scope));
+        Assert.False(tickets.TryReserveIssuance(scope));
+        for (var i = 0; i < 56; i++) Assert.True(tickets.TryReserveIssuance(scope with { Discussion = $"other-{i}" }));
+        Assert.False(tickets.TryReserveIssuance(scope with { Discussion = "overflow" }));
+        var (next, _) = tickets.Issue(scope, provider, credentials);
+        clock.Now = expiry;
+        Assert.Null(tickets.Consume(next, scope, provider));
+        Assert.True(tickets.TryReserveIssuance(scope));
+    }
+
+    [Fact]
+    public void Cloudflare_results_are_credentialed_and_url_allowlisted_by_role()
+    {
+        using var document = JsonDocument.Parse("""
+            {"iceServers":[{"urls":["stun:stun.cloudflare.com:3478"]},
+            {"urls":["turn:turn.cloudflare.com:3478?transport=udp","turns:turn.cloudflare.com:443?transport=tcp",
+            "turn:turn.cloudflare.com:80?transport=tcp","turn:127.0.0.1:3478?transport=udp"],
+            "username":"temporary-user","credential":"temporary-password"}]}
+            """);
+        Assert.Equal([CloudflareTurn.Udp, CloudflareTurn.Tls], CloudflareTurn.Parse(document.RootElement, true, "vault").Urls);
+        Assert.Equal([CloudflareTurn.Udp], CloudflareTurn.Parse(document.RootElement, false, "vault").Urls);
+        Assert.Throws<InvalidOperationException>(() => CloudflareTurn.Parse(document.RootElement, true, "temporary-password"));
+        using var malformed = JsonDocument.Parse("""
+            {"iceServers":[{"urls":["turn:turn.cloudflare.com:3478?transport=udp"],"username":"user","credential":"bad\u0000key"}]}
+            """);
+        Assert.Throws<InvalidOperationException>(() => CloudflareTurn.Parse(malformed.RootElement, false, "vault"));
+    }
+
+    [Fact]
+    public void Relay_sdp_requires_a_udp_relay_candidate_and_removes_host_candidates()
+    {
+        const string host = "a=candidate:1 1 UDP 2122260223 127.0.0.1 12345 typ host\r\n";
+        const string relay = "a=candidate:2 1 UDP 2122260223 192.0.2.1 23456 typ relay\r\n";
+        Assert.Throws<ArgumentException>(() => WebRtcPeer.RelayOnlySdp(host, offer: true));
+        Assert.Throws<VoiceRelayCandidateException>(() => WebRtcPeer.RelayOnlySdp(host, offer: false));
+        Assert.Equal(relay, WebRtcPeer.RelayOnlySdp(host + relay, offer: false));
+    }
+
+    [NativeFact(Timeout = 20_000)]
+    public async Task A_real_peer_reports_a_missing_allocation_without_falling_back()
+    {
+        using var noTurn = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        int port = ((IPEndPoint)noTurn.Client.LocalEndPoint!).Port;
+        var settings = new VoicePipelineSettings
+        {
+            UdpPortBegin = 0,
+            UdpPortEnd = 0,
+            RelayIceServer = new([$"turn:127.0.0.1:{port}?transport=udp"], "test:user", "test@password"),
+        };
+        using var peer = new WebRtcPeer(settings, _ => { });
+        var offer = NativeLifecycleTests.OfferSdp()
+            + $"a=candidate:2 1 UDP 16777215 127.0.0.1 {port} typ relay\r\n";
+        await Assert.ThrowsAsync<VoiceRelayCandidateException>(() => peer.NegotiateAsync(offer, default));
+    }
+
+    private static ExecutionIdentity Identity(string discussion = "discussion-1", string app = "nova",
+        string agent = "agent-1", string user = "user-1") => new(
+        ExecutionIdentity.CurrentSchemaVersion, Guid.NewGuid().ToString(),
+        new(app, "Test App"), new("agent", agent, "Test Agent", agent),
+        new("user", user), [new ExecutionContextReference("discussion", discussion)]);
+
+    private static VoiceRelayCredentials Credentials() => new(
+        new([CloudflareTurn.Udp, CloudflareTurn.Tls], "browser-user", "browser-password"),
+        new([CloudflareTurn.Udp], "native-user", "native-password"), DateTimeOffset.UtcNow.AddMinutes(20));
+
+    private sealed class TestClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    private sealed class CallbackHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+    }
+}

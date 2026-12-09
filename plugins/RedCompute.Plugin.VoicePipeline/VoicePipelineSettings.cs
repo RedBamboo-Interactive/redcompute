@@ -25,6 +25,9 @@ internal sealed record VoicePipelineSettings
     public string? ReplyLanguage { get; init; }
     public VoiceInferenceTarget? InferenceTarget { get; init; }
     public int ConversationTimeoutMs { get; init; } = 900;
+    public bool TurnEnabled { get; init; }
+    public string TurnKeyId { get; init; } = "";
+    public VoiceIceServer? RelayIceServer { get; init; }
 
     // Turn detection
     public double VadThresholdDbfs { get; init; } = -45;
@@ -77,6 +80,8 @@ internal sealed record VoicePipelineSettings
             InferenceTarget = Bool(extra, "conversationEnabled", false) && inferenceProvider.Length > 0 && inferenceModel.Length > 0
                 ? new(inferenceProvider, inferenceModel, inferenceEffort.Length > 0 ? inferenceEffort : null) : null,
             ConversationTimeoutMs = Int(extra, "conversationTimeoutMs", d.ConversationTimeoutMs, 100, 5_000),
+            TurnEnabled = Bool(extra, "turnEnabled", false),
+            TurnKeyId = Str(extra, "turnKeyId", ""),
             VadThresholdDbfs = Dbl(extra, "vadThresholdDbfs", d.VadThresholdDbfs),
             VadHoldMs = Int(extra, "vadHoldMs", d.VadHoldMs, 0, 1000),
             SilenceMs = Int(extra, "silenceMs", d.SilenceMs, 100, 5000),

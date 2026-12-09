@@ -1,4 +1,5 @@
 using System.Net.Sockets;
+using RedCompute.PluginSdk;
 
 namespace RedCompute.Plugin.VoicePipeline;
 
@@ -7,11 +8,14 @@ internal sealed partial class WebRtcPeer
 {
     public async Task<string> NegotiateAsync(string offerSdp, CancellationToken ct)
     {
-        CreateAndApplyOffer(offerSdp);
-        await WaitAsync(_gathered.Task, TimeSpan.FromSeconds(10), "ICE gathering took too long", ct).ConfigureAwait(false);
+        bool relayOnly = _settings.RelayIceServer is not null;
+        CreateAndApplyOffer(relayOnly ? RelayOnlySdp(offerSdp, offer: true) : offerSdp);
+        try { await WaitAsync(_gathered.Task, TimeSpan.FromSeconds(10), "ICE gathering took too long", ct).ConfigureAwait(false); }
+        catch (TimeoutException) when (relayOnly) { throw new VoiceRelayCandidateException(); }
         try { await WaitAsync(_trackReady.Task, TimeSpan.FromSeconds(3), "no Opus audio track", ct).ConfigureAwait(false); }
         catch (TimeoutException) { throw new ArgumentException("the SDP offer has no Opus audio track", nameof(offerSdp)); }
         var answer = ReadAnswer();
+        if (relayOnly) return RelayOnlySdp(answer, offer: false);
         try
         {
             var (withTcp, relay) = LocalIceTcpRelay.AddCandidate(answer, _log);

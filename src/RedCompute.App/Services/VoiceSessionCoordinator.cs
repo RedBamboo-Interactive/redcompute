@@ -40,7 +40,10 @@ public sealed record VoiceSessionStart(
     string? CallbackAccessToken = null,
     string? ListeningLanguage = null,
     string? ReplyLanguage = null,
-    bool AcceptsExactTurnResults = false);
+    bool AcceptsExactTurnResults = false)
+{
+    internal VoiceIceServer? RelayIceServer { get; init; }
+}
 
 public enum VoiceBackendUpdateOutcome
 {
@@ -230,6 +233,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                     ListeningLanguage = request.ListeningLanguage,
                     ReplyLanguage = request.ReplyLanguage,
                     AcceptsExactTurnResults = exactResults,
+                    RelayIceServer = request.RelayIceServer,
                 },
                 evt => HandleProviderEventAsync(state, evt), ct);
             state.ProviderSessionId = created.ProviderSessionId;

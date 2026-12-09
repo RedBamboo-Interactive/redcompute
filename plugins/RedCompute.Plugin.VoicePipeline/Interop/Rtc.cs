@@ -9,6 +9,7 @@ internal static unsafe class Rtc
 
     public const int RTC_NEW = 0, RTC_CONNECTING = 1, RTC_CONNECTED = 2, RTC_DISCONNECTED = 3, RTC_FAILED = 4, RTC_CLOSED = 5;
     public const int RTC_GATHERING_COMPLETE = 2;
+    public const int RTC_TRANSPORT_POLICY_RELAY = 1;
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RtcConfiguration
@@ -87,6 +88,7 @@ internal static unsafe class Rtc
     [DllImport(Lib)] public static extern int rtcSetTrackCallback(int pc, TrackCb? cb);
     [DllImport(Lib)] public static extern int rtcSetRemoteDescription(int pc, [MarshalAs(UnmanagedType.LPUTF8Str)] string sdp, [MarshalAs(UnmanagedType.LPUTF8Str)] string type);
     [DllImport(Lib)] public static extern int rtcGetLocalDescription(int pc, byte* buffer, int size);
+    [DllImport(Lib)] public static extern int rtcGetSelectedCandidatePair(int pc, byte* local, int localSize, byte* remote, int remoteSize);
 
     [DllImport(Lib)] public static extern int rtcSetOpenCallback(int id, IdCb? cb);
     [DllImport(Lib)] public static extern int rtcSetClosedCallback(int id, IdCb? cb);
