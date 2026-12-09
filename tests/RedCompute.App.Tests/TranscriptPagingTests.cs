@@ -537,6 +537,7 @@ public sealed partial class TranscriptPagingTests
     {
         private readonly IReadOnlyList<TestRecord> _records = source.OrderBy(record => record.Id).ToArray();
         public List<int> StreamRequestLimits { get; } = [];
+        public List<string> RecordSearches { get; } = [];
         public int RawRequests { get; private set; }
         public int CompactRequests { get; private set; }
         public long LargestCompactBatchBytes { get; private set; }
@@ -574,6 +575,7 @@ public sealed partial class TranscriptPagingTests
                 return Task.FromResult(CompactResponse());
             var query = ParseQuery(uri);
             Assert.Equal(EntityId, query["entity_id"]);
+            if (query.TryGetValue("search", out var search)) RecordSearches.Add(search);
             var limit = Math.Min(int.Parse(query["limit"]), 1000);
             StreamRequestLimits.Add(limit);
             IEnumerable<TestRecord> selected = _records;

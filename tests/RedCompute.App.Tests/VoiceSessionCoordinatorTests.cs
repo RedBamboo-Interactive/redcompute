@@ -9,6 +9,30 @@ namespace RedCompute.App.Tests;
 
 public sealed class VoiceSessionCoordinatorTests
 {
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Only_mutual_exact_result_support_authorizes_hybrid_inference(bool serverSupports, bool clientAccepts)
+    {
+        var coordinator = NewCoordinator(new RecordingHandler());
+        var provider = new FakeVoiceProvider
+        {
+            SupportsExactTurnResults = serverSupports,
+            InferenceTarget = new("fixture", "fixture-model", null),
+        };
+        var created = await coordinator.CreateAsync(provider, Start("offer") with
+        {
+            AcceptsExactTurnResults = clientAccepts,
+        }, default);
+        Assert.Equal(serverSupports, created.SupportsExactTurnResults);
+        var request = Assert.IsType<VoiceSessionCreateRequest>(provider.Request);
+        var grant = Assert.IsType<VoiceCallGrant>(coordinator.Authorize(request.CallAuthorization));
+        Assert.Equal(serverSupports && clientAccepts, request.AcceptsExactTurnResults);
+        Assert.Equal(serverSupports && clientAccepts ? provider.InferenceTarget : null, grant.InferenceTarget);
+        await coordinator.CloseAsync(created.Session.Id, "user-1", false, default);
+    }
+
     [Fact]
     public async Task Speaker_change_finalizes_one_stable_user_utterance()
     {
@@ -296,6 +320,9 @@ public sealed class VoiceSessionCoordinatorTests
         public string VoiceProviderId => "fake-live";
         public string DefaultModel => "fake-model";
         public string DefaultVoice => "fake-voice";
+        public bool SupportsExactTurnResults { get; init; }
+        public VoiceInferenceTarget? InferenceTarget { get; init; }
+        public VoiceSessionCreateRequest? Request { get; private set; }
         public List<VoiceDelegationUpdate> Updates { get; } = [];
         public int CloseCount { get; private set; }
         public bool HoldClose { get; init; }
@@ -307,6 +334,7 @@ public sealed class VoiceSessionCoordinatorTests
             Func<VoiceProviderEvent, Task> onEvent, CancellationToken ct)
         {
             _events = onEvent;
+            Request = request;
             return Task.FromResult(new VoiceSessionCreateResult("provider-1", "answer"));
         }
 

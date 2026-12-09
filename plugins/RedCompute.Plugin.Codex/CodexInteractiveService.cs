@@ -76,6 +76,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
 
         /// <summary>Whether this turn emitted user-visible final answer text.</summary>
         public bool HasFinalOutput { get; set; }
+        public List<string> FinalTextParts { get; } = [];
 
         /// <summary>A completed explicit final answer is valid even when it intentionally has no text.</summary>
         public bool HasCompletedFinalAnswer { get; set; }
@@ -892,6 +893,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         session.ActiveTurnId = null;
         session.TurnSettled = false;
         session.HasFinalOutput = false;
+        session.FinalTextParts.Clear();
         session.HasCompletedFinalAnswer = false;
         session.InterruptRequested = false;
         session.PendingTurnUid = messageUid;
@@ -1573,10 +1575,13 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         }
 
         var itemMethod = method.Replace('.', '/');
-        if (itemMethod.StartsWith("item/", StringComparison.Ordinal)
-            && Str(@params, "turnId") is { } itemTurnId
-            && session.InterruptedTurnIds.Contains(itemTurnId))
+        var itemTurnId = itemMethod.StartsWith("item/", StringComparison.Ordinal)
+            ? Str(@params, "turnId") : null;
+        if (itemTurnId is not null && session.InterruptedTurnIds.Contains(itemTurnId))
             return;
+        // Text from another native turn must never acquire this turn's shared assistant UID.
+        bool staleText = itemTurnId is not null && (itemTurnId == session.LastCompletedTurnId
+            || (session.ActiveTurnId is { } activeTurnId && activeTurnId != itemTurnId));
 
         if (itemMethod == "item/started"
             && @params.ValueKind == JsonValueKind.Object
@@ -1613,7 +1618,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         }
 
         // Completion evidence must be captured before mapping: empty text deliberately maps to no display event.
-        var completedFinalAnswer = itemMethod == "item/completed"
+        var completedFinalAnswer = !staleText && itemMethod == "item/completed"
             && @params.ValueKind == JsonValueKind.Object
             && @params.TryGetProperty("item", out var completedItem)
             && IsExplicitFinalAnswer(completedItem);
@@ -1622,6 +1627,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         var terminalEvents = session.TerminalActivity.Observe(itemMethod, @params);
         foreach (var evt in CodexEventMapper.Map(method, @params, session.MessagePhases).Concat(terminalEvents))
         {
+            if (staleText && evt.Type == "text") continue;
             if (completedFinalAnswer && evt.Type == "text" && string.IsNullOrWhiteSpace(evt.Content)) continue;
             if (IsFinalOutput(method, @params, evt)) session.HasFinalOutput = true;
 
@@ -1697,9 +1703,11 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         // Same vocabulary as Claude Code: a clean end says "completed", anything else clears
         // the previous turn's reason so callbacks never inherit a stale one.
         session.Info.StopReason = outcome == Core.Sessions.SessionTurnOutcomes.Completed ? "completed" : null;
-        session.Info.LastTurnTranscript = outcome == SessionTurnOutcomes.Completed && session.HasFinalOutput
-            && session.InputMessageUid is { } input && session.CurrentTurnUid is { } assistant
-            ? new(input, assistant) : null;
+        var finalText = outcome == SessionTurnOutcomes.Completed && session.FinalTextParts.Count > 0
+            ? new SessionTurnTextProof(session.FinalTextParts.Count,
+                SessionTurnTextProof.Hash(string.Concat(session.FinalTextParts))) : null;
+        session.Info.LastTurnTranscript = session.InputMessageUid is { } input && session.CurrentTurnUid is { } assistant
+            ? new(input, assistant, finalText) : null;
         session.Info.LastTurnEndedAt = DateTimeOffset.UtcNow;
         session.ActiveTurnId = null;
         session.StreamedItems.Clear();
@@ -1720,6 +1728,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             : new CodexStreamEvent { Type = "status", Content = outcome == Core.Sessions.SessionTurnOutcomes.Interrupted
                 ? "interrupted" : "completed" });
         session.HasFinalOutput = false;
+        session.FinalTextParts.Clear();
         session.HasCompletedFinalAnswer = false;
         session.InterruptRequested = false;
     }
@@ -1962,6 +1971,9 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
                 : null,
             Timestamp = DateTimeOffset.UtcNow,
         });
+        if (evt.Type == "text" && evt.Phase != "commentary" && evt.ParentToolUseId is null
+            && evt.Content is { } text && !string.IsNullOrWhiteSpace(text))
+            session.FinalTextParts.Add(text);
     }
 
     // ===== Server-initiated requests ==========================================================

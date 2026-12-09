@@ -21,7 +21,7 @@ internal sealed class PipelineConversation
         _authorization = request.CallAuthorization!;
         _timeoutMs = settings.ConversationTimeoutMs;
         _system = $"""
-            Route the final spoken utterance for this voice call. Use {settings.TtsLanguage} for a spoken reply.
+            Route the final spoken utterance for this voice call.
             Speak only for greetings, acknowledgments, social remarks and answers directly grounded in the provided context.
             Delegate actions, memory, tools, current facts, corrections, task controls, and uncertain or ambiguous requests.
             There are no tools. Never claim to have performed or scheduled work. Speak at most two short plain-text sentences.
@@ -29,6 +29,8 @@ internal sealed class PipelineConversation
 
             Voice persona and delivery guidance:
             {Bound(request.Instructions, 3_500)}
+
+            Write any spoken reply entirely in {settings.TtsLanguage}, even if the utterance or earlier messages use another language.
             """;
         foreach (var message in (request.InitialHistory ?? []).TakeLast(RecentLimit))
             if (message.Role is "user" or "assistant") Remember(message.Role, message.Content);

@@ -779,15 +779,52 @@ public sealed partial class RedLeafSessionReader : ISessionRollbackTranscript
         int limit,
         long? beforeRecordId,
         long? afterRecordId,
-        CancellationToken ct)
+        CancellationToken ct, string? assistantUid = null)
     {
-        using var doc = await GetJsonAsync(
-            RecordBatchUrl(entityId, ascending, limit, beforeRecordId, afterRecordId), ct);
+        var url = RecordBatchUrl(entityId, ascending, limit, beforeRecordId, afterRecordId);
+        if (assistantUid is not null) url += $"&search={Uri.EscapeDataString(assistantUid)}";
+        using var doc = await GetJsonAsync(url, ct);
         return doc.RootElement.GetProperty("items")
             .EnumerateArray()
             .Select(record => MapRecord(record, sessionId))
             .ToList();
     }
+
+    internal Task<QueueTurnResult> ReadExactTurnResultAsync(string entityId, UnifiedSessionInfo session,
+        SessionTurnRecord turn, string assistantUid, SessionTurnTextProof proof, CancellationToken ct)
+        => ReadCheckpointAsync(session.Id, async () =>
+        {
+            // RedLeaf's existing search narrows the transfer. Only the exact durable UID is evidence of ownership.
+            const int batchSize = 64;
+            var matches = new List<UnifiedMessageRecord>();
+            long? after = null;
+            for (int count = 0; count < MaxTranscriptBoundaryRecords; count += batchSize)
+            {
+                var batch = await GetRecordBatchAsync(entityId, session.Id, ascending: true, batchSize,
+                    beforeRecordId: null, afterRecordId: after, ct, assistantUid);
+                matches.AddRange(batch.Select(record => record.Message).Where(message =>
+                    message.SessionId == session.Id && message.MessageUid == assistantUid
+                    && message.Role == "assistant" && message.EventType == "text"
+                    && message.Phase != "commentary" && string.IsNullOrEmpty(message.ParentToolUseId)
+                    && !string.IsNullOrWhiteSpace(message.Content)));
+                if (batch.Count < batchSize)
+                {
+                    var visible = ProjectEpoch(session.TranscriptProvider ?? session.Provider, session.Id, matches);
+                    if (visible.Count != matches.Count || visible.Count > proof.Parts)
+                        return new(turn.TurnId, "unavailable", null, [assistantUid]);
+                    if (visible.Count < proof.Parts)
+                        return new(turn.TurnId, "pending", null, [assistantUid]);
+                    // A retried append can arrive after a newer row. Sequence preserves the original part order.
+                    var content = string.Concat(visible.OrderBy(message => message.Sequence ?? message.Id)
+                        .Select(message => message.Content));
+                    return SessionTurnTextProof.Hash(content) == proof.Sha256
+                        ? new QueueTurnResult(turn.TurnId, "completed", content, [assistantUid])
+                        : new QueueTurnResult(turn.TurnId, "unavailable", null, [assistantUid]);
+                }
+                after = batch[^1].LastRecordId;
+            }
+            return new QueueTurnResult(turn.TurnId, "unavailable", null, [assistantUid]);
+        }, ct);
 
     private static string RecordBatchUrl(string entityId, bool ascending, int limit,
         long? beforeRecordId, long? afterRecordId, bool compact = false)

@@ -25,7 +25,8 @@ public sealed record VoiceSessionSnapshot(
 
 public sealed record VoiceSessionAdmission(
     VoiceSessionSnapshot Session,
-    string AnswerSdp);
+    string AnswerSdp,
+    bool SupportsExactTurnResults = false);
 
 public sealed record VoiceSessionStart(
     string OfferSdp,
@@ -38,7 +39,8 @@ public sealed record VoiceSessionStart(
     IReadOnlyList<VoiceHistoryMessage>? InitialHistory = null,
     string? CallbackAccessToken = null,
     string? ListeningLanguage = null,
-    string? ReplyLanguage = null);
+    string? ReplyLanguage = null,
+    bool AcceptsExactTurnResults = false);
 
 public enum VoiceBackendUpdateOutcome
 {
@@ -197,6 +199,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         request.Provenance.ValidateForNewJob();
         var id = $"vs_{Guid.NewGuid():N}";
         var now = _utcNow();
+        bool exactResults = provider.SupportsExactTurnResults && request.AcceptsExactTurnResults;
         var state = new SessionState
         {
             Id = id,
@@ -209,7 +212,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
             Provenance = request.Provenance,
             CallbackAccessToken = request.CallbackAccessToken,
             CallAuthorization = new SessionCallAuthorization(id),
-            InferenceTarget = provider.InferenceTarget,
+            InferenceTarget = exactResults ? provider.InferenceTarget : null,
             CreatedAt = now,
             LastActivityAt = now,
         };
@@ -224,11 +227,12 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                     CallAuthorization = state.CallAuthorization,
                     ListeningLanguage = request.ListeningLanguage,
                     ReplyLanguage = request.ReplyLanguage,
+                    AcceptsExactTurnResults = exactResults,
                 },
                 evt => HandleProviderEventAsync(state, evt), ct);
             state.ProviderSessionId = created.ProviderSessionId;
             _ = DetachedWork.Start(() => WatchSessionLifetimeAsync(state));
-            return new(Snapshot(state), created.AnswerSdp);
+            return new(Snapshot(state), created.AnswerSdp, provider.SupportsExactTurnResults);
         }
         catch
         {
@@ -598,7 +602,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                         state.ActiveSpokenDelegationId = null;
                     await NotifyAsync(state, "voice.delegation.cancelled",
                         evt.EventId ?? $"cancelled:{evt.DelegationId}",
-                        new { delegationId = evt.DelegationId }, CancellationToken.None);
+                        new { delegationId = evt.DelegationId, reason = evt.TranscriptReason }, CancellationToken.None);
                     break;
                 case "session.delegation.update.accepted":
                     if (!string.IsNullOrWhiteSpace(evt.ClientEventId))

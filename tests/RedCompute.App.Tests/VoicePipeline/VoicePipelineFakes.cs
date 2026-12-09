@@ -93,6 +93,7 @@ internal sealed class FakeCalls : IVoiceCapabilityCalls
     public int TtsCancelled;
 
     public Func<EphemeralInvocation, string>? SttText { get; set; }
+    public Func<EphemeralInvocation, CancellationToken, Task>? BeforeStt { get; set; }
     public string SttDefaultText { get; set; } = "Bonjour Nova";
     public string? SttError { get; set; }
     public string? TtsError { get; set; }
@@ -111,18 +112,19 @@ internal sealed class FakeCalls : IVoiceCapabilityCalls
 
     public string[] SpokenTexts { get { lock (_lock) return TtsCalls.Select(c => (string)c.Parameters["text"]!).ToArray(); } }
 
-    public Task<EphemeralResult> InvokeEphemeralAsync(EphemeralInvocation invocation, CancellationToken ct)
+    public async Task<EphemeralResult> InvokeEphemeralAsync(EphemeralInvocation invocation, CancellationToken ct)
     {
         lock (_lock) SttCalls.Add(invocation);
+        if (BeforeStt is { } gate) await gate(invocation, ct);
         if (SttThrows) throw new InvalidOperationException("simulated STT crash");
-        if (SttError != null) return Task.FromResult(new EphemeralResult { ErrorCode = SttError });
+        if (SttError != null) return new EphemeralResult { ErrorCode = SttError };
         var text = SttText?.Invoke(invocation) ?? SttDefaultText;
         var json = JsonSerializer.SerializeToUtf8Bytes(new
         {
             text,
             segments = new[] { new { text, no_speech_prob = 0.05 } },
         });
-        return Task.FromResult(new EphemeralResult { ContentType = "application/json", Data = json });
+        return new EphemeralResult { ContentType = "application/json", Data = json };
     }
 
     public async Task<EphemeralStream> InvokeEphemeralStreamAsync(EphemeralInvocation invocation, CancellationToken ct)
@@ -238,15 +240,22 @@ internal static class VoicePipelineTestKit
         return new ProviderConfig { Type = "VoicePipeline", Extra = extra };
     }
 
-    public static VoiceSessionCreateRequest Request(string voice = "tts-test/Serena", string offer = "offer-sdp")
-        => new("vs_test", offer, "pipeline", voice, "Be Nova.", null!) { CallAuthorization = new FakeAuthorization() };
+    public static VoiceSessionCreateRequest Request(string voice = "tts-test/Serena", string offer = "offer-sdp",
+        bool acceptsExactTurnResults = true)
+        => new("vs_test", offer, "pipeline", voice, "Be Nova.", null!)
+        {
+            CallAuthorization = new FakeAuthorization(),
+            AcceptsExactTurnResults = acceptsExactTurnResults,
+        };
 
     public static async Task<(VoicePipelineProvider Provider, string SessionId)> OpenAsync(FakeCalls calls, FakePeer peer, EventLog log,
-        Action<Dictionary<string, object?>>? tweak = null, string voice = "tts-test/Serena")
+        Action<Dictionary<string, object?>>? tweak = null, string voice = "tts-test/Serena",
+        bool acceptsExactTurnResults = true)
     {
         var provider = VoicePipelineTestKit.NewProvider(Config(tweak), _ => { }, calls, _ => peer);
         await provider.StartAsync();
-        var created = await provider.CreateVoiceSessionAsync(Request(voice), log.Sink, CancellationToken.None);
+        var created = await provider.CreateVoiceSessionAsync(Request(voice, acceptsExactTurnResults: acceptsExactTurnResults),
+            log.Sink, CancellationToken.None);
         await log.WaitForType("session.started");
         return (provider, created.ProviderSessionId);
     }

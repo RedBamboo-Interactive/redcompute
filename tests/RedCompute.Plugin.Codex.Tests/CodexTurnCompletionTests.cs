@@ -148,7 +148,8 @@ public sealed class CodexTurnCompletionTests
         harness.AssistantItem("turn-1", "committed", "Committed commentary", "commentary");
         harness.SetInterrupt();
         harness.Complete("interrupted", turnId: "turn-1");
-        Assert.Null(harness.Info.LastTurnTranscript);
+        var interrupted = Assert.Single(harness.Store.Messages, m => m.Content == "Committed commentary");
+        Assert.Equal(new SessionTurnTranscript("input-1", interrupted.MessageUid!), harness.Info.LastTurnTranscript);
         harness.AssistantItem("turn-1", "late-idle", "Stale while idle");
 
         harness.Start("turn-2", "input-2");
@@ -157,6 +158,7 @@ public sealed class CodexTurnCompletionTests
 
         harness.Start("turn-3", "input-3");
         harness.AssistantItem("turn-1", "late-active", "Stale during later turn");
+        harness.AssistantItem("turn-2", "late-completed", "A completed turn cannot acquire the next turn UID");
         harness.Notify("turn/completed", new
         {
             turn = new
@@ -177,7 +179,8 @@ public sealed class CodexTurnCompletionTests
         Assert.Equal(SessionTurnOutcomes.Completed, harness.Info.LastTurnOutcome);
         var final = Assert.Single(harness.Store.Messages, m => m.Content == "Third reply");
         Assert.NotNull(final.MessageUid);
-        Assert.Equal(new SessionTurnTranscript("input-3", final.MessageUid), harness.Info.LastTurnTranscript);
+        Assert.Equal(new SessionTurnTranscript("input-3", final.MessageUid,
+            new(1, SessionTurnTextProof.Hash("Third reply"))), harness.Info.LastTurnTranscript);
     }
 
     [Fact]

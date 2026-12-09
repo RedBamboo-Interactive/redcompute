@@ -94,6 +94,102 @@ public sealed class VoicePipelineConversationTests
     }
 
     [Theory(Timeout = 30_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_following_small_talk_turn_cannot_discard_an_already_committed_task(bool cancelInFlightRoute)
+    {
+        const string task = "Book the appointment for Tuesday.";
+        const string greeting = "Hello again.";
+        const string direct = "Hello, it is good to hear you.";
+        var firstSttStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstDecisionStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var greetingCommitted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new FakeCalls();
+        calls.SttText = _ => calls.SttCalls.Count == 1 ? task : greeting;
+        calls.BeforeStt = async (_, ct) =>
+        {
+            if (calls.SttCalls.Count != 1) return;
+            firstSttStarted.TrySetResult();
+            if (!cancelInFlightRoute) await releaseStt.Task.WaitAsync(ct);
+        };
+        calls.Decide = (history, ct) =>
+        {
+            if (history[^1].Content == greeting)
+            {
+                Assert.Contains(history, m => m.Role == "user" && m.Content == task);
+                return Task.FromResult<VoiceConversationDecision?>(new(direct));
+            }
+            firstDecisionStarted.TrySetResult();
+            var obsolete = new TaskCompletionSource<VoiceConversationDecision?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            ct.Register(() => obsolete.TrySetCanceled(ct));
+            return obsolete.Task;
+        };
+
+        var log = new EventLog();
+        var peer = new FakePeer();
+        var provider = NewProvider(Config(options =>
+        {
+            Enable(options);
+            options["conversationTimeoutMs"] = 3_000;
+        }), _ => { }, calls, _ => peer);
+        int committed = 0;
+        provider.Trace = (_, stage, _) =>
+        {
+            if (stage == "turn_detected" && Interlocked.Increment(ref committed) == 2)
+                greetingCommitted.TrySetResult();
+        };
+        await provider.StartAsync();
+        var created = await provider.CreateVoiceSessionAsync(Request(), log.Sink, default);
+        string id = created.ProviderSessionId;
+        try
+        {
+            await log.WaitForType("session.started");
+            peer.Say();
+            await firstSttStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            if (cancelInFlightRoute) await firstDecisionStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            peer.Say();
+            await greetingCommitted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            releaseStt.TrySetResult();
+
+            var caption = await log.WaitForType("session.output_transcript.delta");
+            var inputs = log.Of("session.input_transcript.delta");
+            Assert.Equal([task, greeting], inputs.Select(e => e.Delta));
+            var delegation = Assert.Single(log.Of("session.delegation.created"));
+            Assert.Equal(inputs[0].UtteranceId, delegation.UtteranceId);
+            Assert.Equal(inputs[0].DelegationId, delegation.DelegationId);
+            Assert.Null(inputs[1].DelegationId);
+            Assert.Equal(inputs[1].UtteranceId, caption.UtteranceId);
+            Assert.Equal(direct + " ", caption.Delta);
+            Assert.Empty(log.Of("session.delegation.cancelled"));
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task Older_voice_client_can_open_a_serial_call_with_an_opted_in_provider()
+    {
+        int inferences = 0;
+        var calls = new FakeCalls { Decide = (_, _) =>
+        {
+            Interlocked.Increment(ref inferences);
+            return Task.FromResult<VoiceConversationDecision?>(new("I can help."));
+        }};
+        var peer = new FakePeer();
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, Enable, acceptsExactTurnResults: false);
+        try
+        {
+            Assert.True(provider.SupportsExactTurnResults);
+            peer.Say();
+            var delegation = await log.WaitForType("session.delegation.created");
+            Assert.NotNull(delegation.DelegationId);
+            Assert.Equal(0, Volatile.Read(ref inferences));
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    [Theory(Timeout = 30_000)]
     [InlineData("unconfigured")]
     [InlineData("unavailable")]
     [InlineData("timeout")]

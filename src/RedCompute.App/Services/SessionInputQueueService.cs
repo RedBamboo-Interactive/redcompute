@@ -12,6 +12,8 @@ using RedCompute.PluginSdk;
 
 namespace RedCompute.App.Services;
 
+internal sealed record QueueTurnResult(string? TurnId, string State, string? Content, IReadOnlyList<string> MessageUids);
+
 public sealed record SessionInputQueueSummary(
     int Depth,
     string State,

@@ -1,7 +1,17 @@
+using System.Security.Cryptography;
+using System.Text;
+
 namespace RedCompute.Core.Sessions;
 
-/// <summary>A completed provider turn's exact input and durable assistant transcript identity.</summary>
-public sealed record SessionTurnTranscript(string InputMessageUid, string AssistantMessageUid);
+/// <summary>The provider turn's exact input and durable assistant transcript identity.</summary>
+public sealed record SessionTurnTranscript(string InputMessageUid, string AssistantMessageUid,
+    SessionTurnTextProof? FinalText = null);
+
+/// <summary>Verifies that an exact read has all of the turn's committed final text parts.</summary>
+public sealed record SessionTurnTextProof(int Parts, string Sha256)
+{
+    public static string Hash(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+}
 
 /// <summary>
 /// How a session turn ended. Providers report <see cref="Completed"/>, <see cref="Interrupted"/> or

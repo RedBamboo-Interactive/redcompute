@@ -109,11 +109,12 @@ public sealed class SessionInputQueueStoreTests : IDisposable
     {
         var (_, queue) = Stores();
         var voice = (await queue.EnqueueAsync(Submission("delegate this", "owner-a", []))).Item;
+        var proof = new SessionTurnTextProof(2, SessionTurnTextProof.Hash("The exact final text."));
         var lease = await queue.ClaimBatchAsync("session-a", "lease", TimeSpan.FromSeconds(20));
         await queue.MarkDeliveredAsync(lease, voice.MessageUid);
         queue.MarkTurnActive("session-a");
         queue.CloseTurn("session-a", new("Idle", "completed", SessionTurnOutcomes.Completed, DateTimeOffset.UtcNow, 0,
-            Transcript: new(voice.MessageUid, "assistant-voice")));
+            Transcript: new(voice.MessageUid, "assistant-voice", proof)));
 
         var another = (await queue.EnqueueAsync(Submission("an independent turn", "owner-a", []))).Item;
         lease = await queue.ClaimBatchAsync("session-a", "lease", TimeSpan.FromSeconds(20));
@@ -128,6 +129,7 @@ public sealed class SessionInputQueueStoreTests : IDisposable
         var exact = reopened.GetTurn("session-a", receipt.TurnId!);
         Assert.Equal(SessionTurnOutcomes.Completed, exact!.Outcome);
         Assert.Equal("assistant-voice", exact.AssistantMessageUid);
+        Assert.Equal(proof, exact.FinalText);
         Assert.Null(reopened.GetTurn("session-a", another.MessageUid)!.AssistantMessageUid);
     }
 

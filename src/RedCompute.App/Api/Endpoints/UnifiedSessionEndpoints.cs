@@ -1966,7 +1966,7 @@ public static partial class UnifiedSessionEndpoints
         endpoints.MapGet("/ai-session/sessions/{id}/input-queue/{itemId}",
             "Get an exact AI Session queue receipt using the id returned by message admission or PUT inference-settings. "
             + "A delivered inference-settings receipt records Model and Thinking in metadata.applied. A delivered execution-binding receipt records the committed Provider and native thread there. "
-            + "A failed receipt returns its error and whether it can be retried.",
+            + "A failed receipt returns its error and whether it can be retried. Opt in to the exact turn result with includeTurnResult=true.",
             async (HttpContext ctx, string id, string itemId) =>
         {
             var info = await FindQueueSessionAsync(ctx, id);
@@ -1975,14 +1975,34 @@ public static partial class UnifiedSessionEndpoints
             if (!CanReadSession(ctx, info))
                 return ComputeResourceAccess.SessionDenied(info);
             var item = await _inputQueue!.GetAsync(id, itemId, userId ?? "local-user", ctx.RequestAborted);
-            return item is null
-                ? Error(404, "queue_item_not_found", $"Queue item '{itemId}' was not found")
-                : Results.Json(await PublicQueueItemAsync(item, userId ?? "local-user", ctx.RequestAborted,
-                    _inputQueue.GetBoundTurn(item)));
+            if (item is null) return Error(404, "queue_item_not_found", $"Queue item '{itemId}' was not found");
+            var turn = _inputQueue.GetBoundTurn(item);
+            var receipt = await PublicQueueItemAsync(item, userId ?? "local-user", ctx.RequestAborted, turn);
+            if (!string.Equals(ctx.Request.Query["includeTurnResult"], "true", StringComparison.OrdinalIgnoreCase))
+                return Results.Json(receipt);
+
+            ctx.Response.Headers.CacheControl = "no-store";
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+            deadline.CancelAfter(RedLeafSessionReader.RequestTimeout);
+            QueueTurnResult result;
+            try
+            {
+                result = await ReadQueueTurnResultAsync(item, turn, session => CanReadSession(ctx, session), deadline.Token);
+            }
+            catch (Exception ex) when (!ctx.RequestAborted.IsCancellationRequested
+                && ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException)
+            {
+                return Error(503, "turn_result_unavailable", "The canonical turn result is temporarily unavailable");
+            }
+            var response = JsonSerializer.SerializeToNode(receipt, JsonSerializerOptions.Web)!.AsObject();
+            response["turnResult"] = JsonSerializer.SerializeToNode(result, JsonSerializerOptions.Web);
+            return Results.Json(response);
         })
             .WithParam("id", "string", required: true, location: ParamLocation.Path, description: "Session id")
             .WithParam("itemId", "string", required: true, location: ParamLocation.Path,
                 description: "Queue id returned by message admission or inference-settings operation.id")
+            .WithParam("includeTurnResult", "boolean", defaultValue: false, location: ParamLocation.Query,
+                description: "Include the exact bound turn result. Only a completed result includes canonical text.")
             .WithResponse(QueueItemResponseSchema);
 
         endpoints.MapDelete("/ai-session/sessions/{id}/input-queue/{itemId}",
@@ -3981,6 +4001,37 @@ public static partial class UnifiedSessionEndpoints
             error,
         });
 
+    private static async Task<QueueTurnResult> ReadQueueTurnResultAsync(SessionInputQueueItem item,
+        SessionTurnRecord? turn, Func<UnifiedSessionInfo, bool> canRead, CancellationToken ct)
+    {
+        string[] messageUids = turn?.AssistantMessageUid is { Length: > 0 } uid ? [uid] : [];
+        string state = item.State switch
+        {
+            SessionInputQueueState.Pending or SessionInputQueueState.Delivering => "pending",
+            SessionInputQueueState.Cancelled => "interrupted",
+            SessionInputQueueState.Failed => "failed",
+            _ => turn switch
+            {
+                null => "unavailable",
+                { EndedAt: null } => "pending",
+                { Outcome: SessionTurnOutcomes.Interrupted or SessionTurnOutcomes.Stopped } => "interrupted",
+                { Outcome: SessionTurnOutcomes.Failed } => "failed",
+                { Outcome: SessionTurnOutcomes.Completed, FinalText.Parts: > 0 } when messageUids.Length > 0 => "completed",
+                _ => "unavailable",
+            },
+        };
+        if (state != "completed")
+            return new(item.TurnId, state, null, messageUids);
+        if (_redLeafReader is not { } reader)
+            return new(item.TurnId, "unavailable", null, messageUids);
+        var (session, entityId) = await reader.GetSessionInfoAsync(item.SessionId, ct);
+        if (session is null || entityId is null)
+            return new(item.TurnId, "pending", null, messageUids);
+        if (!canRead(session))
+            return new(item.TurnId, "unavailable", null, []);
+        return await reader.ReadExactTurnResultAsync(entityId, session, turn!, messageUids[0], turn!.FinalText!, ct);
+    }
+
     private static async Task<object> PublicQueueItemAsync(
         SessionInputQueueItem item, string ownerUserId, CancellationToken ct, SessionTurnRecord? turn = null)
     {
@@ -4420,6 +4471,19 @@ public static partial class UnifiedSessionEndpoints
             deliveryReason = new { type = new[] { "string", "null" }, @enum = new[] { "steer_unavailable", "no_active_turn", "promoted" }, description = "Why delivery differs from requestedDelivery" },
             turnId = new { type = new[] { "string", "null" }, description = "The provider turn that carried this input; every input one turn carried shares it" },
             turn = new { type = new[] { "object", "null" }, description = "On an exact receipt read, the bound turn's turnId, outcome, endedAt and assistantMessageUid. Read assistant records by that UID when present." },
+            turnResult = new
+            {
+                type = "object",
+                description = "Present only with includeTurnResult=true",
+                required = new[] { "turnId", "state", "content", "messageUids" },
+                properties = new
+                {
+                    turnId = new { type = new[] { "string", "null" } },
+                    state = new { type = "string", @enum = new[] { "pending", "completed", "interrupted", "failed", "unavailable" } },
+                    content = new { type = new[] { "string", "null" } },
+                    messageUids = new { type = "array", items = new { type = "string" } },
+                },
+            },
             interruptResult = new { type = new[] { "string", "null" }, description = "interrupt-current: what asking the running turn to stop returned" },
         },
     };

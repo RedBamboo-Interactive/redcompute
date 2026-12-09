@@ -581,12 +581,14 @@ public sealed partial class TranscriptPagingTests(ITestOutputHelper output)
     }
 
     private static async Task<Reply> InvokeAsync(WebApplication app, string route, string query, long? recordId = null,
-        string? range = null, string? caller = null, string subject = "owner", CancellationToken ct = default)
+        string? range = null, string? caller = null, string subject = "owner", CancellationToken ct = default,
+        string? queueItemId = null)
     {
         var prefix = "/ai-session/sessions/{id}/";
         if (recordId is not null) prefix += "messages/{recordId:long}/";
         var endpoint = ((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints)
-            .OfType<RouteEndpoint>().Single(item => item.RoutePattern.RawText == prefix + route);
+            .OfType<RouteEndpoint>().Single(item => item.RoutePattern.RawText == prefix + route
+                && item.Metadata.GetMetadata<IHttpMethodMetadata>()?.HttpMethods.Contains(HttpMethods.Get) == true);
         var context = new DefaultHttpContext
         {
             RequestServices = app.Services,
@@ -599,6 +601,7 @@ public sealed partial class TranscriptPagingTests(ITestOutputHelper output)
         context.Request.QueryString = new QueryString(query);
         context.Request.RouteValues["id"] = SessionId;
         if (recordId is not null) context.Request.RouteValues["recordId"] = recordId.Value.ToString();
+        if (queueItemId is not null) context.Request.RouteValues["itemId"] = queueItemId;
         if (range is not null) context.Request.Headers.Range = range;
         using var stream = new MemoryStream();
         context.Response.Body = stream;

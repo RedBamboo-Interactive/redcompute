@@ -20,6 +20,7 @@ public sealed record VoiceSessionCreateRequest(
     public VoiceCallAuthorization? CallAuthorization { get; init; }
     public string? ListeningLanguage { get; init; }
     public string? ReplyLanguage { get; init; }
+    public bool AcceptsExactTurnResults { get; init; }
 }
 
 public sealed record VoiceSessionCreateResult(
@@ -100,6 +101,9 @@ public interface IVoiceSessionProvider
 
     /// <summary>Whether this provider emits a delegation cancellation when a turn is interrupted.</summary>
     bool SupportsDelegationCancellation => false;
+
+    /// <summary>Whether this provider's delegates use the host's exact queue-turn result contract.</summary>
+    bool SupportsExactTurnResults => false;
 
     /// <summary>
     /// Delivers one unsolicited backend update. The core decides timing: it never calls

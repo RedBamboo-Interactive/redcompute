@@ -72,7 +72,9 @@ public static class VoiceSessionEndpoints
                 var admission = await coordinator.CreateAsync(provider, new(
                     offerSdp!, String(body, "model") ?? provider.DefaultModel,
                     voice ?? provider.DefaultVoice, instructions!, discussionId!, aiSessionId!, provenance,
-                    History(body), callbackAccessToken, listeningLanguage, replyLanguage),
+                    History(body), callbackAccessToken, listeningLanguage, replyLanguage,
+                    body.TryGetProperty("acceptsExactTurnResults", out var acceptsExact)
+                        && acceptsExact.ValueKind == JsonValueKind.True),
                     ctx.RequestAborted);
                 return Results.Json(new
                 {
@@ -82,6 +84,7 @@ public static class VoiceSessionEndpoints
                     voice = admission.Session.Voice,
                     state = admission.Session.State,
                     supportsDelegationCancellation = provider.SupportsDelegationCancellation,
+                    supportsExactTurnResults = admission.SupportsExactTurnResults,
                     answerSdp = admission.AnswerSdp,
                 }, statusCode: StatusCodes.Status201Created);
             }
@@ -94,7 +97,9 @@ public static class VoiceSessionEndpoints
             {
                 return Error(502, "voice_provider_failed", "The voice provider could not create the session");
             }
-        });
+        })
+            .WithParam("acceptsExactTurnResults", "boolean", defaultValue: false, location: ParamLocation.Body,
+                description: "The client consumes exact queue-turn results. Admission reports supportsExactTurnResults.");
 
         endpoints.MapGet("/voice-session/sessions/{id}", "Get safe voice-session lifecycle state", (HttpContext ctx, string id) =>
         {

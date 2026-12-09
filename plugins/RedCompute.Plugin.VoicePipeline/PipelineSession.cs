@@ -356,9 +356,10 @@ internal sealed class PipelineSession
             long endMs = _audioFrames * TurnDetector.FrameMs;
             long startMs = Math.Max(0, endMs - _settings.SilenceMs - turn.DurationMs);
             string utteranceId = $"utt_{Guid.NewGuid():N}";
+            long committedAtMs = _clock.ElapsedMilliseconds;
             Mark("last_voiced_frame", utteranceId, atMs: _lastVoicedMs);
-            Mark("turn_detected", utteranceId);
             _turns.Writer.TryWrite(new TurnJob(utteranceId, turn, startMs, startMs + turn.DurationMs, _lastVoiced));
+            Mark("turn_detected", utteranceId, atMs: committedAtMs);
         }
     }
 
@@ -460,7 +461,7 @@ internal sealed class PipelineSession
         if (_conversation is not null && await TryDirectAsync(job, text).ConfigureAwait(false)) return;
         if (!DelegationAllowed())
         {
-            if (_conversation is not null) EmitUser(job, text);
+            if (_conversation is not null) EmitUser(job, text, reason: "rate_limited");
             RateLimit();
             return;
         }
@@ -495,12 +496,12 @@ internal sealed class PipelineSession
         _ = Run("delegation-timers", () => WatchDelegationAsync(delegation));
     }
 
-    private void EmitUser(TurnJob job, string text, Delegation? delegation = null)
+    private void EmitUser(TurnJob job, string text, Delegation? delegation = null, string? reason = null)
     {
         _conversation?.Remember("user", text);
         Emit("session.input_transcript.delta", delta: text, startMs: job.StartMs, endMs: job.EndMs,
             delegationId: delegation?.Id, captionId: delegation?.Id ?? job.UtteranceId, captionFinal: true,
-            captionReason: delegation is null ? "completed" : "delegation", utteranceId: job.UtteranceId);
+            captionReason: reason ?? (delegation is null ? "completed" : "delegation"), utteranceId: job.UtteranceId);
     }
 
     private void RateLimit()
@@ -520,11 +521,6 @@ internal sealed class PipelineSession
         lock (_state)
         {
             if (IsClosing) return true;
-            if (_turns.Reader.Count != 0 || _detector.InSpeech)
-            {
-                EmitUser(job, text);
-                return true;
-            }
             var active = _hybridDelegations.Values.Where(d => !d.Answered || d.PendingAnswer is not null
                 || _pendingCaptions.Any(item => item.IsAnswer && item.DelegationId == d.Id)).ToArray();
             pending = active.Length;
@@ -542,6 +538,9 @@ internal sealed class PipelineSession
                 EmitUser(job, text);
                 return true;
             }
+            // This utterance has already committed. A newer microphone turn can preempt fast
+            // speech, but the exact deep path still owns any request the fast path hasn't answered.
+            if (_turns.Reader.Count != 0 || _detector.InSpeech) return false;
             _routing = routing;
             voice = _nextVoice;
         }
@@ -569,6 +568,7 @@ internal sealed class PipelineSession
             {
                 if (IsClosing) return true;
                 routing.Token.ThrowIfCancellationRequested();
+                if (_turns.Reader.Count != 0 || _detector.InSpeech) return false;
                 EmitUser(job, text);
                 EnqueueSpeech(ItemKind.Spoken, sentences, delta: true, Task.FromResult<short[]?>(firstAudio),
                     utteranceId: job.UtteranceId, voice: voice);
@@ -582,9 +582,7 @@ internal sealed class PipelineSession
         }
         catch (Exception) when (routing.IsCancellationRequested)
         {
-            lock (_state)
-                if (!IsClosing) EmitUser(job, text);
-            return true;
+            return IsClosing;
         }
         finally
         {
@@ -605,7 +603,7 @@ internal sealed class PipelineSession
         catch (OperationCanceledException) { return; }
         lock (_state)
         {
-            if (!d.Answered)
+            if (!d.Answered && (_conversation is null || UserQuiet()))
             {
                 d.FillerSpoken = true;
                 var precomputed = d.Voice == _speech.InitialVoice && _waitAudio is { IsCompletedSuccessfully: true, Result: not null }
@@ -617,7 +615,7 @@ internal sealed class PipelineSession
         catch (OperationCanceledException) { return; }
         lock (_state)
         {
-            if (!d.Answered)
+            if (!d.Answered && (_conversation is null || UserQuiet()))
             {
                 CancelUnstartedFillers(d);
                 EnqueueSpeech(ItemKind.Spoken, _phrasing.NoReply, delta: true, precomputed: null, d);
@@ -811,12 +809,9 @@ internal sealed class PipelineSession
                     item.Cts.Dispose();
                     continue;
                 }
-                if (_conversation is not null && item.IsAnswer && !UserQuiet()
-                    && _hybridDelegations.TryGetValue(item.DelegationId!, out var delegation))
+                if (DeferForUser(item))
                 {
-                    delegation.PendingAnswer ??= item.Sentences;
-                    _pendingCaptions.Remove(item);
-                    CancelQuietly(item.Cts);
+                    _fillers.Remove(item);
                     item.Cts.Dispose();
                     continue;
                 }
@@ -870,6 +865,22 @@ internal sealed class PipelineSession
         });
     }
 
+    // Called under _state before any audio is submitted for the item. A verified task answer
+    // can wait for the new turn. An obsolete direct answer or cue must not take the floor.
+    private bool DeferForUser(SpeechItem item)
+    {
+        if (_conversation is null || (item.IsAnswer
+                ? UserQuiet()
+                : !_detector.InSpeech && _turns.Reader.Count == 0)) return false;
+        if (item.IsAnswer && item.DelegationId is { } id && _hybridDelegations.TryGetValue(id, out var delegation))
+            delegation.PendingAnswer ??= item.Sentences;
+        if (_pendingCaptions.Remove(item))
+            Emit("session.output_transcript.ended", delegationId: item.DelegationId, captionId: item.CaptionId,
+                captionReason: "user_speaking", utteranceId: item.UtteranceId, speechId: item.CaptionId, updateId: item.UpdateId);
+        CancelQuietly(item.Cts);
+        return true;
+    }
+
     /// <summary>
     /// Says the sentences of one item. The audio of each arrives as the backend produces it and goes to the playback
     /// buffer at once; the next sentence is requested as soon as the previous one has arrived, so it is ready while the
@@ -893,6 +904,7 @@ internal sealed class PipelineSession
                     {
                         if (item.Epoch != _epoch || ct.IsCancellationRequested || IsClosing) return;
                         bool first = !any && i == 0;
+                        if (first && DeferForUser(item)) return;
                         _peer.Playback.Enqueue(chunk, first ? () => Mark($"{stage}_first_tx_frame", item.UtteranceId,
                             speechId: item.CaptionId, delegationId: item.DelegationId) : null);
                     }
