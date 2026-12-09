@@ -37,6 +37,9 @@ public sealed class NetworkSeamGuardTests
             "RedCompute.Plugin.Suno.SunoProvider",
             "RedCompute.Plugin.TtsElevenLabs.TtsElevenLabsProvider",
         ]),
+        ("Cloudflare TURN credential mint uses only the fixed public HTTPS rtc.live.cloudflare.com origin, with a validated key ID and redirects disabled", [
+            "RedCompute.Plugin.VoicePipeline.CloudflareTurn",
+        ]),
         ("Kev: its endpoint is configured (a private-local URL), not served by an execution host; node zero only in Phase 4", [
             "RedCompute.Plugin.Kev.KevLocalQualityProvider",
         ]),
