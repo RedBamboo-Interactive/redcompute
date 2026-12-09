@@ -509,6 +509,30 @@ public sealed class CodexTurnCompletionTests
         Assert.Null(CodexTurnFailure.Read(json.RootElement));
     }
 
+
+    [Fact]
+    public void TerminalActivityRetainsItsParentOnStreamAndStoredRecords()
+    {
+        var harness = new NotificationHarness();
+        harness.Start("turn-1");
+        var command = new { type = "commandExecution", id = "exec-monitor", command = "monitor" };
+        harness.Notify("item/started", new { turnId = "turn-1", item = command });
+        harness.Notify("item/commandExecution/outputDelta", new { turnId = "turn-1", itemId = command.id, delta = "Checkpoint" });
+        harness.Notify("item/commandExecution/terminalInteraction", new { turnId = "turn-1", itemId = command.id, stdin = "" });
+        harness.Notify("item/commandExecution/terminalInteraction", new { turnId = "turn-1", itemId = command.id, stdin = "continue" });
+
+        var input = Assert.Single(harness.Store.Messages, m => m.ToolName == "TerminalInput");
+        Assert.Null(input.ParentToolUseId);
+        var poll = Assert.Single(harness.Store.Messages, m => m.ToolName == "TerminalPoll" && m.EventType == "tool_use");
+        var result = Assert.Single(harness.Store.Messages, m => m.EventType == "tool_result");
+        Assert.Equal(poll.MessageId, result.MessageId);
+        Assert.Equal(command.id, poll.ParentToolUseId);
+        Assert.Equal(command.id, result.ParentToolUseId);
+        Assert.Equal("Checkpoint", result.ToolResult);
+        Assert.Single(harness.Events, e => e.Type == "tool_result" && e.ParentToolUseId == command.id);
+        Assert.Single(harness.Store.Messages, m => m.ToolName == "Bash");
+    }
+
     // Exercise the production notification handler and its actual per-session state without an app-server process.
     private sealed class NotificationHarness
     {
