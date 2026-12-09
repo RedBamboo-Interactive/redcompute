@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using RedCompute.Core.Providers;
 using RedCompute.Plugin.VoicePipeline;
+using RedCompute.Plugin.VoicePipeline.Audio;
 using RedCompute.Plugin.VoicePipeline.Text;
 using RedCompute.PluginSdk;
 using Xunit;
@@ -208,22 +209,54 @@ public sealed class VoicePipelineProviderTests
         await provider.CloseVoiceSessionAsync(id, default);
     }
 
-    [Fact(Timeout = 30_000)]
-    public async Task A_commentary_cuts_the_waiting_phrase_that_is_playing()
+    [Theory(Timeout = 30_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Result_hands_off_at_the_actual_first_transmit_frame(bool transmitFirst)
     {
-        var calls = new FakeCalls { TtsDurationMs = 3000 };
-        calls.TtsBody = inv => ((string)inv.Parameters["text"]!).StartsWith("Réponse") ? new MemoryStream(FakeCalls.ToneWav(100, 24000)) : null;
-        var peer = new FakePeer(TimeSpan.FromMilliseconds(20)); var log = new EventLog();
+        var calls = new FakeCalls { TtsDurationMs = 300 };
+        const string answer = "Short answer.";
+        calls.TtsBody = inv => new MemoryStream(FakeCalls.ToneWav(
+            (string)inv.Parameters["text"]! == answer ? 100 : 300, PlaybackBuffer.SampleRate));
+        using var peer = new FakePeer(manualPlayback: true);
+        var log = new EventLog();
         var (provider, id) = await OpenAsync(calls, peer, log, c => c["waitPhraseDelayMs"] = 100);
-        peer.Say();
-        var d = (await log.WaitForType("session.delegation.created")).DelegationId!;
-        Assert.True(await UntilAsync(() => peer.FramesPlayed >= 5), "the waiting phrase is playing");
+        try
+        {
+            peer.Say();
+            var d = (await log.WaitForType("session.delegation.created")).DelegationId!;
+            const int cueFrames = 15;
+            var frame = new short[PlaybackBuffer.FrameSamples];
+            // The streaming resampler keeps one look-ahead sample at the end.
+            int cueSamples = cueFrames * frame.Length - 1;
+            Assert.True(await UntilAsync(() => peer.Playback.QueuedSamples == cueSamples));
+            if (transmitFirst) Assert.True(peer.TakeFrame(frame));
 
-        await provider.SendDelegationUpdateAsync(id, d, Update("c1", "commentary", "Réponse courte."), default);
-        await log.WaitAsync(e => e.Type == "session.output_transcript.delta" && e.Delta == "Réponse courte. ");
-        Assert.True(peer.FramesPlayed < 60, $"the 3 s phrase was cut, {peer.FramesPlayed} frames were played"); // 3 s would be 150
-        Assert.Equal(0, peer.Playback.QueuedSamples);
-        await provider.CloseVoiceSessionAsync(id, default);
+            await provider.SendDelegationUpdateAsync(id, d, Update("c1", "commentary", answer), default);
+            await provider.SendDelegationUpdateAsync(id, d, Update("c1", "commentary", answer), default);
+            Assert.True(await UntilAsync(() => calls.SpokenTexts.Contains(answer)));
+            if (transmitFirst)
+            {
+                // TTS begins in parallel. Only the remainder of the cue belongs in the buffer.
+                Assert.Equal(cueSamples - frame.Length, peer.Playback.QueuedSamples);
+                for (int i = 1; i < cueFrames; i++) Assert.True(peer.TakeFrame(frame));
+            }
+
+            Assert.True(await UntilAsync(() => peer.Playback.QueuedSamples == 5 * frame.Length - 1));
+            Assert.Empty(log.Of("session.output_transcript.delta"));
+            for (int i = 0; i < 5; i++) Assert.True(peer.TakeFrame(frame));
+            var caption = await log.WaitForType("session.output_transcript.delta");
+            Assert.Equal(answer + " ", caption.Delta);
+            Assert.Equal(d, caption.DelegationId);
+            Assert.True(await UntilAsync(() => provider.MetricsOf(id)!.StaleUpdatesIgnored == 1));
+            Assert.Single(calls.SpokenTexts, text => text == answer);
+            Assert.Equal((transmitFirst ? cueFrames : 0) + 5, peer.FramesPlayed);
+            Assert.Equal(0, peer.Playback.QueuedSamples);
+        }
+        finally
+        {
+            await provider.CloseVoiceSessionAsync(id, default);
+        }
     }
 
     [Fact(Timeout = 30_000)]
@@ -337,6 +370,36 @@ public sealed class VoicePipelineProviderTests
     }
 
     // ---- barge-in and half-duplex ----
+
+    [Fact(Timeout = 30_000)]
+    public async Task Half_duplex_keeps_listening_while_an_answer_is_preparing()
+    {
+        var calls = new FakeCalls();
+        var peer = new FakePeer();
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log);
+        try
+        {
+            peer.Say();
+            var first = (await log.WaitForType("session.delegation.created")).DelegationId!;
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            calls.TtsGate = gate.Task;
+            const string answer = "A held answer.";
+            await provider.SendDelegationUpdateAsync(id, first, Update("held", "commentary", answer), default);
+            Assert.True(await UntilAsync(() => calls.SpokenTexts.Contains(answer)));
+            Assert.Equal(0, peer.Playback.PlayedSamples);
+
+            peer.Say();
+            await log.WaitAsync(e => e.Type == "session.delegation.created" && e.DelegationId != first);
+            gate.SetResult();
+            Assert.Empty(log.Of("session.output_transcript.delta"));
+            Assert.Equal(0, peer.Playback.PlayedSamples);
+        }
+        finally
+        {
+            await provider.CloseVoiceSessionAsync(id, default);
+        }
+    }
 
     [Fact(Timeout = 30_000)]
     public async Task Voice_over_the_voice_cuts_it_in_full_duplex_and_the_cut_sentence_is_not_reported_as_said()

@@ -29,11 +29,12 @@ internal sealed class PlaybackBuffer
     public long PlayedSamples { get { lock (_lock) return _played; } }
     public TimeSpan Queued => TimeSpan.FromSeconds((double)QueuedSamples / SampleRate);
 
-    public void Enqueue(short[] pcm48k)
+    public void Enqueue(short[] pcm48k, Action? onFirstFrame = null)
     {
         if (pcm48k.Length == 0) return;
         lock (_lock)
         {
+            if (onFirstFrame is not null) _markers.Add((_enqueued + 1, onFirstFrame));
             _chunks.Enqueue(pcm48k);
             _queued += pcm48k.Length;
             _enqueued += pcm48k.Length;
@@ -99,14 +100,36 @@ internal sealed class PlaybackBuffer
         {
             long dropped = _queued;
             if (dropped > 0) _silenceOwed = SilenceFramesAfterClear;
-            _chunks.Clear();
-            _headOffset = 0;
-            _queued = 0;
-            _enqueued = _played; // nothing pending: the next NotifyWhenPlayed runs at once
-            _markers.Clear();
-            _wasEmpty = true;
+            DiscardQueued();
             return dropped;
         }
+    }
+
+    /// <summary>Drop the sole owner's audio only if the transmit clock has never taken a sample from it.</summary>
+    public bool TryDiscardUnstarted(long playedAtStart)
+    {
+        lock (_lock)
+        {
+            if (_played != playedAtStart) return false;
+            DiscardQueued();
+            return true;
+        }
+    }
+
+    private void DiscardQueued()
+    {
+        _chunks.Clear();
+        _headOffset = 0;
+        _queued = 0;
+        _enqueued = _played;
+        _markers.Clear();
+        _wasEmpty = true;
+    }
+
+    public bool HasRecentOutput(TimeSpan tail)
+    {
+        lock (_lock)
+            return _lastTakeTicks != long.MinValue && Environment.TickCount64 - _lastTakeTicks < tail.TotalMilliseconds;
     }
 
     /// <summary>Audio is queued, or a frame left less than <paramref name="tail"/> ago.</summary>

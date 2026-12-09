@@ -14,8 +14,9 @@ internal sealed class FakePeer : IVoicePeer, IDisposable
     private readonly CancellationTokenSource _stop = new();
     private int _disposeCount;
 
-    public FakePeer(TimeSpan? frameInterval = null)
+    public FakePeer(TimeSpan? frameInterval = null, bool manualPlayback = false)
     {
+        if (manualPlayback) return;
         // The playback is consumed fast (1 ms per 20 ms frame) unless a test wants it in real time.
         var interval = frameInterval ?? TimeSpan.FromMilliseconds(1);
         _ = Task.Run(async () =>
@@ -23,10 +24,17 @@ internal sealed class FakePeer : IVoicePeer, IDisposable
             var frame = new short[PlaybackBuffer.FrameSamples];
             while (!_stop.IsCancellationRequested)
             {
-                if (Playback.Take(frame)) Interlocked.Add(ref _framesPlayed, 1);
+                TakeFrame(frame);
                 try { await Task.Delay(interval, _stop.Token); } catch (OperationCanceledException) { }
             }
         });
+    }
+
+    public bool TakeFrame(Span<short> frame)
+    {
+        if (!Playback.Take(frame)) return false;
+        Interlocked.Increment(ref _framesPlayed);
+        return true;
     }
 
     private long _framesPlayed;
