@@ -658,6 +658,7 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
         MessageId = e.MessageId,
         Phase = e.Phase,
         MessageUid = e.MessageUid,
+        ParentToolUseId = e.ParentToolUseId,
         RequestId = e.RequestId,
         Kind = e.Kind,
         Permission = e.Permission,

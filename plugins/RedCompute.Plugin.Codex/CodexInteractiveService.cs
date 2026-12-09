@@ -65,6 +65,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         /// </summary>
         public HashSet<string> StreamedItems { get; } = [];
 
+        public CodexTerminalActivity TerminalActivity { get; } = new();
+
         /// <summary>
         /// Codex includes commentary/final phase on item start/completion but not on text deltas.
         /// Retain it by item id so every live delta carries the same semantic phase as its durable
@@ -1615,7 +1617,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             && IsExplicitFinalAnswer(completedItem);
         if (completedFinalAnswer) session.HasCompletedFinalAnswer = true;
 
-        foreach (var evt in CodexEventMapper.Map(method, @params, session.MessagePhases))
+        var terminalEvents = session.TerminalActivity.Observe(itemMethod, @params);
+        foreach (var evt in CodexEventMapper.Map(method, @params, session.MessagePhases).Concat(terminalEvents))
         {
             if (completedFinalAnswer && evt.Type == "text" && string.IsNullOrWhiteSpace(evt.Content)) continue;
             if (IsFinalOutput(method, @params, evt)) session.HasFinalOutput = true;
@@ -1948,6 +1951,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             MessageId = evt.MessageId,
             Phase = evt.Phase,
             MessageUid = evt.MessageUid,
+            ParentToolUseId = evt.ParentToolUseId,
             AttachmentsJson = evt.Attachments is { Count: > 0 }
                 ? JsonSerializer.Serialize(evt.Attachments)
                 : null,
