@@ -8,7 +8,9 @@ namespace RedCompute.App.Services;
 public sealed partial class CapabilityInvoker
 {
     private const string VoiceHandoff = "__LEAF_DELEGATE__";
-    private static readonly ResponseSchema VoiceDecisionSchema = CreateVoiceDecisionSchema();
+    private const int MaxDeliveryChars = 640;
+    private static readonly ResponseSchema VoiceDecisionSchema = CreateVoiceDecisionSchema(240);
+    private static readonly ResponseSchema VoiceDeliverySchema = CreateVoiceDecisionSchema(MaxDeliveryChars);
 
     private const string CodexVoiceOutput = """
         Your ordinary output goes directly to speech. For a conversational reply, write only the words to say,
@@ -24,12 +26,12 @@ public sealed partial class CapabilityInvoker
         OllamaVoiceCompletion { get; init; } =
             static (model, system, messages, ct) => OllamaVoiceResponder.CompleteAsync(model, system, messages, ct);
 
-    private static ResponseSchema CreateVoiceDecisionSchema()
+    private static ResponseSchema CreateVoiceDecisionSchema(int maxLength)
     {
-        using var json = JsonDocument.Parse("""
+        using var json = JsonDocument.Parse($$$"""
             {"type":"object","additionalProperties":false,"required":["route","text"],"properties":{
               "route":{"type":"string","enum":["speak","delegate"]},
-              "text":{"type":"string","maxLength":240}
+              "text":{"type":"string","maxLength":{{{maxLength}}}}
             }}
             """);
         if (!ResponseSchema.TryParse(json.RootElement, out var schema, out _))
@@ -57,42 +59,62 @@ public sealed partial class CapabilityInvoker
     private sealed class ReusableVoiceConversation(IReusableToolFreeCompletion runtime, VoiceInferenceTarget target,
         CancellationToken sessionToken) : IVoiceConversationModel
     {
-        public async Task<VoiceConversationDecision?> DecideAsync(string system,
+        public Task<VoiceConversationDecision?> DecideAsync(string system,
             IReadOnlyList<VoiceHistoryMessage> messages, CancellationToken ct)
+            => GenerateAsync(system, messages, ct, delivery: false);
+
+        public Task<VoiceConversationDecision?> ComposeDeliveryAsync(string system,
+            IReadOnlyList<VoiceHistoryMessage> messages, CancellationToken ct)
+            => GenerateAsync(system, messages, ct, delivery: true);
+
+        private async Task<VoiceConversationDecision?> GenerateAsync(string system,
+            IReadOnlyList<VoiceHistoryMessage> messages, CancellationToken ct, bool delivery)
         {
-            if (!ValidVoicePrompt(system, messages)) return null;
+            if (!ValidVoicePrompt(system, messages, delivery)) return null;
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct, sessionToken);
             budget.CancelAfter(TimeSpan.FromSeconds(5));
-            var result = await runtime.GenerateAsync(VoiceGenerateRequest(target, system, messages), budget.Token)
+            var result = await runtime.GenerateAsync(VoiceGenerateRequest(target, system, messages, delivery), budget.Token)
                 .ConfigureAwait(false);
             budget.Token.ThrowIfCancellationRequested();
             return result.Success && result.Isolation == SessionIsolation.VerifiedToolFree
-                ? ReadVoiceDecision(target, result.Text) : null;
+                ? ReadVoiceDecision(target, result.Text, delivery) : null;
         }
 
         public ValueTask DisposeAsync() => runtime.DisposeAsync();
     }
 
-    private static bool ValidVoicePrompt(string system, IReadOnlyList<VoiceHistoryMessage> messages)
+    private static bool ValidVoicePrompt(string system, IReadOnlyList<VoiceHistoryMessage> messages, bool delivery)
         => system.Length <= 5_000 && messages.Count is >= 1 and <= 16 && messages[^1].Role == "user"
-            && messages.All(message => message.Role is ("user" or "assistant") && message.Content is { Length: <= 1_500 });
+            && messages.Take(messages.Count - 1).All(message => message.Role is ("user" or "assistant") && message.Content is { Length: <= 1_500 })
+            && messages[^1].Content.Length <= (delivery ? 4_700 : 1_500);
 
     private static SessionGenerateRequest VoiceGenerateRequest(VoiceInferenceTarget target, string system,
-        IReadOnlyList<VoiceHistoryMessage> messages)
+        IReadOnlyList<VoiceHistoryMessage> messages, bool delivery)
     {
         bool plainSpeech = target.Provider == "codex";
-        var outputInstructions = plainSpeech ? CodexVoiceOutput : VoiceDecisionSchema.PromptInstruction();
+        var schema = plainSpeech ? null : delivery ? VoiceDeliverySchema : VoiceDecisionSchema;
+        var outputInstructions = schema?.PromptInstruction() ?? (delivery
+            ? $"Return only the complete spoken reply in one paragraph, up to {MaxDeliveryChars} characters. Use no handoff marker."
+            : CodexVoiceOutput);
         return new(target.Model, system + "\n\n" + outputInstructions,
-            JsonSerializer.Serialize(messages, JsonSerializerOptions.Web), 120, target.Effort,
-            RequireToolFree: true, ResponseSchema: plainSpeech ? null : VoiceDecisionSchema);
+            JsonSerializer.Serialize(messages, JsonSerializerOptions.Web), delivery ? 220 : 120, target.Effort,
+            RequireToolFree: true, ResponseSchema: schema);
     }
 
-    public async Task<VoiceConversationDecision?> DecideVoiceTurnAsync(VoiceCallAuthorization authorization, string system,
+    public Task<VoiceConversationDecision?> DecideVoiceTurnAsync(VoiceCallAuthorization authorization, string system,
         IReadOnlyList<VoiceHistoryMessage> messages, CancellationToken ct)
+        => GenerateVoiceAsync(authorization, system, messages, ct, delivery: false);
+
+    public Task<VoiceConversationDecision?> ComposeVoiceDeliveryAsync(VoiceCallAuthorization authorization, string system,
+        IReadOnlyList<VoiceHistoryMessage> messages, CancellationToken ct)
+        => GenerateVoiceAsync(authorization, system, messages, ct, delivery: true);
+
+    private async Task<VoiceConversationDecision?> GenerateVoiceAsync(VoiceCallAuthorization authorization, string system,
+        IReadOnlyList<VoiceHistoryMessage> messages, CancellationToken ct, bool delivery)
     {
         var grant = _voice?.Authorize(authorization);
         if (grant?.InferenceTarget is not { } target || string.IsNullOrWhiteSpace(target.Model)
-            || !ValidVoicePrompt(system, messages))
+            || !ValidVoicePrompt(system, messages, delivery))
             return null;
 
         using var call = CancellationTokenSource.CreateLinkedTokenSource(ct, grant.SessionToken);
@@ -105,7 +127,7 @@ public sealed partial class CapabilityInvoker
                 var bounded = messages.Select(message => (message.Role, message.Content)).ToArray();
                 var decisionText = await OllamaVoiceCompletion(target.Model, system, bounded, call.Token).ConfigureAwait(false);
                 call.Token.ThrowIfCancellationRequested();
-                return ReadVoiceDecision(target, decisionText);
+                return ReadVoiceDecision(target, decisionText, delivery);
             }
             if (_registry?.Get("ai-session")?.Providers.TryGetValue(target.Provider, out var backend) != true
                 || backend is not ISessionProvider provider
@@ -114,11 +136,11 @@ public sealed partial class CapabilityInvoker
             if (await backend.GetStatusAsync(call.Token).ConfigureAwait(false) != BackendStatus.Running) return null;
             call.Token.ThrowIfCancellationRequested();
             // The same provider contract and schema validation as /ai-session/generate, without a job or transcript write.
-            var request = VoiceGenerateRequest(target, system, messages);
+            var request = VoiceGenerateRequest(target, system, messages, delivery);
             var result = await provider.GenerateAsync(request, call.Token).ConfigureAwait(false);
             call.Token.ThrowIfCancellationRequested();
             return result.Success && result.Isolation == SessionIsolation.VerifiedToolFree
-                ? ReadVoiceDecision(target, result.Text) : null;
+                ? ReadVoiceDecision(target, result.Text, delivery) : null;
         }
         catch (Exception)
         {
@@ -147,12 +169,19 @@ public sealed partial class CapabilityInvoker
             && !text.Contains(VoiceHandoff, StringComparison.OrdinalIgnoreCase) && !text.Any(char.IsControl)
             && !text.Contains('`') && !text.Contains("://", StringComparison.Ordinal);
 
-    private static VoiceConversationDecision? ReadVoiceDecision(VoiceInferenceTarget target, string? raw)
+    private static VoiceConversationDecision? ReadVoiceDecision(VoiceInferenceTarget target, string? raw, bool delivery)
     {
-        if (target.Provider == "codex") return ReadCodexVoiceDecision(raw);
+        if (target.Provider == "codex")
+        {
+            if (!delivery) return ReadCodexVoiceDecision(raw);
+            var spoken = raw?.Trim();
+            return spoken is not null && IsPlainVoiceText(spoken, MaxDeliveryChars) ? new(spoken) : null;
+        }
+
+        var schema = delivery ? VoiceDeliverySchema : VoiceDecisionSchema;
         if (raw is null or { Length: > 1_500 }
             || !ResponseSchema.TryExtractJson(raw, out var json, out _)
-            || VoiceDecisionSchema.Validate(json).Count != 0
+            || schema.Validate(json).Count != 0
             || json.EnumerateObject().Count() != 2)
             return null;
 

@@ -282,7 +282,7 @@ public sealed class VoicePipelineConversationTests
             Assert.Single(log.Of("session.delegation.created"));
             Assert.Empty(log.Of("session.delegation.cancelled"));
             Assert.DoesNotContain("cue_first_tx_frame", stages);
-            Assert.Single(calls.SpokenTexts, text => text == fallbackCue);
+            Assert.DoesNotContain(fallbackCue, calls.SpokenTexts);
             var acknowledgmentEnd = Array.IndexOf(stages, "acknowledgment_playback_complete");
             var answerStart = Array.IndexOf(stages, "speech_first_tx_frame");
             Assert.True(answerStart >= 0);
@@ -356,12 +356,11 @@ public sealed class VoicePipelineConversationTests
     }
 
     [Theory(Timeout = 30_000)]
-    [InlineData("2 ah", "Ah.")]
-    [InlineData("plain", "")]
-    [InlineData("2 ah. Tickets are free.", "")]
-    [InlineData("9 oh", "")]
-    [InlineData(null, "")]
-    public async Task Luna_directs_final_delivery_without_changing_or_duplicating_the_verified_answer(string? direction, string cue)
+    [InlineData("Good timing,", true)]
+    [InlineData("For the regular screenings,", true)]
+    [InlineData("Tickets cost 20 francs.", false)]
+    [InlineData(null, false)]
+    public async Task Luna_composes_delivery_without_changing_or_duplicating_the_verified_answer(string? framing, bool accepted)
     {
         const string first = "Dune: Part Three has a Zürich preview on December 16.";
         const string second = "The regular release starts at Arena Sihlcity on December 17.";
@@ -372,10 +371,10 @@ public sealed class VoicePipelineConversationTests
             Decide = async (messages, ct) =>
             {
                 var input = messages[^1].Content;
-                if (!input.StartsWith("1. ", StringComparison.Ordinal)) return new(null);
+                if (!input.StartsWith("Speech projection:", StringComparison.Ordinal)) return new(null);
                 deliveryInput.TrySetResult(input);
-                if (direction is null) await Task.Delay(Timeout.Infinite, ct);
-                return new(direction);
+                if (framing is null) await Task.Delay(Timeout.Infinite, ct);
+                return new($"{first} {framing} {second}");
             },
         };
         var peer = new FakePeer(manualPlayback: true);
@@ -393,13 +392,39 @@ public sealed class VoicePipelineConversationTests
             var markdown = first + " [Preview source](https://example.org/preview)\n\n"
                 + second + " [Release source](https://example.org/release)";
             await provider.SendDelegationUpdateAsync(id, owner, Update("result", "commentary", markdown), default);
-            Assert.Equal($"1. {first}\n2. {second}", await deliveryInput.Task.WaitAsync(TimeSpan.FromSeconds(3)));
-            var ending = cue.Length == 0 ? second : $"{cue} {second}";
+            var input = await deliveryInput.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Contains(markdown, input);
+            Assert.Contains($"Speech projection: {first} {second}", input);
+            var ending = accepted ? $"{framing} {second}" : second;
             await DrainItemAsync(peer, log, ending);
             var captions = log.Of("session.output_transcript.delta");
             Assert.Equal(new[] { first, ending }, captions.Select(item => item.Delta!.Trim()).ToArray());
             Assert.Single(captions, item => item.TranscriptFinal);
             Assert.Single(captions.Select(item => item.SpeechId).Distinct());
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task Unsupported_full_day_recap_and_its_challenge_are_both_delegated()
+    {
+        var calls = new FakeCalls
+        {
+            SttDefaultText = "Cool. So what have you done today?",
+            Decide = (_, _) => Task.FromResult<VoiceConversationDecision?>(new("Pretty much, I don't have a day outside our conversations.")),
+        };
+        using var peer = new FakePeer();
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, Enable);
+        try
+        {
+            peer.Say();
+            var first = await log.WaitForType("session.delegation.created");
+            calls.SttDefaultText = "And that's it, nothing more the entire day.";
+            peer.Say();
+            await log.WaitAsync(evt => evt.Type == "session.delegation.created" && evt.DelegationId != first.DelegationId);
+            Assert.Equal(2, log.Of("session.input_transcript.delta").Length);
+            Assert.Empty(calls.SpokenTexts);
         }
         finally { await provider.CloseVoiceSessionAsync(id, default); }
     }
@@ -659,7 +684,12 @@ public sealed class VoicePipelineConversationTests
     [InlineData("No, I meant next Tuesday.", true)]
     public async Task Barge_in_preserves_work_until_an_exact_control_utterance(string spokenControl, bool redelegate)
     {
-        var calls = new FakeCalls { SttDefaultText = "Please check Tuesday.", TtsDurationMs = 1500 };
+        var calls = new FakeCalls
+        {
+            SttDefaultText = "Please check Tuesday.",
+            TtsDurationMs = 1500,
+            Decide = (_, _) => Task.FromResult<VoiceConversationDecision?>(new(null) { Acknowledgment = "I’ll check Tuesday." }),
+        };
         var peer = new FakePeer(manualPlayback: true);
         var log = new EventLog();
         var (provider, id) = await OpenAsync(calls, peer, log, options =>

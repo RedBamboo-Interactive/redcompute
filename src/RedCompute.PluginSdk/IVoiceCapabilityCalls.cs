@@ -105,6 +105,10 @@ public interface IVoiceConversationModel : IAsyncDisposable
 {
     Task<VoiceConversationDecision?> DecideAsync(string system, IReadOnlyList<VoiceHistoryMessage> messages,
         CancellationToken ct);
+
+    Task<VoiceConversationDecision?> ComposeDeliveryAsync(string system, IReadOnlyList<VoiceHistoryMessage> messages,
+        CancellationToken ct)
+        => DecideAsync(system, messages, ct);
 }
 
 public interface IVoiceCapabilityCalls
@@ -123,4 +127,9 @@ public interface IVoiceCapabilityCalls
     Task<VoiceConversationDecision?> DecideVoiceTurnAsync(VoiceCallAuthorization authorization, string system,
         IReadOnlyList<VoiceHistoryMessage> messages, CancellationToken ct)
         => Task.FromResult<VoiceConversationDecision?>(null);
+
+    /// <summary>Render a verified written answer through the same authorized tool-free model.</summary>
+    Task<VoiceConversationDecision?> ComposeVoiceDeliveryAsync(VoiceCallAuthorization authorization, string system,
+        IReadOnlyList<VoiceHistoryMessage> messages, CancellationToken ct)
+        => DecideVoiceTurnAsync(authorization, system, messages, ct);
 }

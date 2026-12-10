@@ -44,8 +44,6 @@ internal sealed record VoicePipelineSettings
     public bool FullDuplex { get; init; }
     public int BargeInMs { get; init; } = 200;
     public int HalfDuplexTailMs { get; init; } = 400;
-    public int WaitPhraseDelayMs { get; init; } = 6_000;
-    public string WaitPhrase { get; init; } = Text.Phrases.Wait;
     /// <summary>How long Nova may stay silent before the provider says so. The coordinator closes a session idle for 60 s.</summary>
     public int NovaTimeoutMs { get; init; } = 45_000;
     public int MaxDelegationsPerMinute { get; init; } = 6;
@@ -90,8 +88,6 @@ internal sealed record VoicePipelineSettings
             FullDuplex = Bool(extra, "fullDuplex", d.FullDuplex),
             BargeInMs = Int(extra, "bargeInMs", d.BargeInMs, 40, 2000),
             HalfDuplexTailMs = Int(extra, "halfDuplexTailMs", d.HalfDuplexTailMs, 0, 3000),
-            WaitPhraseDelayMs = Int(extra, "waitPhraseDelayMs", d.WaitPhraseDelayMs, 0, 60_000),
-            WaitPhrase = Str(extra, "waitPhrase", d.WaitPhrase),
             NovaTimeoutMs = Int(extra, "novaTimeoutMs", d.NovaTimeoutMs, 1000, 600_000),
             MaxDelegationsPerMinute = Int(extra, "maxDelegationsPerMinute", d.MaxDelegationsPerMinute, 1, 60),
             MaxSessions = Int(extra, "maxSessions", d.MaxSessions, 1, 16),

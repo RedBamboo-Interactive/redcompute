@@ -99,8 +99,8 @@ public sealed class VoicePipelineProviderTests
         Assert.False(browserCaptions[0].TryGetProperty("caption_final", out _));
         Assert.True(browserCaptions[1].GetProperty("caption_final").GetBoolean());
         Assert.NotEqual(browserCaptions[1].GetProperty("caption_id").GetString(), browserCaptions[2].GetProperty("caption_id").GetString());
-        // The warm-up is audio-only. The first reply uses two TTS calls and one caption group.
-        Assert.Equal([Phrases.Wait, first, second, "Autre commentaire.", "Troisième."], calls.SpokenTexts);
+        // The first reply uses two TTS calls and one caption group.
+        Assert.Equal([first, second, "Autre commentaire.", "Troisième."], calls.SpokenTexts);
         Assert.All(calls.TtsCalls, c =>
         {
             Assert.Equal("tts-test", c.ProviderName);
@@ -178,33 +178,34 @@ public sealed class VoicePipelineProviderTests
     // ---- what is said ----
 
     [Fact(Timeout = 30_000)]
-    public async Task The_waiting_phrase_is_audio_only_and_never_transcribed()
+    public async Task Waiting_is_visual_only_even_with_a_legacy_configured_phrase()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
-        var (provider, id) = await OpenAsync(calls, peer, log, c => { c["waitPhraseDelayMs"] = 150; c["novaTimeoutMs"] = 60_000; });
+        var (provider, id) = await OpenAsync(calls, peer, log, c => { c["waitPhraseDelayMs"] = 150; c["waitPhrase"] = "Legacy filler."; c["novaTimeoutMs"] = 1_000; });
         peer.Say();
         await log.WaitForType("session.delegation.created");
 
-        Assert.True(await UntilAsync(() => peer.FramesPlayed >= 10), "the waiting phrase was played");
-        await Task.Delay(300);
+        var notice = await log.WaitForType("session.notice");
+        Assert.Equal("taking_longer", notice.ErrorCode);
+        Assert.Equal(0, peer.FramesPlayed);
         Assert.Empty(log.Of("session.output_transcript.delta"));
-        Assert.Equal(Phrases.Wait, calls.SpokenTexts[0]); // synthesized when the session opened, not when it was needed
-        Assert.Single(calls.TtsCalls);
+        Assert.Empty(calls.TtsCalls);
         await provider.CloseVoiceSessionAsync(id, default);
     }
 
     [Fact(Timeout = 30_000)]
-    public async Task A_commentary_before_the_delay_means_the_waiting_phrase_is_never_played()
+    public async Task A_reply_before_the_timeout_produces_only_its_own_speech()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
-        var (provider, id) = await OpenAsync(calls, peer, log, c => c["waitPhraseDelayMs"] = 400);
+        var (provider, id) = await OpenAsync(calls, peer, log, c => c["novaTimeoutMs"] = 1_000);
         peer.Say();
         var d = (await log.WaitForType("session.delegation.created")).DelegationId!;
         await provider.SendDelegationUpdateAsync(id, d, Update("c1", "commentary", "Voici la réponse complète."), default);
 
         await log.WaitAsync(e => e.Type == "session.output_transcript.delta");
-        await Task.Delay(700); // past the delay
-        Assert.InRange(calls.TtsCalls.Count, 1, 2);                   // the warm-up and the reply, nothing else
+        await Task.Delay(1_050); // past the visual timeout
+        Assert.Empty(log.Of("session.notice"));
+        Assert.Single(calls.TtsCalls);
         Assert.InRange(peer.FramesPlayed, 1, 14);                      // one 200 ms sentence, not two
         await provider.CloseVoiceSessionAsync(id, default);
     }
@@ -216,11 +217,17 @@ public sealed class VoicePipelineProviderTests
     {
         var calls = new FakeCalls { TtsDurationMs = 300 };
         const string answer = "Short answer.";
+        calls.Decide = (_, _) => Task.FromResult<VoiceConversationDecision?>(new(null) { Acknowledgment = "I’ll check what you asked." });
         calls.TtsBody = inv => new MemoryStream(FakeCalls.ToneWav(
             (string)inv.Parameters["text"]! == answer ? 100 : 300, PlaybackBuffer.SampleRate));
         using var peer = new FakePeer(manualPlayback: true);
         var log = new EventLog();
-        var (provider, id) = await OpenAsync(calls, peer, log, c => c["waitPhraseDelayMs"] = 100);
+        var (provider, id) = await OpenAsync(calls, peer, log, c =>
+        {
+            c["conversationEnabled"] = true;
+            c["conversationProvider"] = "codex";
+            c["conversationModel"] = "test-fast";
+        });
         using var releaseFrame = new ManualResetEventSlim();
         Task<bool>? firstFrame = null;
         try
@@ -259,9 +266,9 @@ public sealed class VoicePipelineProviderTests
             }
 
             Assert.True(await UntilAsync(() => peer.Playback.QueuedSamples == 5 * frame.Length - 1));
-            Assert.Empty(log.Of("session.output_transcript.delta"));
+            Assert.DoesNotContain(log.Of("session.output_transcript.delta"), part => part.TranscriptReason is null);
             for (int i = 0; i < 5; i++) Assert.True(peer.TakeFrame(frame));
-            var caption = await log.WaitForType("session.output_transcript.delta");
+            var caption = await log.WaitAsync(e => e.Type == "session.output_transcript.delta" && e.TranscriptReason is null);
             Assert.Equal(answer + " ", caption.Delta);
             Assert.Equal(d, caption.DelegationId);
             Assert.True(await UntilAsync(() => provider.MetricsOf(id)!.StaleUpdatesIgnored == 1));
@@ -301,7 +308,7 @@ public sealed class VoicePipelineProviderTests
     }
 
     [Fact(Timeout = 30_000)]
-    public async Task Too_many_delegations_a_minute_are_refused_with_a_spoken_phrase()
+    public async Task Too_many_delegations_a_minute_are_refused_with_a_visual_notice()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
         var (provider, id) = await OpenAsync(calls, peer, log, c => c["maxDelegationsPerMinute"] = 2);
@@ -311,7 +318,8 @@ public sealed class VoicePipelineProviderTests
         await log.WaitAsync(e => e.Type == "session.delegation.created" && e != log.Of("session.delegation.created")[0]);
         peer.Say();
 
-        Assert.True(await UntilAsync(() => calls.SpokenTexts.Contains(Phrases.RateLimited)), "the third turn is answered by the fixed phrase");
+        Assert.Equal("rate_limited", (await log.WaitForType("session.notice")).ErrorCode);
+        Assert.Empty(calls.TtsCalls);
         Assert.Equal(2, log.Of("session.delegation.created").Length);
         Assert.Equal(1, provider.MetricsOf(id)!.RateLimited);
         Assert.Equal(2, calls.SttCalls.Count); // the refused turn was not even transcribed
@@ -319,7 +327,7 @@ public sealed class VoicePipelineProviderTests
     }
 
     [Fact(Timeout = 30_000)]
-    public async Task Failed_and_thinking_say_a_fixed_french_phrase_whatever_their_content()
+    public async Task Failed_and_thinking_do_not_synthesize_dialogue()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
         var (provider, id) = await OpenAsync(calls, peer, log);
@@ -327,13 +335,11 @@ public sealed class VoicePipelineProviderTests
         var d = (await log.WaitForType("session.delegation.created")).DelegationId!;
 
         await provider.SendDelegationUpdateAsync(id, d, Update("t1", "thinking", "Looking at the repository (dynamic English)"), default);
-        Assert.True(await UntilAsync(() => calls.SpokenTexts.Contains(Phrases.Thinking)));
-        Assert.Empty(log.Of("session.output_transcript.delta")); // thinking is audio only
         await provider.SendDelegationUpdateAsync(id, d, Update("f1", "failed", "NullReferenceException at line 12"), default);
-        await log.WaitAsync(e => e.Type == "session.output_transcript.delta" && e.Delta!.Contains("détail"));
-
-        Assert.DoesNotContain(calls.SpokenTexts, t => t.Contains("NullReference") || t.Contains("Looking"));
-        Assert.Equal(Phrases.Failed, string.Concat(log.Of("session.output_transcript.delta").Select(e => e.Delta)).Trim());
+        var notice = await log.WaitForType("session.notice");
+        Assert.Equal("work_failed", notice.ErrorCode);
+        Assert.Empty(calls.TtsCalls);
+        Assert.Empty(log.Of("session.output_transcript.delta"));
         await provider.CloseVoiceSessionAsync(id, default);
     }
 
@@ -348,12 +354,11 @@ public sealed class VoicePipelineProviderTests
             "Voici le résultat :\n\n```csharp\nvar secret = Foo();\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nVoir https://example.org/x pour la suite 🎉"), default);
         await log.WaitAsync(e => e.Type == "session.output_transcript.delta" && e.Delta!.Contains("suite"));
 
-        var said = string.Join(" ", calls.SpokenTexts.Skip(1));
+        var said = string.Join(" ", calls.SpokenTexts);
         Assert.DoesNotContain("secret", said);
         Assert.DoesNotContain("example.org", said);
         Assert.DoesNotContain("🎉", said);
-        Assert.Contains(Phrases.CodeInChat, said);
-        Assert.Contains(Phrases.TableInChat, said);
+
         await provider.CloseVoiceSessionAsync(id, default);
     }
 
@@ -371,20 +376,56 @@ public sealed class VoicePipelineProviderTests
     }
 
     [Fact(Timeout = 30_000)]
-    public async Task A_silent_nova_gets_a_fixed_phrase_and_a_late_reply_is_still_read()
+    public async Task Slow_work_gets_a_visual_status_and_the_late_reply_is_spoken()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
-        var (provider, id) = await OpenAsync(calls, peer, log, c => { c["waitPhraseDelayMs"] = 100; c["novaTimeoutMs"] = 400; });
+        var (provider, id) = await OpenAsync(calls, peer, log, c => c["novaTimeoutMs"] = 1_000);
         peer.Say();
         var d = (await log.WaitForType("session.delegation.created")).DelegationId!;
 
-        await log.WaitAsync(e => e.Type == "session.output_transcript.delta" && e.Delta!.Contains("chat"));
-        Assert.Equal(Phrases.NovaSilent, string.Concat(log.Of("session.output_transcript.delta").Select(e => e.Delta)).Trim());
+        Assert.Equal("taking_longer", (await log.WaitForType("session.notice")).ErrorCode);
+        Assert.Empty(calls.TtsCalls);
         Assert.DoesNotContain("session.closed", log.Types); // the session stays open
 
         await provider.SendDelegationUpdateAsync(id, d, Update("late", "commentary", "Finalement voici la réponse."), default);
         await log.WaitAsync(e => e.Type == "session.output_transcript.delta" && e.Delta!.Contains("Finalement"));
         await provider.CloseVoiceSessionAsync(id, default);
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task Continuous_speech_gets_replaceable_browser_text_before_one_endpoint_commit()
+    {
+        var calls = new FakeCalls { SttDefaultText = "What have you done" };
+        using var peer = new FakePeer();
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, c => c["sttProvider"] = "stt-local");
+        JsonElement[] Events(string type) => peer.Sent.Select(json => JsonSerializer.Deserialize<JsonElement>(json))
+            .Where(evt => evt.GetProperty("type").GetString() == type).ToArray();
+        try
+        {
+            peer.Voice(1_400);
+            Assert.True(await UntilAsync(() => calls.SttCalls.Count > 0));
+            peer.Voice(800);
+            Assert.True(await UntilAsync(() => Events("session.input_transcript.preview").Length == 1));
+            Assert.Empty(log.Of("session.input_transcript.delta"));
+            Assert.Empty(log.Of("session.input_transcript.preview"));
+            Assert.Empty(Events("session.input_transcript.committed"));
+            calls.SttDefaultText = "What have you done today?";
+            // The long voiced interval exercises the provisional path without a phrase pause.
+            peer.Voice(700);
+            Assert.True(await UntilAsync(() => calls.SttCalls.Count >= 2));
+            peer.Voice(300);
+            var before = Events("session.input_transcript.preview");
+            Assert.True(before.Length >= 1);
+            peer.Silence(500);
+            var delegated = await log.WaitForType("session.delegation.created");
+            var committed = Assert.Single(Events("session.input_transcript.committed"));
+            Assert.Equal(delegated.UtteranceId, committed.GetProperty("utterance_id").GetString());
+            Assert.All(before, evt => Assert.Equal(delegated.UtteranceId, evt.GetProperty("utterance_id").GetString()));
+            Assert.Equal("What have you done today?", Assert.Single(log.Of("session.input_transcript.delta")).Delta);
+            Assert.Single(log.Of("session.delegation.created"));
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
     }
 
     // ---- barge-in and half-duplex ----
@@ -563,12 +604,13 @@ public sealed class VoicePipelineProviderTests
     }
 
     [Fact(Timeout = 30_000)]
-    public async Task A_transient_stt_failure_is_told_to_the_user_and_the_next_turn_works()
+    public async Task A_transient_stt_failure_is_visible_and_the_next_turn_works()
     {
         var calls = new FakeCalls { SttError = "backend_error" }; var peer = new FakePeer(); var log = new EventLog();
         var (provider, id) = await OpenAsync(calls, peer, log);
         peer.Say();
-        Assert.True(await UntilAsync(() => calls.SpokenTexts.Contains("Je n'ai pas réussi à t'entendre.")));
+        Assert.Equal("stt_failed", (await log.WaitForType("session.notice")).ErrorCode);
+        Assert.Empty(calls.TtsCalls);
         Assert.DoesNotContain("error", log.Types);
 
         calls.SttError = null;
@@ -674,7 +716,10 @@ public sealed class VoicePipelineProviderTests
 
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
         var (provider, id) = await OpenAsync(calls, peer, log, voice: "tts-test/Ryan");
-        await UntilAsync(() => calls.TtsCalls.Count == 1);
+        peer.Say();
+        var d = (await log.WaitForType("session.delegation.created")).DelegationId!;
+        await provider.SendDelegationUpdateAsync(id, d, Update("voice", "commentary", "The selected voice."), default);
+        await log.WaitForType("session.output_transcript.delta");
         Assert.Equal("tts-test", calls.TtsCalls[0].ProviderName);
         Assert.Equal("Ryan", calls.TtsCalls[0].Parameters["voice"]);
         await provider.CloseVoiceSessionAsync(id, default);

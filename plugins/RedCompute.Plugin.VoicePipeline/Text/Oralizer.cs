@@ -18,14 +18,7 @@ internal sealed record OralizerOptions
     public int MinSentenceChars { get; init; } = 24;
 }
 
-/// <summary>
-/// Turns a reply of Nova (the final text of the chat: Markdown, tables, code, links, a cut at 1,500 characters) into
-/// sentences to say, without rewriting anything. Code and tables become a short mention, links and long inline code a
-/// word, emojis are removed, the text is cut into sentences (versions, times, abbreviations and file names are not
-/// boundaries), a short fragment is merged and a long sentence is cut at its last comma, and the reading stops at the
-/// end of a sentence with a pointer to the chat. The rule, tested: the words said are included in the words received,
-/// plus the fixed lexicon of <see cref="Phrases"/>.
-/// </summary>
+/// <summary>Projects speakable prose from a canonical Markdown answer without adding words.</summary>
 internal static class Oralizer
 {
     private static readonly MarkdownPipeline Pipeline = new MarkdownPipelineBuilder()
@@ -43,18 +36,14 @@ internal static class Oralizer
         "M", "Mme", "Mlle", "Mr", "Me", "Dr", "Pr", "St", "Ste", "cf", "vs", "fig", "art", "p", "pp", "n", "no", "tel", "réf", "ref", "av", "apr",
     };
 
-    public static IReadOnlyList<string> Oralize(string? markdown, OralizerOptions? options = null, VoicePhrasing? phrasing = null)
+    public static IReadOnlyList<string> Oralize(string? markdown, OralizerOptions? options = null)
     {
         options ??= new();
-        phrasing ??= VoicePhrasing.French;
         if (string.IsNullOrWhiteSpace(markdown)) return [];
-        bool truncated = TruncationMarker.IsMatch(markdown);
         var text = TruncationMarker.Replace(markdown, "").TrimEnd();
 
         var units = new List<string>();
-        bool code = false, table = false;
-        void Mention(ref bool seen, string phrase) { if (!seen) { seen = true; units.Add(phrase); } }
-        Walk(Markdown.Parse(text, Pipeline), units, ref code, ref table, Mention, phrasing);
+        Walk(Markdown.Parse(text, Pipeline), units);
 
         var sentences = new List<string>();
         foreach (var unit in units) sentences.AddRange(Segment(unit, options));
@@ -70,46 +59,37 @@ internal static class Oralizer
             chars += sentence.Length;
             taken++;
         }
-        bool cut = taken < sentences.Count;
-        if (spoken.Count == 0) return [phrasing.RepliedInChat];
-        if (cut || truncated) spoken.Add(phrasing.SeeChat);
         return spoken;
     }
 
-    private delegate void MentionFn(ref bool seen, string phrase);
-
-    private static void Walk(ContainerBlock container, List<string> units, ref bool code, ref bool table, MentionFn mention, VoicePhrasing phrasing)
+    private static void Walk(ContainerBlock container, List<string> units)
     {
         foreach (var block in container)
         {
             switch (block)
             {
-                case Table:
-                    mention(ref table, phrasing.TableInChat);
-                    break;
-                case CodeBlock: // fenced or indented
-                    mention(ref code, phrasing.CodeInChat);
+                case Table or CodeBlock:
                     break;
                 case HtmlBlock or ThematicBreakBlock or LinkReferenceDefinitionGroup or LinkReferenceDefinition:
                     break;
                 case HeadingBlock heading:
-                    AddUnit(units, heading.Inline, phrasing);
+                    AddUnit(units, heading.Inline);
                     break;
                 case LeafBlock leaf:
-                    AddUnit(units, leaf.Inline, phrasing);
+                    AddUnit(units, leaf.Inline);
                     break;
                 case ContainerBlock inner:
-                    Walk(inner, units, ref code, ref table, mention, phrasing);
+                    Walk(inner, units);
                     break;
             }
         }
     }
 
-    private static void AddUnit(List<string> units, ContainerInline? inline, VoicePhrasing phrasing)
+    private static void AddUnit(List<string> units, ContainerInline? inline)
     {
         if (inline is null) return;
-        var citation = FindCitationTail(inline, phrasing);
-        var text = Clean(RenderInline(inline, phrasing, citation));
+        var citation = FindCitationTail(inline);
+        var text = Clean(RenderInline(inline, citation));
         if (citation is not null) text = text.TrimEnd(' ', '(', '[');
         if (text.Length == 0) return;
         char last = text[^1];
@@ -120,7 +100,7 @@ internal static class Oralizer
 
     // A paragraph can end with one or more source links after a complete sentence.
     // Keep an anchor's label when it supplies words in the sentence itself.
-    private static Inline? FindCitationTail(ContainerInline container, VoicePhrasing phrasing)
+    private static Inline? FindCitationTail(ContainerInline container)
     {
         Inline? citation = null;
         for (var child = container.LastChild; child is not null; child = child.PreviousSibling)
@@ -149,14 +129,14 @@ internal static class Oralizer
 
         if (citation is null) return null;
         // The punctuation can be inside an emphasis node or in a separate literal.
-        var prefix = Clean(RenderInline(container, phrasing, citation)).TrimEnd(' ', '(', '[');
+        var prefix = Clean(RenderInline(container, citation)).TrimEnd(' ', '(', '[');
         if (prefix.TrimEnd(':').TrimEnd().ToLowerInvariant() is "source" or "sources" or "references" or "références")
             return container.FirstChild;
         var sentence = prefix.TrimEnd(' ', ')', ']', '»', '"', '”');
         return sentence.Length == 0 || sentence[^1] is '.' or '!' or '?' or '…' ? citation : null;
     }
 
-    private static string RenderInline(ContainerInline? container, VoicePhrasing phrasing, Inline? stop = null)
+    private static string RenderInline(ContainerInline? container, Inline? stop = null)
     {
         if (container is null) return "";
         var sb = new StringBuilder();
@@ -168,16 +148,14 @@ internal static class Oralizer
                     sb.Append(literal.Content.ToString());
                     break;
                 case CodeInline inlineCode:
-                    sb.Append(inlineCode.Content.Length <= 30 && !inlineCode.Content.Contains('\n')
-                        ? inlineCode.Content : phrasing.InlineCode);
+                    if (inlineCode.Content.Length <= 30 && !inlineCode.Content.Contains('\n')) sb.Append(inlineCode.Content);
                     break;
                 case AutolinkInline:
                     break;
                 case LinkInline link:
                 {
-                    var label = Clean(RenderInline(link, phrasing));
-                    if (link.IsImage) sb.Append(label.Length > 0 ? label : phrasing.Image);
-                    else if (!link.IsAutoLink && label.Length > 0) sb.Append(label);
+                    var label = Clean(RenderInline(link));
+                    if (!link.IsImage && !link.IsAutoLink && label.Length > 0) sb.Append(label);
                     break;
                 }
                 case LineBreakInline:
@@ -189,7 +167,7 @@ internal static class Oralizer
                     sb.Append(entity.Transcoded.ToString());
                     break;
                 case ContainerInline nested: // emphasis, task list items and the like
-                    sb.Append(RenderInline(nested, phrasing));
+                    sb.Append(RenderInline(nested));
                     break;
             }
         }

@@ -54,6 +54,26 @@ internal sealed class SpeechCapabilities
         return new(end, work, previous);
     }
 
+    public Task<SttOutcome>? StartPreview(TurnDetector detector, CancellationToken ct)
+    {
+        if (_settings.SttProvider != "stt-local" || ct.IsCancellationRequested || !_recognizer.Wait(0)) return null;
+        var pcm = detector.CopySpeechSlice(0, detector.CapturedSamples);
+        return Task.Run(() => TranscribeAcquiredAsync(pcm, Math.Min(2000, _settings.SttTimeoutMs), ct));
+    }
+
+    public static string PreviewText(SttPrefix prefix)
+    {
+        var ordered = new Stack<SttPrefix>();
+        for (var part = prefix; part is not null; part = part.Previous) ordered.Push(part);
+        var segments = new List<(string? Text, double NoSpeechProb)>();
+        foreach (var part in ordered)
+        {
+            if (!part.Recognition.IsCompletedSuccessfully || !HasSpeech(part.Recognition.Result)) break;
+            segments.AddRange(part.Recognition.Result.Segments!);
+        }
+        return GhostFilter.Filter(segments).Text;
+    }
+
     public async Task<SttOutcome> TranscribeAsync(short[] pcm16k, SttPrefix? prefix, CancellationToken ct)
     {
         if (prefix is not null && prefix.EndSample <= pcm16k.Length)

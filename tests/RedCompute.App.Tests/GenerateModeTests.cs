@@ -103,6 +103,29 @@ public sealed class GenerateModeTests
         Assert.Equal(3, fixture.GenerateCalls);
     }
 
+    [Fact]
+    public async Task Voice_delivery_accepts_more_than_a_routing_reply_and_remains_tool_free()
+    {
+        var provider = CreateProvider(SessionCapabilities.Generate | SessionCapabilities.ToolFreeGenerate);
+        var fixture = (GenerateProvider)(object)provider;
+        fixture.Isolation = SessionIsolation.VerifiedToolFree;
+        string spoken = string.Concat(Enumerable.Repeat("The date remains provisional. ", 12)).Trim();
+        fixture.Text = JsonSerializer.Serialize(new { route = "speak", text = spoken });
+        var invoker = new CapabilityInvoker(null!, (_, _) => { }, "",
+            (_, _, _) => throw new InvalidOperationException("Voice delivery must stay ephemeral"), registry: Register(provider));
+        using var lifetime = new CancellationTokenSource();
+        var authorization = new SessionCallAuthorization("call");
+        invoker.AttachVoiceAuthority(new VoiceInferenceAuthority(authorization, new("call", null!, lifetime.Token,
+            new("test", "pinned-model", "low"))));
+        VoiceHistoryMessage[] messages = [new("user", new string('a', 2_000))];
+
+        Assert.Null(await invoker.DecideVoiceTurnAsync(authorization, "Route.", messages, default));
+        var delivery = await invoker.ComposeVoiceDeliveryAsync(authorization, "Render the result.", messages, default);
+        Assert.Equal(spoken, delivery?.Speech);
+        Assert.True(fixture.LastRequest!.RequireToolFree);
+        Assert.Equal(220, fixture.LastRequest.MaxTokens);
+    }
+
     private sealed class VoiceInferenceAuthority(VoiceCallAuthorization issued, VoiceCallGrant grant) : IVoiceCallAuthority
     {
         public VoiceCallGrant Grant { get; set; } = grant;

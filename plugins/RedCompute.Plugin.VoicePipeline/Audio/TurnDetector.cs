@@ -33,6 +33,8 @@ internal sealed class TurnDetector
     public bool InSpeech => _inSpeech;
     public bool LastFrameVoiced { get; private set; }
     public int ConsecutiveVoicedMs => _consecutiveVoiced * FrameMs;
+    public int VoicedMs => _voicedFrames * FrameMs;
+    public int CapturedSamples => _turn.Count * FrameSamples;
     public int Discarded { get; private set; }
     public long FrameIndex => _frameIndex;
 

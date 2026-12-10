@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using RedCompute.Plugin.VoicePipeline.Text;
 using Xunit;
 
@@ -73,13 +74,13 @@ public sealed class OralizerTests
     {
         yield return G(0, "J'ai mis à jour le plugin en v0.3 : la build passe et les 42 tests sont verts.", "Tu peux relancer RedCompute quand tu veux.");
         yield return G(1, "Voici ce que j'ai trouvé.", "Le fichier config.json est lu au démarrage.", "La clé sttProvider doit être nommée exactement.", "Sans elle, la session échoue.", "Dis-moi si tu veux que je corrige.");
-        yield return G(2, "Le résultat. Il y a un extrait de code dans le chat.", "Ce code crée l'objet puis l'affiche.");
-        yield return G(3, "Il y a un tableau dans le chat.", "Le TTS est donc le poste le plus long.");
+        yield return G(2, "Le résultat. Ce code crée l'objet puis l'affiche.");
+        yield return G(3, "Le TTS est donc le poste le plus long.");
         yield return G(4, "Rendez-vous à 13 h 30 pour la revue.", "La note et le dépôt sont dans le chat.");
         yield return G(5, "C'est prêt Merci d'avoir attendu !", "Le correctif est dans VoicePipelineProvider.cs (voir la PR).");
         yield return G(6, "Bilan. Chromium : OK. Firefox : reporté.", "Téléphone : plus tard. À retenir : loopback strict.");
         yield return G(7, "Il faut installer M. Dupont, Dr Martin, etc.", "Ensuite, on teste la version 3.2. Puis on livre.");
-        yield return G(8, "Je n'ai pas pu lancer un extrait de code : le chemin n'existe pas.");
+        yield return G(8, "Je n'ai pas pu lancer : le chemin n'existe pas.");
         yield return G(9, "Une réponse très longue qui continue encore et encore, avec beaucoup de mots, de virgules, et de propositions,",
             "afin de dépasser la longueur maximale d'une phrase pour vérifier que la coupe se fait à une virgule ou à un espace plutôt qu'au milieu d'un mot, ce qui serait désagréable à entendre.");
         yield return G(10, "Oui.");
@@ -99,7 +100,7 @@ public sealed class OralizerTests
             "You can see Dune: Part Three in Zürich on Wednesday, December 16.",
             "Blue Cinema Abaton has an English-language preview at 7 p.m., with German and French subtitles.",
             "The regular release starts Thursday, December 17, including at Arena Sihlcity.",
-        ], Oralizer.Oralize(answer, phrasing: VoicePhrasing.ForLanguage("en")));
+        ], Oralizer.Oralize(answer));
     }
 
     [Theory]
@@ -107,7 +108,7 @@ public sealed class OralizerTests
     [InlineData("[Blue Cinema](https://example.org) lists the preview.\n\nSources: [The listing](https://example.org)")]
     [InlineData("[Blue Cinema](https://example.org) lists the preview. [Listing](https://example.org) · [Cinema](https://example.org)")]
     public void A_prose_link_keeps_its_words_while_separate_sources_are_omitted(string markdown)
-        => Assert.Equal(["Blue Cinema lists the preview."], Oralizer.Oralize(markdown, phrasing: VoicePhrasing.ForLanguage("en")));
+        => Assert.Equal(["Blue Cinema lists the preview."], Oralizer.Oralize(markdown));
 
     [Fact]
     public void Dune_call_omits_four_sources_when_the_last_sentence_ends_in_bold()
@@ -125,7 +126,7 @@ public sealed class OralizerTests
             "There’s also an IMAX preview at 7:30 p.m. that same night at Abaton, with the same audio and subtitles.",
             "Both previews are two days before Zürich’s regular release on Thursday, December 17.",
             "On opening day, Abaton lists English-language IMAX screenings at 5:00 and 8:30 p.m.",
-        ], Oralizer.Oralize(answer, phrasing: VoicePhrasing.ForLanguage("en")));
+        ], Oralizer.Oralize(answer));
     }
 
     [Theory]
@@ -133,7 +134,7 @@ public sealed class OralizerTests
     [InlineData("The preview starts at *7 p.m.* [Listings](https://example.org) · [Tickets](https://example.org).", "The preview starts at 7 p.m.")]
     [InlineData("The venue is **called** [Blue Cinema](https://example.org).", "The venue is called Blue Cinema.")]
     public void Citations_after_formatted_prose_are_dropped_and_prose_anchors_are_preserved(string markdown, string expected)
-        => Assert.Equal([expected], Oralizer.Oralize(markdown, phrasing: VoicePhrasing.ForLanguage("en")));
+        => Assert.Equal([expected], Oralizer.Oralize(markdown));
 
     private static object[] G(int corpusIndex, params string[] expected) => [Corpus[corpusIndex], expected];
 
@@ -148,52 +149,39 @@ public sealed class OralizerTests
         foreach (var reply in Corpus.Concat(Negations))
         {
             var spoken = string.Join(" ", Oralizer.Oralize(reply));
-            // The sentences the oralizer adds whole are taken out; what remains is Nova's own words.
-            foreach (var fixedSentence in Phrases.FixedSentences) spoken = spoken.Replace(fixedSentence, " ");
-            var received = Phrases.Words(reply).ToList();
+            var received = Words(reply).ToList();
             int at = 0;
-            foreach (var word in Phrases.Words(spoken))
+            foreach (var word in Words(spoken))
             {
                 int found = received.FindIndex(at, w => w == word);
-                if (found >= 0) { at = found + 1; continue; }
-                // Not found in order: only the mentions that replace a link, an image or long code may be new words.
-                Assert.True(Phrases.Lexicon.Contains(word),
-                    $"{word} is not, in order, a word of the reply (nor a word of the three mentions). Reply: {reply} Spoken: {spoken}");
+                Assert.True(found >= 0, $"{word} is not an ordered word of the reply. Reply: {reply} Spoken: {spoken}");
+                at = found + 1;
             }
         }
     }
 
-    [Fact]
-    public void The_fixed_lexicon_holds_no_word_that_changes_a_meaning()
-    {
-        Assert.DoesNotContain("pas", Phrases.Lexicon);
-        Assert.DoesNotContain("n", Phrases.Lexicon);
-        Assert.DoesNotContain("ne", Phrases.Lexicon);
-        Assert.DoesNotContain("non", Phrases.Lexicon);
-        Assert.DoesNotContain("jamais", Phrases.Lexicon);
-    }
+    private static IEnumerable<string> Words(string text)
+        => Regex.Matches(text, @"[\p{L}\p{N}]+").Select(match => match.Value.ToLowerInvariant());
 
     [Fact]
     public void A_negation_is_kept_in_every_reply_that_has_one()
     {
-        foreach (var reply in Corpus.Concat(Negations).Where(r => Phrases.Words(r).Contains("pas")))
+        foreach (var reply in Corpus.Concat(Negations).Where(r => Words(r).Contains("pas")))
         {
             var said = string.Join(" ", Oralizer.Oralize(reply));
-            Assert.Equal(Phrases.Words(reply).Count(w => w == "pas"), Phrases.Words(said).Count(w => w == "pas"));
+            Assert.Equal(Words(reply).Count(w => w == "pas"), Words(said).Count(w => w == "pas"));
         }
     }
 
     [Fact]
-    public void Code_and_tables_get_a_short_mention_and_source_urls_are_omitted()
+    public void Code_tables_and_source_urls_are_omitted()
     {
         var spoken = string.Join(" ", Oralizer.Oralize(Corpus[2]));
         Assert.DoesNotContain("Console", spoken);
         Assert.DoesNotContain("```", spoken);
-        Assert.Contains(Phrases.CodeInChat, spoken);
 
         spoken = string.Join(" ", Oralizer.Oralize(Corpus[3]));
         Assert.DoesNotContain("|", spoken);
-        Assert.Contains(Phrases.TableInChat, spoken);
 
         spoken = string.Join(" ", Oralizer.Oralize(Corpus[4]));
         Assert.DoesNotContain("http", spoken);
@@ -246,47 +234,35 @@ public sealed class OralizerTests
     {
         var spoken = Oralizer.Oralize(Corpus[9]);
         Assert.True(spoken.Count >= 2);
-        Assert.All(spoken.Where(s => s != Phrases.SeeChat), s => Assert.True(s.Length <= 205, s));
-        var rebuilt = string.Join(" ", spoken.Where(s => s != Phrases.SeeChat));
+        Assert.All(spoken, s => Assert.True(s.Length <= 205, s));
+        var rebuilt = string.Join(" ", spoken);
         // No word is split: every word of the reading is a whole word of the reply.
-        var words = Phrases.Words(Corpus[9]).ToHashSet();
-        Assert.All(Phrases.Words(rebuilt), w => Assert.Contains(w, words));
+        var words = Words(Corpus[9]).ToHashSet();
+        Assert.All(Words(rebuilt), w => Assert.Contains(w, words));
     }
 
     [Fact]
-    public void The_reading_stops_at_the_end_of_a_sentence_and_points_to_the_chat()
+    public void The_reading_stops_at_the_end_of_a_sentence()
     {
         var long1 = string.Join(" ", Enumerable.Range(1, 40).Select(i => $"Voici la phrase numéro {i} de cette réponse."));
         var spoken = Oralizer.Oralize(long1);
-        Assert.Equal(Phrases.SeeChat, spoken[^1]);
-        Assert.All(spoken.Take(spoken.Count - 1), s => Assert.EndsWith(".", s));
-        Assert.True(spoken.Take(spoken.Count - 1).Sum(s => s.Length) <= 520 + 60);
+        Assert.All(spoken, s => Assert.EndsWith(".", s));
+        Assert.True(spoken.Sum(s => s.Length) <= 520 + 60);
     }
 
     [Fact]
-    public void Nova_s_truncation_marker_becomes_a_french_pointer_to_the_chat()
+    public void Nova_s_truncation_marker_is_silent()
     {
         var spoken = Oralizer.Oralize("Voici le début de la réponse qui a été coupée en plein mo\n[The full answer remains available in chat.]");
-        Assert.Equal(Phrases.SeeChat, spoken[^1]);
         Assert.DoesNotContain(spoken, s => s.Contains("remains") || s.Contains("full answer"));
     }
 
     [Fact]
-    public void Nothing_to_read_gives_a_pointer_not_silence_and_empty_gives_nothing()
+    public void Empty_and_non_prose_answers_are_silent()
     {
-        Assert.Equal([Phrases.RepliedInChat], Oralizer.Oralize("🎉✅"));
+        Assert.Empty(Oralizer.Oralize("🎉✅"));
         Assert.Empty(Oralizer.Oralize("   "));
         Assert.Empty(Oralizer.Oralize(null));
-    }
-
-    [Fact]
-    public void Failed_and_thinking_have_a_fixed_french_phrase_that_ignores_the_content()
-    {
-        Assert.Equal(Phrases.Failed, Phrases.ForKind("failed"));
-        Assert.Equal(Phrases.Thinking, Phrases.ForKind("thinking"));
-        Assert.Null(Phrases.ForKind("commentary"));
-        // The content of a failure (English, sometimes dynamic) is never said: nothing of it is in the phrase.
-        Assert.DoesNotContain("exception", Phrases.Failed, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
