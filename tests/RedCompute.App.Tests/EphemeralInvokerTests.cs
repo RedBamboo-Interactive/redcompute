@@ -25,6 +25,27 @@ public sealed class EphemeralInvokerTests
     private const string TranscriptCanary = "CANARY-TRANSCRIPT-5e0a77c1-never-persist";
     private const string BackendErrorCanary = "CANARY-BACKENDERR-91ac3f42-never-persist";
 
+    [Theory]
+    [InlineData("Hello, I can hear you.", "Hello, I can hear you.")]
+    [InlineData("  Salut, je vous entends.  ", "Salut, je vous entends.")]
+    [InlineData("__LEAF_DELEGATE__", null)]
+    public void Codex_voice_uses_plain_speech_or_the_exact_handoff(string raw, string? speech)
+    {
+        var result = CapabilityInvoker.ReadCodexVoiceDecision(raw);
+        Assert.NotNull(result);
+        Assert.Equal(speech, result.Speech);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("{\"route\":\"speak\",\"text\":\"hello\"}")]
+    [InlineData("__LEAF_DELEGATE__ Hang on.")]
+    [InlineData("Look at https://example.test")]
+    public void Codex_voice_rejects_invalid_or_mixed_output(string raw)
+    {
+        Assert.Null(CapabilityInvoker.ReadCodexVoiceDecision(raw));
+    }
+
     // ---- who may call -------------------------------------------------------------------------------------
 
     [Fact]

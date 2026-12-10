@@ -163,6 +163,54 @@ public sealed class VoicePipelineConversationTests
         }
     }
 
+    [Theory(Timeout = 30_000)]
+    [InlineData("same", "First thought.", 1)]
+    [InlineData("continued", "First thought. First thought.", 2)]
+    [InlineData("retry", "The complete thought.", 2)]
+    public async Task Local_recognition_starts_before_commit_and_finalizes_once(string test, string expected, int expectedRequests)
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new FakeCalls();
+        calls.BeforeStt = async (_, ct) =>
+        {
+            if (calls.SttCalls.Count == 1)
+            {
+                started.TrySetResult();
+                await release.Task.WaitAsync(ct);
+            }
+        };
+        calls.SttText = _ => test == "retry"
+            ? calls.SttCalls.Count == 1 ? "" : "The complete thought."
+            : "First thought.";
+        var peer = new FakePeer();
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, options =>
+        {
+            options["sttProvider"] = "stt-local";
+            options["silenceMs"] = 700;
+        });
+        try
+        {
+            peer.Voice(500);
+            peer.Silence(300);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Empty(log.Of("session.input_transcript.delta"));
+            Assert.Empty(log.Of("session.delegation.created"));
+
+            release.SetResult();
+            if (test == "continued") peer.Voice(600);
+            peer.Silence(820);
+
+            var delegated = await log.WaitForType("session.delegation.created");
+            var transcript = Assert.Single(log.Of("session.input_transcript.delta"));
+            Assert.Equal(expected, transcript.Delta);
+            Assert.Equal(transcript.UtteranceId, delegated.UtteranceId);
+            Assert.Equal(expectedRequests, calls.SttCalls.Count);
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
     private sealed class WarmFixture : IVoiceConversationModel
     {
         public int Turns { get; private set; }

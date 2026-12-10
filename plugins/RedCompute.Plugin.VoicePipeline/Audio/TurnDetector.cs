@@ -36,6 +36,22 @@ internal sealed class TurnDetector
     public int Discarded { get; private set; }
     public long FrameIndex => _frameIndex;
 
+    // The same cut used by the final turn after enough quiet frames have arrived.
+    private int TailFrames => Math.Max(1, PreRollMs / FrameMs);
+    public int QuietPrefixSamples => _inSpeech && _voicedFrames * FrameMs >= MinSpeechMs && _silenceFrames >= TailFrames
+        ? (_turn.Count - _silenceFrames + TailFrames) * FrameSamples
+        : 0;
+
+    public short[] CopySpeechSlice(int firstSample, int endSample)
+    {
+        var pcm = new short[endSample - firstSample];
+        int firstFrame = firstSample / FrameSamples;
+        int endFrame = endSample / FrameSamples;
+        for (int frame = firstFrame; frame < endFrame; frame++)
+            _turn[frame].CopyTo(pcm, (frame - firstFrame) * FrameSamples);
+        return pcm;
+    }
+
     public static double Dbfs(ReadOnlySpan<short> frame)
     {
         if (frame.Length == 0) return -180;
@@ -88,7 +104,7 @@ internal sealed class TurnDetector
         if (_silenceFrames * FrameMs < SilenceMs && _turn.Count * FrameMs < MaxTurnMs) return null;
 
         int voicedMs = _voicedFrames * FrameMs;
-        int trailing = Math.Max(0, _silenceFrames - Math.Max(1, PreRollMs / FrameMs)); // keep a little tail
+        int trailing = Math.Max(0, _silenceFrames - TailFrames); // keep a little tail
         var frames = trailing > 0 ? _turn.GetRange(0, _turn.Count - trailing) : _turn;
         DetectedTurn? result = null;
         if (voicedMs >= MinSpeechMs)

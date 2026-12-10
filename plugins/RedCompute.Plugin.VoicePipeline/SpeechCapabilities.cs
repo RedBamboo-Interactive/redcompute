@@ -1,5 +1,6 @@
 using System.Text.Json;
 using RedCompute.Plugin.VoicePipeline.Audio;
+using RedCompute.Plugin.VoicePipeline.Text;
 using RedCompute.PluginSdk;
 
 namespace RedCompute.Plugin.VoicePipeline;
@@ -9,6 +10,9 @@ internal sealed record SttOutcome(IReadOnlyList<(string? Text, double NoSpeechPr
 {
     public bool Ok => ErrorCode is null;
 }
+
+/// <summary>One non-overlapping phrase already submitted for recognition during the open microphone turn.</summary>
+internal sealed record SttPrefix(int EndSample, Task<SttOutcome> Recognition, SttPrefix? Previous);
 
 /// <summary>
 /// The pipeline's side of <see cref="IVoiceCapabilityCalls"/>, for one voice session: speech to text and text to
@@ -21,6 +25,7 @@ internal sealed class SpeechCapabilities
     private readonly VoiceCallAuthorization _authorization;
     private readonly VoicePipelineSettings _settings;
     private readonly string _ttsProvider;
+    private readonly SemaphoreSlim _recognizer = new(1);
     public string InitialVoice { get; }
 
     public SpeechCapabilities(IVoiceCapabilityCalls calls, VoiceCallAuthorization authorization,
@@ -33,7 +38,70 @@ internal sealed class SpeechCapabilities
         InitialVoice = voice;
     }
 
-    public async Task<SttOutcome> TranscribeAsync(short[] pcm16k, CancellationToken ct)
+    public SttPrefix? StartQuietPrefix(TurnDetector detector, SttPrefix? previous, CancellationToken ct)
+    {
+        // Only the configured local faster-whisper gets partial microphone turns.
+        if (_settings.SttProvider != "stt-local" || ct.IsCancellationRequested) return null;
+        int start = previous?.EndSample ?? 0;
+        int end = detector.QuietPrefixSamples;
+        int minimum = Math.Max(300, _settings.MinSpeechMs) * TurnDetector.SampleRate / 1000;
+        if (end - start < minimum || (previous is not null &&
+            (!previous.Recognition.IsCompletedSuccessfully || !HasSpeech(previous.Recognition.Result)))) return null;
+        if (!_recognizer.Wait(0)) return null;
+
+        var pcm = detector.CopySpeechSlice(start, end);
+        var work = Task.Run(() => TranscribeAcquiredAsync(pcm, Math.Min(2500, _settings.SttTimeoutMs), ct));
+        return new(end, work, previous);
+    }
+
+    public async Task<SttOutcome> TranscribeAsync(short[] pcm16k, SttPrefix? prefix, CancellationToken ct)
+    {
+        if (prefix is not null && prefix.EndSample <= pcm16k.Length)
+        {
+            var ordered = new Stack<SttPrefix>();
+            for (var item = prefix; item is not null; item = item.Previous) ordered.Push(item);
+            var segments = new List<(string? Text, double NoSpeechProb)>();
+            bool usable = true;
+            foreach (var item in ordered)
+            {
+                var result = await item.Recognition.WaitAsync(ct).ConfigureAwait(false);
+                if (!HasSpeech(result))
+                {
+                    usable = false;
+                    break;
+                }
+                segments.AddRange(result.Segments!);
+            }
+            if (usable && prefix.EndSample == pcm16k.Length) return new(segments, null);
+            if (usable)
+            {
+                var tail = await TranscribeWholeAsync(pcm16k[prefix.EndSample..], ct).ConfigureAwait(false);
+                if (HasSpeech(tail))
+                {
+                    segments.AddRange(tail.Segments!);
+                    return new(segments, null);
+                }
+            }
+        }
+        return await TranscribeWholeAsync(pcm16k, ct).ConfigureAwait(false);
+    }
+
+    private static bool HasSpeech(SttOutcome outcome)
+        => outcome is { Ok: true, Segments: { } segments } && GhostFilter.Filter(segments).Text.Length != 0;
+
+    private async Task<SttOutcome> TranscribeWholeAsync(short[] pcm16k, CancellationToken ct)
+    {
+        await _recognizer.WaitAsync(ct).ConfigureAwait(false);
+        return await TranscribeAcquiredAsync(pcm16k, _settings.SttTimeoutMs, ct).ConfigureAwait(false);
+    }
+
+    private async Task<SttOutcome> TranscribeAcquiredAsync(short[] pcm16k, int timeoutMs, CancellationToken ct)
+    {
+        try { return await InvokeTranscriptionAsync(pcm16k, timeoutMs, ct).ConfigureAwait(false); }
+        finally { _recognizer.Release(); }
+    }
+
+    private async Task<SttOutcome> InvokeTranscriptionAsync(short[] pcm16k, int timeoutMs, CancellationToken ct)
     {
         var wav = Wav.Encode(pcm16k, TurnDetector.SampleRate);
         var invocation = new EphemeralInvocation
@@ -52,7 +120,7 @@ internal sealed class SpeechCapabilities
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(_settings.SttTimeoutMs);
+            timeout.CancelAfter(timeoutMs);
             result = await _calls.InvokeEphemeralAsync(invocation, timeout.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return new(null, "stt_timeout"); }

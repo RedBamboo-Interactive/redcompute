@@ -111,7 +111,8 @@ internal sealed class PipelineSession
     private DateTimeOffset _lastVoiced;
     private int _delegations, _interrupts, _stale, _sentences, _speechFailures, _sttFailures, _rateLimited;
 
-    private sealed record TurnJob(string UtteranceId, DetectedTurn Turn, long StartMs, long EndMs, DateTimeOffset LastVoicedAt);
+    private sealed record TurnJob(string UtteranceId, DetectedTurn Turn, long StartMs, long EndMs,
+        DateTimeOffset LastVoicedAt, SttPrefix? Prefix);
 
     private sealed record OutgoingEvent(VoiceProviderEvent Event, string? CaptionId, bool CaptionFinal, string? Reason);
 
@@ -319,6 +320,8 @@ internal sealed class PipelineSession
     private async Task RxLoopAsync()
     {
         bool gated = false;
+        SttPrefix? prefix = null;
+        string? utterance = null;
         await foreach (var frame in _rx.Reader.ReadAllAsync(_life.Token))
         {
             _audioFrames++;
@@ -333,7 +336,13 @@ internal sealed class PipelineSession
                         || _peer.Playback.HasRecentOutput(TimeSpan.FromMilliseconds(_settings.HalfDuplexTailMs));
                 if (output)
                 {
-                    if (!gated) { _detector.Reset(); gated = true; }
+                    if (!gated)
+                    {
+                        _detector.Reset();
+                        prefix = null;
+                        utterance = null;
+                        gated = true;
+                    }
                     continue;
                 }
                 gated = false;
@@ -355,14 +364,30 @@ internal sealed class PipelineSession
                 && _detector.ConsecutiveVoicedMs >= _settings.BargeInMs
                 && Interlocked.CompareExchange(ref _bargeInLatch, 1, 0) == 0)
                 Interrupt("barge_in");
-            if (turn is null) continue;
+            if (turn is null)
+            {
+                if (!_detector.InSpeech)
+                {
+                    prefix = null;
+                    utterance = null;
+                }
+                else if (_speech.StartQuietPrefix(_detector, prefix, _life.Token) is { } next)
+                {
+                    prefix = next;
+                    utterance ??= $"utt_{Guid.NewGuid():N}";
+                    Mark("stt_prefix_start", utterance);
+                }
+                continue;
+            }
             long endMs = _audioFrames * TurnDetector.FrameMs;
             long startMs = Math.Max(0, endMs - _settings.SilenceMs - turn.DurationMs);
-            string utteranceId = $"utt_{Guid.NewGuid():N}";
+            string utteranceId = utterance ?? $"utt_{Guid.NewGuid():N}";
             long committedAtMs = _clock.ElapsedMilliseconds;
             Mark("last_voiced_frame", utteranceId, atMs: _lastVoicedMs);
-            _turns.Writer.TryWrite(new TurnJob(utteranceId, turn, startMs, startMs + turn.DurationMs, _lastVoiced));
+            _turns.Writer.TryWrite(new TurnJob(utteranceId, turn, startMs, startMs + turn.DurationMs, _lastVoiced, prefix));
             Mark("turn_detected", utteranceId, atMs: committedAtMs);
+            prefix = null;
+            utterance = null;
         }
     }
 
@@ -454,7 +479,7 @@ internal sealed class PipelineSession
         }
 
         Mark("stt_start", job.UtteranceId);
-        var stt = await _speech.TranscribeAsync(job.Turn.Pcm, _life.Token).ConfigureAwait(false);
+        var stt = await _speech.TranscribeAsync(job.Turn.Pcm, job.Prefix, _life.Token).ConfigureAwait(false);
         Mark("stt_done", job.UtteranceId);
         if (!stt.Ok) { await NoteFailureAsync("stt", stt.ErrorCode!).ConfigureAwait(false); return; }
         _sttFailStreak = 0;
