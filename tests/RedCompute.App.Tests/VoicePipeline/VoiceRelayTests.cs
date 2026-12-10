@@ -154,17 +154,44 @@ public sealed class VoiceRelayTests
     {
         using var document = JsonDocument.Parse("""
             {"iceServers":[{"urls":["stun:stun.cloudflare.com:3478"]},
-            {"urls":["turn:turn.cloudflare.com:3478?transport=udp","turns:turn.cloudflare.com:443?transport=tcp",
-            "turn:turn.cloudflare.com:80?transport=tcp","turn:127.0.0.1:3478?transport=udp"],
+            {"urls":["turn:turn.cloudflare.com:3478?transport=udp","turn:turn.cloudflare.com:3478?transport=tcp",
+            "turns:turn.cloudflare.com:5349?transport=tcp","turn:turn.cloudflare.com:443?transport=udp",
+            "turn:turn.cloudflare.com:80?transport=tcp","turns:turn.cloudflare.com:443?transport=tcp",
+            "turn:foreign.invalid:3478?transport=udp","turn:turn.cloudflare.com:80?transport=udp",
+            "turn:turn.cloudflare.com:3478?transport=udp"],
             "username":"temporary-user","credential":"temporary-password"}]}
             """);
-        Assert.Equal([CloudflareTurn.Udp, CloudflareTurn.Tls], CloudflareTurn.Parse(document.RootElement, true, "vault").Urls);
+        Assert.Equal([
+            CloudflareTurn.Udp,
+            "turn:turn.cloudflare.com:3478?transport=tcp",
+            "turns:turn.cloudflare.com:5349?transport=tcp",
+            "turn:turn.cloudflare.com:443?transport=udp",
+            "turn:turn.cloudflare.com:80?transport=tcp",
+            CloudflareTurn.Tls,
+        ], CloudflareTurn.Parse(document.RootElement, true, "vault").Urls);
         Assert.Equal([CloudflareTurn.Udp], CloudflareTurn.Parse(document.RootElement, false, "vault").Urls);
         Assert.Throws<InvalidOperationException>(() => CloudflareTurn.Parse(document.RootElement, true, "temporary-password"));
         using var malformed = JsonDocument.Parse("""
             {"iceServers":[{"urls":["turn:turn.cloudflare.com:3478?transport=udp"],"username":"user","credential":"bad\u0000key"}]}
             """);
         Assert.Throws<InvalidOperationException>(() => CloudflareTurn.Parse(malformed.RootElement, false, "vault"));
+    }
+
+    [Fact]
+    public void Cloudflare_browser_accepts_an_alternate_alone_but_requires_an_approved_turn_url()
+    {
+        const string alternate = "turn:turn.cloudflare.com:443?transport=udp";
+        using var approved = Response(alternate);
+        Assert.Equal([alternate], CloudflareTurn.Parse(approved.RootElement, true, "vault").Urls);
+        Assert.Throws<InvalidOperationException>(() => CloudflareTurn.Parse(approved.RootElement, false, "vault"));
+
+        using var foreign = Response("turns:turn.cloudflare.com.foreign.invalid:443?transport=tcp");
+        Assert.Throws<InvalidOperationException>(() => CloudflareTurn.Parse(foreign.RootElement, true, "vault"));
+
+        static JsonDocument Response(string url) => JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            iceServers = new[] { new { urls = new[] { url }, username = "temporary-user", credential = "temporary-password" } },
+        }));
     }
 
     [Fact]

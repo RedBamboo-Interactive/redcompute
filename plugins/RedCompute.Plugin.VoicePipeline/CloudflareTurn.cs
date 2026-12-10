@@ -56,11 +56,14 @@ internal static class CloudflareTurn
                 || !server.TryGetProperty("urls", out var urls) || urls.ValueKind != JsonValueKind.Array)
                 throw InvalidCredentials();
             var allowed = urls.EnumerateArray().Where(value => value.ValueKind == JsonValueKind.String)
-                .Select(value => value.GetString()).Where(url => url == Udp || (browser && url == Tls))
+                .Select(value => value.GetString()).Where(url => url == Udp || (browser && url is
+                    Tls or "turn:turn.cloudflare.com:443?transport=udp"
+                    or "turn:turn.cloudflare.com:3478?transport=tcp"
+                    or "turn:turn.cloudflare.com:80?transport=tcp"
+                    or "turns:turn.cloudflare.com:5349?transport=tcp"))
                 .Select(url => url!).Distinct(StringComparer.Ordinal).ToArray();
             if (allowed.Length == 0) continue;
-            if (selected is not null || !allowed.Contains(Udp) || (browser && !allowed.Contains(Tls)))
-                throw InvalidCredentials();
+            if (selected is not null) throw InvalidCredentials();
             selected = new(allowed, ReadCredential(server, "username", secret), ReadCredential(server, "credential", secret));
         }
         return selected ?? throw InvalidCredentials();
