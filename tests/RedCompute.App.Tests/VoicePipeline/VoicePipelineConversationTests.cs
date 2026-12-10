@@ -100,6 +100,69 @@ public sealed class VoicePipelineConversationTests
         Assert.True(warm.Disposed);
     }
 
+    [Theory(Timeout = 30_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Direct_reply_plays_before_the_tts_tail_arrives(bool closeEarly)
+    {
+        const string direct = "Hello, good to hear you.";
+        var releaseTail = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tailWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new FakeCalls
+        {
+            Decide = (_, _) => Task.FromResult<VoiceConversationDecision?>(new(direct)),
+            TtsBody = invocation => (string)invocation.Parameters["text"]! == direct
+                ? new DelayedTtsTail(FakeCalls.ToneWav(700, 24000), releaseTail.Task, tailWaiting) : null,
+        };
+        var peer = new FakePeer(manualPlayback: true);
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, Enable);
+        try
+        {
+            peer.Say();
+            await tailWaiting.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.True(await UntilAsync(() => peer.Playback.QueuedSamples >= PlaybackBuffer.FrameSamples, 750));
+            peer.TakeFrame(new short[PlaybackBuffer.FrameSamples]);
+            Assert.True(peer.Playback.PlayedSamples > 0);
+            Assert.Empty(log.Of("session.output_transcript.delta"));
+            Assert.Empty(log.Of("session.delegation.created"));
+
+            if (closeEarly)
+            {
+                int cancelled = Volatile.Read(ref calls.TtsCancelled);
+                await provider.CloseVoiceSessionAsync(id, default);
+                Assert.True(await UntilAsync(() => Volatile.Read(ref calls.TtsCancelled) > cancelled));
+                Assert.Empty(log.Of("session.output_transcript.delta"));
+                Assert.Empty(log.Of("session.delegation.created"));
+                return;
+            }
+
+            releaseTail.SetResult();
+            await DrainItemAsync(peer, log, direct);
+            var input = Assert.Single(log.Of("session.input_transcript.delta"));
+            var caption = Assert.Single(log.Of("session.output_transcript.delta"));
+            Assert.Equal(input.UtteranceId, caption.UtteranceId);
+            Assert.Empty(log.Of("session.delegation.created"));
+            Assert.Single(calls.SpokenTexts, text => text == direct);
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    private sealed class DelayedTtsTail(byte[] body, Task release, TaskCompletionSource waiting) : MemoryStream(body)
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            const int prefixBytes = 4_096;
+            if (Position >= prefixBytes)
+            {
+                waiting.TrySetResult();
+                await release.WaitAsync(cancellationToken);
+                return await base.ReadAsync(buffer, cancellationToken);
+            }
+            return await base.ReadAsync(buffer[..Math.Min(buffer.Length, prefixBytes - (int)Position)], cancellationToken);
+        }
+    }
+
     private sealed class WarmFixture : IVoiceConversationModel
     {
         public int Turns { get; private set; }

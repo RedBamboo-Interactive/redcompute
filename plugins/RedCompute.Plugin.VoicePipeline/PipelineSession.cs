@@ -547,6 +547,7 @@ internal sealed class PipelineSession
             _routing = routing;
             voice = _nextVoice;
         }
+        CancellationTokenSource? firstSentenceLife = null;
         try
         {
             Mark("model_start", job.UtteranceId);
@@ -555,14 +556,14 @@ internal sealed class PipelineSession
             Mark(sentences is null ? "model_delegate" : "model_speak", job.UtteranceId);
             if (sentences is null) return false;
 
-            // Verify the first short clip before committing a direct transcript or releasing audio.
+            // Admit a direct reply only after its verified text produces playable audio.
+            // The queue takes ownership of the same stream after admission.
+            firstSentenceLife = CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
+            var audio = StartSentence(sentences[0], voice, null, firstSentenceLife.Token,
+                () => Mark("direct_first_tts_audio", job.UtteranceId), directFirstSentence: true);
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(routing.Token);
             budget.CancelAfter(TimeSpan.FromSeconds(3));
-            var firstAudio = await SynthesizeAsync(sentences[0], voice, budget.Token,
-                maxSamples: 12 * PlaybackBuffer.SampleRate,
-                onFirstAudio: () => Mark("direct_first_tts_audio", job.UtteranceId))
-                .WaitAsync(budget.Token).ConfigureAwait(false);
-            if (firstAudio is null)
+            if (!await audio.WaitToReadAsync(budget.Token).ConfigureAwait(false))
             {
                 Mark("direct_audio_fallback", job.UtteranceId);
                 return false;
@@ -573,8 +574,9 @@ internal sealed class PipelineSession
                 routing.Token.ThrowIfCancellationRequested();
                 if (_turns.Reader.Count != 0 || _detector.InSpeech) return false;
                 EmitUser(job, text);
-                EnqueueSpeech(ItemKind.Spoken, sentences, delta: true, Task.FromResult<short[]?>(firstAudio),
-                    utteranceId: job.UtteranceId, voice: voice);
+                EnqueueSpeech(ItemKind.Spoken, sentences, delta: true, precomputed: null,
+                    utteranceId: job.UtteranceId, voice: voice, firstSentence: (audio, firstSentenceLife));
+                firstSentenceLife = null;
             }
             return true;
         }
@@ -589,6 +591,11 @@ internal sealed class PipelineSession
         }
         finally
         {
+            if (firstSentenceLife is not null)
+            {
+                CancelQuietly(firstSentenceLife);
+                firstSentenceLife.Dispose();
+            }
             lock (_state) _routing = null;
         }
     }
@@ -769,11 +776,20 @@ internal sealed class PipelineSession
 
     private void EnqueueSpeech(ItemKind kind, IReadOnlyList<string> sentences, bool delta, Task<short[]?>? precomputed,
         Delegation? delegation = null, bool prepare = false, string? utteranceId = null, string? updateId = null,
-        bool isAnswer = false, string? voice = null)
+        bool isAnswer = false, string? voice = null,
+        (ChannelReader<short[]> Audio, CancellationTokenSource Life)? firstSentence = null)
     {
         lock (_state)
         {
-            if (IsClosing || sentences.Count == 0 || (delegation is not null && !OwnsDelegation(delegation))) return;
+            if (IsClosing || sentences.Count == 0 || (delegation is not null && !OwnsDelegation(delegation)))
+            {
+                if (firstSentence is { } unused)
+                {
+                    CancelQuietly(unused.Life);
+                    unused.Life.Dispose();
+                }
+                return;
+            }
             var item = new SpeechItem
             {
                 Kind = kind, Sentences = sentences, Delta = delta, Precomputed = precomputed,
@@ -783,7 +799,8 @@ internal sealed class PipelineSession
                 UtteranceId = utteranceId ?? delegation?.UtteranceId,
                 UpdateId = updateId,
                 IsAnswer = isAnswer,
-                Epoch = _epoch, Cts = CancellationTokenSource.CreateLinkedTokenSource(_life.Token),
+                Epoch = _epoch, Cts = firstSentence?.Life ?? CancellationTokenSource.CreateLinkedTokenSource(_life.Token),
+                Prepared = firstSentence?.Audio,
             };
             if (prepare) item.Prepared = PrepareFirstSentence(item);
             if (kind == ItemKind.Filler) _fillers.Add(item);
@@ -795,6 +812,7 @@ internal sealed class PipelineSession
             }
             Interlocked.Decrement(ref _queuedItems);
             _fillers.Remove(item);
+            CancelQuietly(item.Cts);
             item.Cts.Dispose();
         }
     }
@@ -815,6 +833,7 @@ internal sealed class PipelineSession
                 if (DeferForUser(item))
                 {
                     _fillers.Remove(item);
+                    CancelQuietly(item.Cts);
                     item.Cts.Dispose();
                     continue;
                 }
@@ -955,7 +974,7 @@ internal sealed class PipelineSession
                 speechId: item.CaptionId, delegationId: item.DelegationId));
 
     private ChannelReader<short[]> StartSentence(string text, string voice, Task<short[]?>? precomputed, CancellationToken ct,
-        Action? onFirstAudio = null)
+        Action? onFirstAudio = null, bool directFirstSentence = false)
     {
         var channel = Channel.CreateUnbounded<short[]>(new() { SingleWriter = true });
         _ = Task.Run(async () =>
@@ -969,10 +988,16 @@ internal sealed class PipelineSession
                 }
                 else
                 {
-                    await using var stream = await _speech.OpenSpeechAsync(text, voice, ct).ConfigureAwait(false);
+                    using var budget = directFirstSentence ? CancellationTokenSource.CreateLinkedTokenSource(ct) : null;
+                    budget?.CancelAfter(TimeSpan.FromSeconds(3));
+                    var synthesisToken = budget?.Token ?? ct;
+                    int remaining = directFirstSentence ? 12 * PlaybackBuffer.SampleRate : int.MaxValue;
+                    await using var stream = await _speech.OpenSpeechAsync(text, voice, synthesisToken).ConfigureAwait(false);
                     if (!stream.Success) throw new TtsFailure(stream.ErrorCode!);
-                    await foreach (var chunk in TtsAudioReader.ReadAsync(stream.Body, stream.ContentType, ct).ConfigureAwait(false))
+                    await foreach (var chunk in TtsAudioReader.ReadAsync(stream.Body, stream.ContentType, synthesisToken).ConfigureAwait(false))
                     {
+                        if (chunk.Length > remaining) throw new TtsFailure("tts_audio_too_long");
+                        remaining -= chunk.Length;
                         onFirstAudio?.Invoke();
                         onFirstAudio = null;
                         channel.Writer.TryWrite(chunk);
@@ -980,23 +1005,22 @@ internal sealed class PipelineSession
                 }
                 channel.Writer.TryComplete();
             }
+            catch (OperationCanceledException) when (directFirstSentence && !ct.IsCancellationRequested)
+            {
+                channel.Writer.TryComplete(new TtsFailure("tts_timeout"));
+            }
             catch (Exception ex) { channel.Writer.TryComplete(ex); }
         }, CancellationToken.None);
         return channel.Reader;
     }
 
-    private async Task<short[]?> SynthesizeAsync(string text, string voice, CancellationToken ct,
-        int maxSamples = int.MaxValue, Action? onFirstAudio = null)
+    private async Task<short[]?> SynthesizeAsync(string text, string voice, CancellationToken ct)
     {
         await using var stream = await _speech.OpenSpeechAsync(text, voice, ct).ConfigureAwait(false);
         if (!stream.Success) return null;
         var all = new List<short>();
         await foreach (var chunk in TtsAudioReader.ReadAsync(stream.Body, stream.ContentType, ct).ConfigureAwait(false))
-        {
-            if (chunk.Length > maxSamples - all.Count) return null;
-            if (all.Count == 0) onFirstAudio?.Invoke();
             all.AddRange(chunk);
-        }
         return all.Count == 0 ? null : all.ToArray();
     }
 
