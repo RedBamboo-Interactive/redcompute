@@ -916,6 +916,7 @@ public sealed partial class RedLeafSessionReader : ISessionRollbackTranscript
                 MessageId = Str(d, "message_id"),
                 Phase = Str(d, "phase"),
                 MessageUid = Str(d, "message_uid"),
+                TurnId = Str(d, "turn_id"),
                 ParentToolUseId = Str(d, "parent_tool_use_id"),
                 TurnOrigin = MapTurnOrigin(d),
                 Epoch = Str(d, "epoch"),

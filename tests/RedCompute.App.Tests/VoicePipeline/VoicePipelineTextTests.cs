@@ -52,7 +52,7 @@ public sealed class OralizerTests
         "Voici ce que j'ai trouvé :\n\n1. Le fichier `config.json` est lu au démarrage.\n2. La clé `sttProvider` doit être nommée exactement.\n3. Sans elle, la session échoue.\n\nDis-moi si tu veux que je corrige.",
         "Le résultat :\n\n```csharp\nvar x = new Foo();\nConsole.WriteLine(x);\n```\n\nCe code crée l'objet puis l'affiche.",
         "| Étape | Durée |\n|---|---|\n| STT | 0,4 s |\n| TTS | 1,2 s |\n\nLe TTS est donc le poste le plus long.",
-        "Rendez-vous à 13 h 30 pour la revue. La note est ici : https://example.org/docs/note-v0.6.md?x=1&y=2 et le dépôt aussi.",
+        "Rendez-vous à 13 h 30 pour la revue. La note et le dépôt sont dans le chat. https://example.org/docs/note-v0.6.md?x=1&y=2",
         "C'est prêt ✅ 🎉 Merci d'avoir attendu ! Le correctif est dans `VoicePipelineProvider.cs` (voir [la PR](https://example.org/pr/12)).",
         "# Bilan\n\n- Chromium : OK\n- Firefox : reporté\n- Téléphone : plus tard\n\n> À retenir : loopback strict.",
         "Il faut installer M. Dupont, Dr Martin, etc. Ensuite, on teste la version 3.2. Puis on livre.",
@@ -75,7 +75,7 @@ public sealed class OralizerTests
         yield return G(1, "Voici ce que j'ai trouvé.", "Le fichier config.json est lu au démarrage.", "La clé sttProvider doit être nommée exactement.", "Sans elle, la session échoue.", "Dis-moi si tu veux que je corrige.");
         yield return G(2, "Le résultat. Il y a un extrait de code dans le chat.", "Ce code crée l'objet puis l'affiche.");
         yield return G(3, "Il y a un tableau dans le chat.", "Le TTS est donc le poste le plus long.");
-        yield return G(4, "Rendez-vous à 13 h 30 pour la revue.", "La note est ici : un lien et le dépôt aussi.");
+        yield return G(4, "Rendez-vous à 13 h 30 pour la revue.", "La note et le dépôt sont dans le chat.");
         yield return G(5, "C'est prêt Merci d'avoir attendu !", "Le correctif est dans VoicePipelineProvider.cs (voir la PR).");
         yield return G(6, "Bilan. Chromium : OK. Firefox : reporté.", "Téléphone : plus tard. À retenir : loopback strict.");
         yield return G(7, "Il faut installer M. Dupont, Dr Martin, etc.", "Ensuite, on teste la version 3.2. Puis on livre.");
@@ -86,6 +86,28 @@ public sealed class OralizerTests
         yield return [Negations[0], new[] { "Ce n'est pas terminé, mais je n'ai pas bloqué le déploiement.", "Ne lance jamais ça en production." }];
         yield return [Negations[1], new[] { "Non, ce n'est pas possible sans l'accès." }];
     }
+
+    [Fact]
+    public void Dune_call_answer_omits_source_citations_and_keeps_cinema_and_showtime_prose()
+    {
+        const string answer = """
+            You can see *Dune: Part Three* in Zürich on **Wednesday, December 16**. Blue Cinema Abaton has an **English-language preview at 7 p.m.**, with German and French subtitles. [Blue Cinema showtimes](https://www.bluecinema.ch/de/movies/3149931?cinemas=8b8e41ef-4836-4d0c-90ce-72a7a4cfdb09,cc9b2e82-3ec8-4681-a06b-a8fc9f1d0b9d,afa91289-6085-432a-9fbe-4b40d3f12d04,565d43d4-136b-473b-bed8-68237088c5fb)
+
+            The regular release starts **Thursday, December 17**, including at Arena Sihlcity. [Arena Sihlcity listing](https://www.arena.ch/de/sihlcity/programm/tickets-kaufen/detail?fid=1020572)
+            """;
+        Assert.Equal([
+            "You can see Dune: Part Three in Zürich on Wednesday, December 16.",
+            "Blue Cinema Abaton has an English-language preview at 7 p.m., with German and French subtitles.",
+            "The regular release starts Thursday, December 17, including at Arena Sihlcity.",
+        ], Oralizer.Oralize(answer, phrasing: VoicePhrasing.ForLanguage("en")));
+    }
+
+    [Theory]
+    [InlineData("[Blue Cinema](https://example.org) lists the preview.")]
+    [InlineData("[Blue Cinema](https://example.org) lists the preview.\n\nSources: [The listing](https://example.org)")]
+    [InlineData("[Blue Cinema](https://example.org) lists the preview. [Listing](https://example.org) · [Cinema](https://example.org)")]
+    public void A_prose_link_keeps_its_words_while_separate_sources_are_omitted(string markdown)
+        => Assert.Equal(["Blue Cinema lists the preview."], Oralizer.Oralize(markdown, phrasing: VoicePhrasing.ForLanguage("en")));
 
     private static object[] G(int corpusIndex, params string[] expected) => [Corpus[corpusIndex], expected];
 
@@ -136,7 +158,7 @@ public sealed class OralizerTests
     }
 
     [Fact]
-    public void Code_tables_and_urls_are_replaced_by_a_short_mention()
+    public void Code_and_tables_get_a_short_mention_and_source_urls_are_omitted()
     {
         var spoken = string.Join(" ", Oralizer.Oralize(Corpus[2]));
         Assert.DoesNotContain("Console", spoken);
@@ -150,7 +172,7 @@ public sealed class OralizerTests
         spoken = string.Join(" ", Oralizer.Oralize(Corpus[4]));
         Assert.DoesNotContain("http", spoken);
         Assert.DoesNotContain("example.org", spoken);
-        Assert.Contains("un lien", spoken);
+        Assert.DoesNotContain("un lien", spoken);
     }
 
     [Fact]
@@ -181,7 +203,7 @@ public sealed class OralizerTests
         Assert.Contains("la version 3.2.", abbreviations);
         Assert.DoesNotContain("M. | Dupont", abbreviations);
 
-        Assert.Equal(["Rendez-vous à 13 h 30 pour la revue.", "La note est ici : un lien et le dépôt aussi."],
+        Assert.Equal(["Rendez-vous à 13 h 30 pour la revue.", "La note et le dépôt sont dans le chat."],
             Oralizer.Oralize(Corpus[4]));
     }
 

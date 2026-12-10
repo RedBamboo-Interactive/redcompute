@@ -441,6 +441,7 @@ public sealed partial class SessionTranscriptPipeline
             message_id = message.MessageId,
             phase = message.Phase,
             message_uid = message.MessageUid,
+            turn_id = message.TurnId,
             parent_tool_use_id = message.ParentToolUseId,
             turn_origin = message.TurnOrigin is { } origin
                 ? new { kind = origin.Kind, task_id = origin.TaskId }

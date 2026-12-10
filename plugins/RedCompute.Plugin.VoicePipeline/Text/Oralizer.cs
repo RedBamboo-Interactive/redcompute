@@ -108,7 +108,9 @@ internal static class Oralizer
     private static void AddUnit(List<string> units, ContainerInline? inline, VoicePhrasing phrasing)
     {
         if (inline is null) return;
-        var text = Clean(RenderInline(inline, phrasing), phrasing);
+        var citation = FindCitationTail(inline);
+        var text = Clean(RenderInline(inline, phrasing, citation));
+        if (citation is not null) text = text.TrimEnd(' ', '(', '[');
         if (text.Length == 0) return;
         char last = text[^1];
         if (last is ':' or ';' or ',') text = text[..^1].TrimEnd() + ".";
@@ -116,11 +118,45 @@ internal static class Oralizer
         units.Add(text);
     }
 
-    private static string RenderInline(ContainerInline? container, VoicePhrasing phrasing)
+    // A paragraph can end with one or more source links after a complete sentence.
+    // Keep an anchor's label when it supplies words in the sentence itself.
+    private static Inline? FindCitationTail(ContainerInline container)
+    {
+        Inline? citation = null;
+        Inline? first = null;
+        for (var child = container.LastChild; child is not null; child = child.PreviousSibling)
+        {
+            first = child;
+            if (child is LinkInline { IsImage: false } or AutolinkInline)
+            {
+                citation = child;
+                continue;
+            }
+            if (child is LineBreakInline)
+            {
+                if (citation is not null) return child;
+                continue;
+            }
+            if (child is not LiteralInline literal) break;
+            var text = literal.Content.ToString().Trim();
+            if (text.Length == 0 || text.All(c => c is '.' or ',' or ';' or '|' or '·' or '(' or ')' or '[' or ']'))
+                continue;
+            if (citation is null) return null;
+            var prefix = text.TrimEnd('(', '[').TrimEnd();
+            if (prefix.Length > 0 && prefix[^1] is '.' or '!' or '?' or '…') return citation;
+            return child.PreviousSibling is null
+                && prefix.TrimEnd(':').ToLowerInvariant() is "source" or "sources" or "references" or "références"
+                ? child : null;
+        }
+        return citation is not null && first == container.FirstChild
+            && first is LinkInline or AutolinkInline or LiteralInline ? first : null;
+    }
+
+    private static string RenderInline(ContainerInline? container, VoicePhrasing phrasing, Inline? stop = null)
     {
         if (container is null) return "";
         var sb = new StringBuilder();
-        for (var child = container.FirstChild; child != null; child = child.NextSibling)
+        for (var child = container.FirstChild; child is not null && child != stop; child = child.NextSibling)
         {
             switch (child)
             {
@@ -132,14 +168,12 @@ internal static class Oralizer
                         ? inlineCode.Content : phrasing.InlineCode);
                     break;
                 case AutolinkInline:
-                    sb.Append(phrasing.Link);
                     break;
                 case LinkInline link:
                 {
-                    var label = Clean(RenderInline(link, phrasing), phrasing);
+                    var label = Clean(RenderInline(link, phrasing));
                     if (link.IsImage) sb.Append(label.Length > 0 ? label : phrasing.Image);
-                    else if (link.IsAutoLink || label.Length == 0 || Url.IsMatch(label)) sb.Append(phrasing.Link);
-                    else sb.Append(label);
+                    else if (!link.IsAutoLink && label.Length > 0) sb.Append(label);
                     break;
                 }
                 case LineBreakInline:
@@ -158,9 +192,9 @@ internal static class Oralizer
         return sb.ToString();
     }
 
-    private static string Clean(string text, VoicePhrasing phrasing)
+    private static string Clean(string text)
     {
-        text = Url.Replace(text, phrasing.Link);
+        text = Url.Replace(text, "");
         text = text.Replace("→", ", ").Replace("⇒", ", ").Replace("➜", ", ");
         var sb = new StringBuilder(text.Length);
         foreach (var rune in text.EnumerateRunes())

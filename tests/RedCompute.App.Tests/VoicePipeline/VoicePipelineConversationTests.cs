@@ -266,7 +266,17 @@ public sealed class VoicePipelineConversationTests
             await DrainItemAsync(peer, log, answer);
 
             var stages = marks.ToArray();
-            var caption = Assert.Single(log.Of("session.output_transcript.delta"));
+            var captions = log.Of("session.output_transcript.delta");
+            var caption = Assert.Single(captions, part => part.TranscriptReason is null);
+            if (acknowledgmentAlreadyAudible)
+            {
+                var ack = Assert.Single(captions, part => part.TranscriptReason == "acknowledgment");
+                Assert.True(ack.TranscriptFinal);
+                Assert.Equal(acknowledgment + " ", ack.Delta);
+                Assert.Equal(delegation.DelegationId, ack.DelegationId);
+                Assert.NotEqual(caption.SpeechId, ack.SpeechId);
+            }
+            else Assert.Single(captions);
             Assert.Equal(answer + " ", caption.Delta);
             Assert.Equal(delegation.DelegationId, caption.DelegationId);
             Assert.Single(log.Of("session.delegation.created"));
@@ -282,6 +292,61 @@ public sealed class VoicePipelineConversationTests
                 Assert.DoesNotContain("acknowledgment_first_tx_frame", stages);
         }
         finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    [Theory(Timeout = 30_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Final_answer_stays_unique_if_progress_is_audible_or_still_synthesizing(bool progressAudible)
+    {
+        const string opening = "I'll check the Zürich cinema listings.";
+        const string finding = "Blue Cinema lists a Wednesday preview.";
+        const string progress = "Oh, Blue Cinema has a Wednesday preview listed.";
+        const string result = "The regular release starts on Thursday.";
+        var preparingProgress = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowProgressAudio = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new FakeCalls
+        {
+            SttDefaultText = "When can I see Dune Part Three in Zürich?",
+            Decide = (messages, _) => Task.FromResult<VoiceConversationDecision?>(messages[^1].Content == finding
+                ? new(progress) : new(null) { Acknowledgment = opening }),
+            TtsBody = invocation => (string)invocation.Parameters["text"]! == progress
+                ? new BlockBeforeFirstAudio(FakeCalls.ToneWav(400, 24000), preparingProgress, allowProgressAudio.Task) : null,
+        };
+        var peer = new FakePeer(manualPlayback: true);
+        var log = new EventLog();
+        var provider = NewProvider(Config(Enable), _ => { }, calls, _ => peer);
+        await provider.StartAsync();
+        var call = await provider.CreateVoiceSessionAsync(Request(), log.Sink, default);
+        await log.WaitForType("session.started");
+        try
+        {
+            peer.Say();
+            var delegation = await log.WaitForType("session.delegation.created");
+            var id = call.ProviderSessionId;
+            var owner = delegation.DelegationId!;
+            await DrainItemAsync(peer, log, opening);
+            await provider.SendDelegationUpdateAsync(id, owner, Update("milestone", "progress", finding), default);
+            await preparingProgress.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (progressAudible)
+            {
+                allowProgressAudio.SetResult();
+                Assert.True(await UntilAsync(() => peer.Playback.QueuedSamples > 0));
+                Assert.True(peer.TakeFrame(new short[PlaybackBuffer.FrameSamples]));
+            }
+            await provider.SendDelegationUpdateAsync(id, owner, Update("result", "commentary", result), default);
+            await provider.SendDelegationUpdateAsync(id, owner, Update("duplicate-result", "commentary", result), default);
+            await DrainItemAsync(peer, log, result);
+
+            var captions = log.Of("session.output_transcript.delta");
+            Assert.Equal(progressAudible ? new[] { opening, progress, result } : new[] { opening, result },
+                captions.Select(x => x.Delta!.Trim()).ToArray());
+            Assert.Equal(captions.Length, captions.Select(x => x.SpeechId).Distinct().Count());
+            Assert.All(captions, caption => Assert.Equal(owner, caption.DelegationId));
+            Assert.Equal("acknowledgment", captions[0].TranscriptReason);
+            if (progressAudible) Assert.Equal("progress", captions[1].TranscriptReason);
+        }
+        finally { await provider.CloseVoiceSessionAsync(call.ProviderSessionId, default); }
     }
 
     private sealed class BlockBeforeFirstAudio(byte[] body, TaskCompletionSource started, Task release) : MemoryStream(body)

@@ -63,6 +63,7 @@ public sealed record AiMessageSnapshot
     // Provider-neutral message uid minted by RedCompute; shared by all
     // events of one assistant turn and carried into the RedLeaf mirror.
     public string? MessageUid { get; init; }
+    public string? TurnId { get; init; }
     // Launching tool call of the background work this record belongs to (see
     // UnifiedStreamEvent.ParentToolUseId); mirrored as `parent_tool_use_id`.
     public string? ParentToolUseId { get; init; }

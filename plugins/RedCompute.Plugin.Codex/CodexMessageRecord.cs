@@ -20,6 +20,10 @@ public class CodexMessageRecord
     /// </summary>
     public string? MessageUid { get; set; }
 
+    // The logical voice turn is stored on the authoritative RedLeaf transcript.
+    [System.ComponentModel.DataAnnotations.Schema.NotMapped]
+    public string? TurnId { get; set; }
+
     /// <summary>Launching tool call of background work this record belongs to; null for main-loop records.</summary>
     public string? ParentToolUseId { get; set; }
 

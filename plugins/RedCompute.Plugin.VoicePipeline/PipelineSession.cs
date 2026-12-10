@@ -24,7 +24,7 @@ internal sealed record PipelineMetrics(int Delegations, int Interrupts, int Stal
 /// </summary>
 internal sealed class PipelineSession
 {
-    private enum ItemKind { Filler, Acknowledgment, Spoken }
+    private enum ItemKind { Filler, Acknowledgment, Progress, Spoken }
 
     private sealed class SpeechItem
     {
@@ -52,7 +52,8 @@ internal sealed class PipelineSession
         public required CancellationTokenSource Cts { get; init; }
         public string Voice { get; set; } = "";
         public volatile bool Answered;
-        public bool FillerSpoken, ThinkingSpoken, AcknowledgmentStarted;
+        public bool FillerSpoken, ThinkingSpoken, AcknowledgmentStarted, ProgressRequested;
+        public CancellationTokenSource? ProgressRouting { get; set; }
         public HashSet<string> Updates { get; } = new(StringComparer.Ordinal);
         public IReadOnlyList<string>? PendingAnswer { get; set; }
     }
@@ -429,6 +430,7 @@ internal sealed class PipelineSession
     {
         if (ReferenceEquals(_active, delegation)) _active = null;
         _hybridDelegations.Remove(delegation.Id);
+        if (delegation.ProgressRouting is { } progress) CancelQuietly(progress);
         CancelQuietly(delegation.Cts);
         Emit("session.delegation.cancelled", delegationId: delegation.Id,
             captionReason: delegation.Answered && reason == "barge_in" ? "retired" : reason,
@@ -527,7 +529,7 @@ internal sealed class PipelineSession
             Mark("delegation_created", job.UtteranceId, delegationId: delegation.Id);
             // The backend already has its work event. Audio starts on the separate playback queue.
             if (acknowledgment is not null && !_detector.InSpeech && _turns.Reader.Count == 0)
-                EnqueueSpeech(ItemKind.Acknowledgment, acknowledgment, delta: false, precomputed: null,
+                EnqueueSpeech(ItemKind.Acknowledgment, acknowledgment, delta: true, precomputed: null,
                     delegation, prepare: true);
         }
         Interlocked.Increment(ref _delegations);
@@ -579,6 +581,7 @@ internal sealed class PipelineSession
             // This utterance has already committed. A newer microphone turn can preempt fast
             // speech, but the exact deep path still owns any request the fast path hasn't answered.
             if (_turns.Reader.Count != 0 || _detector.InSpeech) return default;
+            if (_routing is { } previous) CancelQuietly(previous);
             _routing = routing;
             voice = _nextVoice;
         }
@@ -631,7 +634,8 @@ internal sealed class PipelineSession
                 CancelQuietly(firstSentenceLife);
                 firstSentenceLife.Dispose();
             }
-            lock (_state) _routing = null;
+            lock (_state)
+                if (ReferenceEquals(_routing, routing)) _routing = null;
         }
     }
 
@@ -713,6 +717,9 @@ internal sealed class PipelineSession
                 case "failed":
                     QueueAnswer(d, Oralizer.Segment(_phrasing.Failed));
                     break;
+                case "progress":
+                    _ = Run("progress", () => SpeakProgressAsync(d, update.Content));
+                    break;
                 case "thinking":
                     lock (_state)
                     {
@@ -727,6 +734,45 @@ internal sealed class PipelineSession
         }
     }
 
+    private async Task SpeakProgressAsync(Delegation delegation, string note)
+    {
+        if (_conversation is null) return;
+        var clean = Oralizer.Oralize(note, new() { MaxSentences = 1 }, _phrasing);
+        if (clean.Count != 1 || clean[0] == _phrasing.RepliedInChat || clean[0].Length > 180) return;
+
+        using var routing = CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
+        int epoch;
+        lock (_state)
+        {
+            if (IsClosing || !OwnsDelegation(delegation) || delegation.Answered
+                || !ReferenceEquals(_active, delegation) || delegation.ProgressRequested || _routing is not null
+                || !UserQuiet()) return;
+            delegation.ProgressRequested = true;
+            delegation.ProgressRouting = _routing = routing;
+            epoch = _epoch;
+        }
+        try
+        {
+            var sentences = await _conversation.DescribeProgressAsync(clean[0], routing.Token).ConfigureAwait(false);
+            lock (_state)
+            {
+                if (sentences is null || routing.IsCancellationRequested || epoch != _epoch || IsClosing
+                    || !OwnsDelegation(delegation) || !ReferenceEquals(_active, delegation)
+                    || delegation.Answered || !UserQuiet()) return;
+                EnqueueSpeech(ItemKind.Progress, sentences, delta: true, precomputed: null, delegation);
+            }
+        }
+        catch (OperationCanceledException) when (routing.IsCancellationRequested) { }
+        finally
+        {
+            lock (_state)
+            {
+                if (ReferenceEquals(_routing, routing)) _routing = null;
+                delegation.ProgressRouting = null;
+            }
+        }
+    }
+
     private static void CancelQuietly(CancellationTokenSource cts)
     {
         try { cts.Cancel(); } catch (ObjectDisposedException) { }
@@ -736,8 +782,9 @@ internal sealed class PipelineSession
     {
         lock (_state)
         {
-            if (!OwnsDelegation(d) || IsClosing) return;
+            if (!OwnsDelegation(d) || IsClosing || (_conversation is not null && d.Answered)) return;
             d.Answered = true;
+            if (d.ProgressRouting is { } progress) CancelQuietly(progress);
             CancelQuietly(d.Cts);
             CancelUnstartedFillers(d);
             Mark("result_ready", d.UtteranceId, delegationId: d.Id);
@@ -781,7 +828,10 @@ internal sealed class PipelineSession
         {
             if (item.DelegationId != delegation.Id) continue;
             if (!ReferenceEquals(_current, item) || _peer.Playback.TryDiscardUnstarted(item.PlayedAtStart))
+            {
+                _pendingCaptions.Remove(item); // No samples or transcript deltas reached the listener.
                 CancelQuietly(item.Cts);
+            }
         }
     }
 
@@ -995,12 +1045,14 @@ internal sealed class PipelineSession
                             speechId: item.CaptionId, delegationId: item.DelegationId);
                         if (!item.Delta || !_pendingCaptions.Contains(item)) return;
                         if (final) _pendingCaptions.Remove(item);
-                        _conversation?.Remember("assistant", item.DelegationId is null && item.UpdateId is null
+                        var spokenCue = item.Kind is ItemKind.Acknowledgment or ItemKind.Progress;
+                        _conversation?.Remember("assistant", spokenCue || (item.DelegationId is null && item.UpdateId is null)
                             ? spoken : $"Verified result emitted as speech: {spoken}");
                         long now = _clock.ElapsedMilliseconds;
                         Emit("session.output_transcript.delta", delta: spoken, startMs: now, endMs: now,
                             delegationId: item.DelegationId, captionId: item.CaptionId, captionFinal: final,
-                            utteranceId: item.UtteranceId, speechId: item.CaptionId, updateId: item.UpdateId);
+                            captionReason: spokenCue ? stage : null, utteranceId: item.UtteranceId,
+                            speechId: item.CaptionId, updateId: item.UpdateId);
                     }
                 });
             }
@@ -1010,6 +1062,7 @@ internal sealed class PipelineSession
     private static string PlaybackStage(ItemKind kind) => kind switch
     {
         ItemKind.Acknowledgment => "acknowledgment",
+        ItemKind.Progress => "progress",
         ItemKind.Filler => "cue",
         _ => "speech",
     };

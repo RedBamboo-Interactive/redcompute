@@ -27,6 +27,8 @@ public class UnifiedMessageRecord
     // Provider-neutral message uid (see UnifiedStreamEvent.MessageUid).
     // Null on records persisted before the uid rollout.
     public string? MessageUid { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TurnId { get; set; }
     // See UnifiedStreamEvent.ParentToolUseId / TurnOrigin.
     public string? ParentToolUseId { get; set; }
     public TurnOrigin? TurnOrigin { get; set; }

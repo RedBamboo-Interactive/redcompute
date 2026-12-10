@@ -1648,7 +1648,10 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
                 else if (session.StreamedItems.Contains(itemId) && evt.Type != "tool_result") broadcast = false;
             }
 
-            Emit(session, evt, broadcast);
+            var voiceTurn = itemTurnId is not null && itemTurnId == session.ActiveTurnId && !staleText
+                && session.InputMessageUid is { } uid && uid.StartsWith("voice:", StringComparison.Ordinal)
+                && uid.EndsWith(":user", StringComparison.Ordinal) ? uid : null;
+            Emit(session, evt, broadcast, voiceTurn);
         }
     }
 
@@ -1932,7 +1935,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
     /// Stamps the turn uid, broadcasts, and persists — in that order, so the streamed transcript and
     /// the one rebuilt from the database group their parts identically.
     /// </summary>
-    private void Emit(ManagedSession session, CodexStreamEvent evt, bool broadcast = true)
+    private void Emit(ManagedSession session, CodexStreamEvent evt, bool broadcast = true, string? turnId = null)
     {
         if (evt.Type is "status" or "error")
             session.CurrentTurnUid = null;
@@ -1965,6 +1968,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             MessageId = evt.MessageId,
             Phase = evt.Phase,
             MessageUid = evt.MessageUid,
+            TurnId = turnId,
             ParentToolUseId = evt.ParentToolUseId,
             AttachmentsJson = evt.Attachments is { Count: > 0 }
                 ? JsonSerializer.Serialize(evt.Attachments)
