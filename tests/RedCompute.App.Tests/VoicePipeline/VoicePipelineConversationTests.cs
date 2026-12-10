@@ -349,6 +349,55 @@ public sealed class VoicePipelineConversationTests
         finally { await provider.CloseVoiceSessionAsync(call.ProviderSessionId, default); }
     }
 
+    [Theory(Timeout = 30_000)]
+    [InlineData("2 ah", "Ah.")]
+    [InlineData("plain", "")]
+    [InlineData("2 ah. Tickets are free.", "")]
+    [InlineData("9 oh", "")]
+    [InlineData(null, "")]
+    public async Task Luna_directs_final_delivery_without_changing_or_duplicating_the_verified_answer(string? direction, string cue)
+    {
+        const string first = "Dune: Part Three has a Zürich preview on December 16.";
+        const string second = "The regular release starts at Arena Sihlcity on December 17.";
+        var deliveryInput = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new FakeCalls
+        {
+            SttDefaultText = "Look up Dune: Part Three in Zürich.",
+            Decide = async (messages, ct) =>
+            {
+                var input = messages[^1].Content;
+                if (!input.StartsWith("1. ", StringComparison.Ordinal)) return new(null);
+                deliveryInput.TrySetResult(input);
+                if (direction is null) await Task.Delay(Timeout.Infinite, ct);
+                return new(direction);
+            },
+        };
+        var peer = new FakePeer(manualPlayback: true);
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, options =>
+        {
+            Enable(options);
+            options["replyLanguage"] = "en";
+        });
+        try
+        {
+            peer.Say();
+            var delegation = await log.WaitForType("session.delegation.created");
+            var owner = delegation.DelegationId!;
+            var markdown = first + " [Preview source](https://example.org/preview)\n\n"
+                + second + " [Release source](https://example.org/release)";
+            await provider.SendDelegationUpdateAsync(id, owner, Update("result", "commentary", markdown), default);
+            Assert.Equal($"1. {first}\n2. {second}", await deliveryInput.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+            var ending = cue.Length == 0 ? second : $"{cue} {second}";
+            await DrainItemAsync(peer, log, ending);
+            var captions = log.Of("session.output_transcript.delta");
+            Assert.Equal(new[] { first, ending }, captions.Select(item => item.Delta!.Trim()).ToArray());
+            Assert.Single(captions, item => item.TranscriptFinal);
+            Assert.Single(captions.Select(item => item.SpeechId).Distinct());
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
     private sealed class BlockBeforeFirstAudio(byte[] body, TaskCompletionSource started, Task release) : MemoryStream(body)
     {
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)

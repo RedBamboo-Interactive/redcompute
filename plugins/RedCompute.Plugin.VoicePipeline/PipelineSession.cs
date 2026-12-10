@@ -54,6 +54,7 @@ internal sealed class PipelineSession
         public volatile bool Answered;
         public bool FillerSpoken, ThinkingSpoken, AcknowledgmentStarted, ProgressRequested;
         public CancellationTokenSource? ProgressRouting { get; set; }
+        public CancellationTokenSource? FinalRouting { get; set; }
         public HashSet<string> Updates { get; } = new(StringComparer.Ordinal);
         public IReadOnlyList<string>? PendingAnswer { get; set; }
     }
@@ -431,6 +432,7 @@ internal sealed class PipelineSession
         if (ReferenceEquals(_active, delegation)) _active = null;
         _hybridDelegations.Remove(delegation.Id);
         if (delegation.ProgressRouting is { } progress) CancelQuietly(progress);
+        if (delegation.FinalRouting is { } final) CancelQuietly(final);
         CancelQuietly(delegation.Cts);
         Emit("session.delegation.cancelled", delegationId: delegation.Id,
             captionReason: delegation.Answered && reason == "barge_in" ? "retired" : reason,
@@ -562,6 +564,7 @@ internal sealed class PipelineSession
         {
             if (IsClosing) return (true, null);
             var active = _hybridDelegations.Values.Where(d => !d.Answered || d.PendingAnswer is not null
+                || d.FinalRouting is not null
                 || _pendingCaptions.Any(item => item.IsAnswer && item.DelegationId == d.Id)).ToArray();
             pending = active.Length;
             string command = text.Trim().TrimEnd('.', '!', '?').ToLowerInvariant();
@@ -711,11 +714,13 @@ internal sealed class PipelineSession
                 case "commentary":
                 {
                     var sentences = Oralizer.Oralize(update.Content, phrasing: _phrasing);
-                    if (sentences.Count > 0) QueueAnswer(d, sentences);
+                    if (sentences.Count > 0)
+                        await QueueAnswerAsync(d, sentences, livelyDelivery: true).ConfigureAwait(false);
                     break;
                 }
                 case "failed":
-                    QueueAnswer(d, Oralizer.Segment(_phrasing.Failed));
+                    await QueueAnswerAsync(d, Oralizer.Segment(_phrasing.Failed), livelyDelivery: false)
+                        .ConfigureAwait(false);
                     break;
                 case "progress":
                     _ = Run("progress", () => SpeakProgressAsync(d, update.Content));
@@ -778,8 +783,11 @@ internal sealed class PipelineSession
         try { cts.Cancel(); } catch (ObjectDisposedException) { }
     }
 
-    private void QueueAnswer(Delegation d, IReadOnlyList<string> sentences)
+    private async Task QueueAnswerAsync(Delegation d, IReadOnlyList<string> sentences, bool livelyDelivery)
     {
+        using var routing = livelyDelivery && _conversation is not null
+            ? CancellationTokenSource.CreateLinkedTokenSource(_life.Token) : null;
+        bool render;
         lock (_state)
         {
             if (!OwnsDelegation(d) || IsClosing || (_conversation is not null && d.Answered)) return;
@@ -788,17 +796,37 @@ internal sealed class PipelineSession
             CancelQuietly(d.Cts);
             CancelUnstartedFillers(d);
             Mark("result_ready", d.UtteranceId, delegationId: d.Id);
-            if (_conversation is not null)
+            _conversation?.Remember("assistant", $"Verified delegated result (written): {string.Join(' ', sentences)}");
+            render = routing is not null && UserQuiet()
+                && (_routing is null || ReferenceEquals(_routing, d.ProgressRouting));
+            if (render) d.FinalRouting = _routing = routing;
+        }
+
+        var delivered = sentences;
+        if (render)
+        {
+            Mark("final_delivery_start", d.UtteranceId, delegationId: d.Id);
+            try { delivered = await _conversation!.DeliverFinalAsync(sentences, routing!.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (routing!.IsCancellationRequested) { }
+        }
+
+        lock (_state)
+        {
+            if (render)
             {
-                _conversation.Remember("assistant", $"Verified delegated result (written): {string.Join(' ', sentences)}");
-                if (!UserQuiet())
-                {
-                    Mark("result_held_for_user", d.UtteranceId, delegationId: d.Id);
-                    d.PendingAnswer = sentences;
-                    return;
-                }
+                if (ReferenceEquals(_routing, routing)) _routing = null;
+                d.FinalRouting = null;
+                if (routing!.IsCancellationRequested) delivered = sentences;
+                Mark(ReferenceEquals(delivered, sentences) ? "final_delivery_plain" : "final_delivery_cued",
+                    d.UtteranceId, delegationId: d.Id);
             }
-            EnqueueAnswer(d, sentences);
+            if (!OwnsDelegation(d) || IsClosing) return;
+            if (_conversation is not null && !UserQuiet())
+            {
+                Mark("result_held_for_user", d.UtteranceId, delegationId: d.Id);
+                d.PendingAnswer = delivered;
+            }
+            else EnqueueAnswer(d, delivered);
         }
     }
 
