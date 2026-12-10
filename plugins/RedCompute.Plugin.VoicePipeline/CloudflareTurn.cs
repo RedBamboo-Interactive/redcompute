@@ -19,17 +19,18 @@ internal static class CloudflareTurn
     internal static bool ValidKeyId(string id)
         => id.Length is > 0 and <= 128 && id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
 
-    internal static async Task<VoiceRelayCredentials> MintAsync(string id, string secret, CancellationToken ct)
+    internal static async Task<VoiceRelayCredentials> MintAsync(string id, string secret, bool supportsAlternateTurnPorts, CancellationToken ct)
     {
         var startedAt = DateTimeOffset.UtcNow;
-        var browser = await MintOneAsync(id, secret, browser: true, ct).ConfigureAwait(false);
-        var native = await MintOneAsync(id, secret, browser: false, ct).ConfigureAwait(false);
+        var browser = await MintOneAsync(id, secret, browser: true, supportsAlternateTurnPorts, ct).ConfigureAwait(false);
+        var native = await MintOneAsync(id, secret, browser: false, supportsAlternateTurnPorts: false, ct).ConfigureAwait(false);
         if (browser.Username == native.Username || browser.Credential == native.Credential)
             throw InvalidCredentials();
         return new(browser, native, startedAt.AddSeconds(TtlSeconds));
     }
 
-    private static async Task<VoiceIceServer> MintOneAsync(string id, string secret, bool browser, CancellationToken ct)
+    private static async Task<VoiceIceServer> MintOneAsync(string id, string secret, bool browser,
+        bool supportsAlternateTurnPorts, CancellationToken ct)
     {
         if (!ValidKeyId(id)) throw InvalidCredentials();
         using var request = new HttpRequestMessage(HttpMethod.Post,
@@ -41,10 +42,10 @@ internal static class CloudflareTurn
         using var response = await Http.SendAsync(request, ct).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode) throw new InvalidOperationException("TURN credential generation failed");
         using var document = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false));
-        return Parse(document.RootElement, browser, secret);
+        return Parse(document.RootElement, browser, secret, supportsAlternateTurnPorts);
     }
 
-    internal static VoiceIceServer Parse(JsonElement body, bool browser, string secret)
+    internal static VoiceIceServer Parse(JsonElement body, bool browser, string secret, bool supportsAlternateTurnPorts = false)
     {
         if (body.ValueKind != JsonValueKind.Object
             || !body.TryGetProperty("iceServers", out var servers) || servers.ValueKind != JsonValueKind.Array)
@@ -56,14 +57,20 @@ internal static class CloudflareTurn
                 || !server.TryGetProperty("urls", out var urls) || urls.ValueKind != JsonValueKind.Array)
                 throw InvalidCredentials();
             var allowed = urls.EnumerateArray().Where(value => value.ValueKind == JsonValueKind.String)
-                .Select(value => value.GetString()).Where(url => url == Udp || (browser && url is
-                    Tls or "turn:turn.cloudflare.com:443?transport=udp"
+                .Select(value => value.GetString()).Where(url => url switch
+                {
+                    Udp => true,
+                    Tls => browser,
+                    "turn:turn.cloudflare.com:443?transport=udp"
                     or "turn:turn.cloudflare.com:3478?transport=tcp"
                     or "turn:turn.cloudflare.com:80?transport=tcp"
-                    or "turns:turn.cloudflare.com:5349?transport=tcp"))
+                    or "turns:turn.cloudflare.com:5349?transport=tcp" => browser && supportsAlternateTurnPorts,
+                    _ => false,
+                })
                 .Select(url => url!).Distinct(StringComparer.Ordinal).ToArray();
             if (allowed.Length == 0) continue;
-            if (selected is not null) throw InvalidCredentials();
+            if (selected is not null || (browser && !supportsAlternateTurnPorts && allowed.Length != 2))
+                throw InvalidCredentials();
             selected = new(allowed, ReadCredential(server, "username", secret), ReadCredential(server, "credential", secret));
         }
         return selected ?? throw InvalidCredentials();

@@ -20,10 +20,23 @@ namespace RedCompute.App.Tests.VoicePipeline;
 [Collection("VoicePipeline")]
 public sealed class VoiceRelayTests
 {
-    [Fact]
-    public async Task Preflight_fails_closed_and_a_ticket_reaches_only_the_matching_native_peer_once()
+    [Theory]
+    [InlineData(null)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Preflight_fails_closed_and_a_ticket_reaches_only_the_matching_native_peer_once(bool? supportsAlternateTurnPorts)
     {
         var grants = Credentials();
+        const string alternate = "turn:turn.cloudflare.com:443?transport=udp";
+        using var mintResponse = JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            iceServers = new[] { new
+            {
+                urls = new[] { CloudflareTurn.Udp, alternate, CloudflareTurn.Tls, "turn:foreign.invalid:3478?transport=udp" },
+                username = grants.Browser.Username,
+                credential = grants.Browser.Credential,
+            } },
+        }));
         int mints = 0, peers = 0;
         VoiceIceServer? applied = null;
         var config = VoicePipelineTestKit.Config(extra =>
@@ -39,12 +52,13 @@ public sealed class VoiceRelayTests
             peers++;
             applied = settings.RelayIceServer;
             return new FakePeer(manualPlayback: true) { OpenOnNegotiate = false };
-        }, new SessionSlots(), (id, secret, _) =>
+        }, new SessionSlots(), (id, secret, alternatePorts, _) =>
         {
             Assert.Equal("test-key", id);
             Assert.Equal("vault-test", secret);
             mints++;
-            return Task.FromResult(grants);
+            var browser = CloudflareTurn.Parse(mintResponse.RootElement, true, secret, alternatePorts);
+            return Task.FromResult(new VoiceRelayCredentials(browser, grants.Native, grants.ExpiresAt));
         }, () => true);
         await provider.StartAsync();
         var other = new VoicePipelineProvider(config, _ => { }, new FakeCalls(),
@@ -67,7 +81,8 @@ public sealed class VoiceRelayTests
         VoiceSessionEndpoints.Map(new EndpointRegistry(app), registry, coordinator);
         const string preflight = "/voice-session/relay-credentials";
         const string create = "/voice-session/sessions";
-        var prepare = new { discussionId = "discussion-1", provider = "voice-pipeline" };
+        var prepare = new Dictionary<string, object> { ["discussionId"] = "discussion-1", ["provider"] = "voice-pipeline" };
+        if (supportsAlternateTurnPorts is { } optedIn) prepare["supportsAlternateTurnPorts"] = optedIn;
         Assert.Equal(403, (await Post(preflight, prepare, null)).Status);
         Assert.Equal(403, (await Post(preflight, prepare, Identity(discussion: "another"))).Status);
         Assert.Equal(403, (await Post(preflight, prepare, Identity(app: "codered"))).Status);
@@ -85,7 +100,12 @@ public sealed class VoiceRelayTests
         Assert.DoesNotContain("vault-test", issued.Body);
         using var response = JsonDocument.Parse(issued.Body);
         var ticket = response.RootElement.GetProperty("relayTicket").GetString();
-        Assert.Equal("browser-password", response.RootElement.GetProperty("iceServers")[0].GetProperty("credential").GetString());
+        var browserIceServer = response.RootElement.GetProperty("iceServers")[0];
+        Assert.Equal("browser-password", browserIceServer.GetProperty("credential").GetString());
+        string[] expectedUrls = supportsAlternateTurnPorts == true
+            ? [CloudflareTurn.Udp, alternate, CloudflareTurn.Tls]
+            : [CloudflareTurn.Udp, CloudflareTurn.Tls];
+        Assert.Equal(expectedUrls, browserIceServer.GetProperty("urls").Deserialize<string[]>());
         Assert.True(response.RootElement.GetProperty("expiresAt").GetDateTimeOffset() > DateTimeOffset.UtcNow);
 
         object Start(string? relayTicket, string provider = "pipeline-instance", string discussionId = "discussion-1")
@@ -168,8 +188,9 @@ public sealed class VoiceRelayTests
             "turn:turn.cloudflare.com:443?transport=udp",
             "turn:turn.cloudflare.com:80?transport=tcp",
             CloudflareTurn.Tls,
-        ], CloudflareTurn.Parse(document.RootElement, true, "vault").Urls);
-        Assert.Equal([CloudflareTurn.Udp], CloudflareTurn.Parse(document.RootElement, false, "vault").Urls);
+        ], CloudflareTurn.Parse(document.RootElement, true, "vault", supportsAlternateTurnPorts: true).Urls);
+        Assert.Equal([CloudflareTurn.Udp, CloudflareTurn.Tls], CloudflareTurn.Parse(document.RootElement, true, "vault").Urls);
+        Assert.Equal([CloudflareTurn.Udp], CloudflareTurn.Parse(document.RootElement, false, "vault", supportsAlternateTurnPorts: true).Urls);
         Assert.Throws<InvalidOperationException>(() => CloudflareTurn.Parse(document.RootElement, true, "temporary-password"));
         using var malformed = JsonDocument.Parse("""
             {"iceServers":[{"urls":["turn:turn.cloudflare.com:3478?transport=udp"],"username":"user","credential":"bad\u0000key"}]}
@@ -182,11 +203,12 @@ public sealed class VoiceRelayTests
     {
         const string alternate = "turn:turn.cloudflare.com:443?transport=udp";
         using var approved = Response(alternate);
-        Assert.Equal([alternate], CloudflareTurn.Parse(approved.RootElement, true, "vault").Urls);
+        Assert.Equal([alternate], CloudflareTurn.Parse(approved.RootElement, true, "vault", supportsAlternateTurnPorts: true).Urls);
+        Assert.Throws<InvalidOperationException>(() => CloudflareTurn.Parse(approved.RootElement, true, "vault"));
         Assert.Throws<InvalidOperationException>(() => CloudflareTurn.Parse(approved.RootElement, false, "vault"));
 
         using var foreign = Response("turns:turn.cloudflare.com.foreign.invalid:443?transport=tcp");
-        Assert.Throws<InvalidOperationException>(() => CloudflareTurn.Parse(foreign.RootElement, true, "vault"));
+        Assert.Throws<InvalidOperationException>(() => CloudflareTurn.Parse(foreign.RootElement, true, "vault", supportsAlternateTurnPorts: true));
 
         static JsonDocument Response(string url) => JsonDocument.Parse(JsonSerializer.Serialize(new
         {

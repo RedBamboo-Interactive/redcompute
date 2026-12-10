@@ -28,6 +28,13 @@ public static partial class VoiceSessionEndpoints
                     return Error(400, "missing_fields", "discussionId and provider are required");
                 var scope = VoiceRelayScope.Resolve(ctx, RelayCredentialsRoute, discussionId);
                 if (scope is null) return RelayIdentityRequired();
+                var supportsAlternateTurnPorts = false;
+                if (body.TryGetProperty("supportsAlternateTurnPorts", out var alternatePorts))
+                {
+                    if (alternatePorts.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                        return Error(400, "invalid_body", "supportsAlternateTurnPorts must be a boolean");
+                    supportsAlternateTurnPorts = alternatePorts.GetBoolean();
+                }
                 if (CapabilityPreflight.FindEntry(registry, "voice-session", out var entry) is { } failure)
                     return Error(failure.Status, failure.Code, failure.Message);
                 if (ResolveProvider(entry!, reference) is not IVoiceRelayProvider provider)
@@ -37,7 +44,7 @@ public static partial class VoiceSessionEndpoints
                     return Error(429, "relay_rate_limited", "Too many TURN credential requests. Try again shortly");
                 try
                 {
-                    var credentials = await provider.MintRelayCredentialsAsync(ctx.RequestAborted);
+                    var credentials = await provider.MintRelayCredentialsAsync(supportsAlternateTurnPorts, ctx.RequestAborted);
                     ctx.RequestAborted.ThrowIfCancellationRequested();
                     var (relayTicket, expiresAt) = tickets.Issue(scope, provider, credentials);
                     return Results.Ok(new { relayTicket, iceServers = new[] { credentials.Browser }, expiresAt });
@@ -48,7 +55,9 @@ public static partial class VoiceSessionEndpoints
                 }
             })
             .WithParam("discussionId", "string", required: true, location: ParamLocation.Body)
-            .WithParam("provider", "string", required: true, location: ParamLocation.Body);
+            .WithParam("provider", "string", required: true, location: ParamLocation.Body)
+            .WithParam("supportsAlternateTurnPorts", "boolean", required: false, location: ParamLocation.Body,
+                description: "Opt in to additional provider-approved browser TURN routes.");
 
     private static IResult RelayIdentityRequired()
         => Error(403, "relay_identity_required", "A signed Nova Agent identity for this discussion is required");

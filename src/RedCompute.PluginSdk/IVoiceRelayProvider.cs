@@ -5,6 +5,8 @@ public interface IVoiceRelayProvider
 {
     bool RelayAvailable { get; }
     Task<VoiceRelayCredentials> MintRelayCredentialsAsync(CancellationToken ct);
+    Task<VoiceRelayCredentials> MintRelayCredentialsAsync(bool supportsAlternateTurnPorts, CancellationToken ct)
+        => MintRelayCredentialsAsync(ct);
 }
 
 public sealed class VoiceIceServer(IReadOnlyList<string> urls, string username, string credential)

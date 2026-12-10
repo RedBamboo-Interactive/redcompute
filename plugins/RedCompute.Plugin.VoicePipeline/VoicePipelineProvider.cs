@@ -28,7 +28,7 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
     private readonly Action<string> _log;
     private readonly IVoiceCapabilityCalls? _calls;
     private readonly Func<VoicePipelineSettings, IVoicePeer> _peerFactory;
-    private readonly Func<string, string, CancellationToken, Task<VoiceRelayCredentials>> _mintRelay;
+    private readonly Func<string, string, bool, CancellationToken, Task<VoiceRelayCredentials>> _mintRelay;
     private readonly Func<bool> _nativeAvailable;
     private readonly ConcurrentDictionary<string, PipelineSession> _sessions = new(StringComparer.Ordinal);
     private volatile bool _started;
@@ -41,7 +41,7 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
 
     internal VoicePipelineProvider(ProviderConfig config, Action<string> log, IVoiceCapabilityCalls? calls,
         Func<VoicePipelineSettings, IVoicePeer> peerFactory, SessionSlots? slots = null,
-        Func<string, string, CancellationToken, Task<VoiceRelayCredentials>>? mintRelay = null,
+        Func<string, string, bool, CancellationToken, Task<VoiceRelayCredentials>>? mintRelay = null,
         Func<bool>? nativeAvailable = null)
     {
         _slots = slots ?? SessionSlots.Shared; // the native library is process-wide, so is the limit (tests give their own)
@@ -98,13 +98,17 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
             ? ProviderKeyBindings.Release(_config, CloudflareTurn.Origin)
             : null;
 
-    public async Task<VoiceRelayCredentials> MintRelayCredentialsAsync(CancellationToken ct)
+    public Task<VoiceRelayCredentials> MintRelayCredentialsAsync(CancellationToken ct)
+        => MintRelayCredentialsAsync(supportsAlternateTurnPorts: false, ct);
+
+    public async Task<VoiceRelayCredentials> MintRelayCredentialsAsync(bool supportsAlternateTurnPorts, CancellationToken ct)
     {
         var settings = VoicePipelineSettings.From(_config);
         var secret = RelayKey(settings) ?? throw new InvalidOperationException("TURN relay is unavailable");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(8));
-        return await _mintRelay(settings.TurnKeyId, secret, timeout.Token).WaitAsync(timeout.Token).ConfigureAwait(false);
+        return await _mintRelay(settings.TurnKeyId, secret, supportsAlternateTurnPorts, timeout.Token)
+            .WaitAsync(timeout.Token).ConfigureAwait(false);
     }
 
     public string? StatusDetail { get; private set; }
