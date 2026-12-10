@@ -74,7 +74,7 @@ RedCompute owns the provider-neutral runtime:
 
 Voice transports are ephemeral. The core keeps active state in memory and emits durable conversational facts to the owning Nova discussion as they become stable. A restart closes active media rather than attempting to resurrect an external call.
 
-### Remote Local Voice Pipeline transport
+### Remote Leaf Voice transport
 
 Nova submits a signed `POST /voice-session/relay-credentials` with `{discussionId, provider:"voice-pipeline"}`
 before creating the browser offer. The signed execution identity names Nova, the Agent, a user beneficiary,

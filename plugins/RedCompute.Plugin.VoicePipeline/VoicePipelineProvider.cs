@@ -57,7 +57,7 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
     /// <summary>Measures of the pipeline (bench): session id, mark, time. Never any content.</summary>
     internal Action<string, string, DateTimeOffset>? Trace { get; set; }
 
-    public string Name => _config.DisplayName ?? "Voice pipeline (local STT and TTS)";
+    public string Name => _config.DisplayName ?? "Leaf Voice";
     public string DisplayName => Name;
     public string ProviderType => ProviderTypeName;
     public string VoiceProviderId => _config.EntitySlug ?? "voice-pipeline";
