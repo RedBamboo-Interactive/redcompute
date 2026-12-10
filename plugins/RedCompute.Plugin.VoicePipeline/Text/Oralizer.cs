@@ -108,7 +108,7 @@ internal static class Oralizer
     private static void AddUnit(List<string> units, ContainerInline? inline, VoicePhrasing phrasing)
     {
         if (inline is null) return;
-        var citation = FindCitationTail(inline);
+        var citation = FindCitationTail(inline, phrasing);
         var text = Clean(RenderInline(inline, phrasing, citation));
         if (citation is not null) text = text.TrimEnd(' ', '(', '[');
         if (text.Length == 0) return;
@@ -120,13 +120,11 @@ internal static class Oralizer
 
     // A paragraph can end with one or more source links after a complete sentence.
     // Keep an anchor's label when it supplies words in the sentence itself.
-    private static Inline? FindCitationTail(ContainerInline container)
+    private static Inline? FindCitationTail(ContainerInline container, VoicePhrasing phrasing)
     {
         Inline? citation = null;
-        Inline? first = null;
         for (var child = container.LastChild; child is not null; child = child.PreviousSibling)
         {
-            first = child;
             if (child is LinkInline { IsImage: false } or AutolinkInline)
             {
                 citation = child;
@@ -137,19 +135,25 @@ internal static class Oralizer
                 if (citation is not null) return child;
                 continue;
             }
-            if (child is not LiteralInline literal) break;
-            var text = literal.Content.ToString().Trim();
-            if (text.Length == 0 || text.All(c => c is '.' or ',' or ';' or '|' or '·' or '(' or ')' or '[' or ']'))
-                continue;
-            if (citation is null) return null;
-            var prefix = text.TrimEnd('(', '[').TrimEnd();
-            if (prefix.Length > 0 && prefix[^1] is '.' or '!' or '?' or '…') return citation;
-            return child.PreviousSibling is null
-                && prefix.TrimEnd(':').ToLowerInvariant() is "source" or "sources" or "references" or "références"
-                ? child : null;
+
+            var separator = child switch
+            {
+                LiteralInline literal => literal.Content.ToString(),
+                HtmlEntityInline entity => entity.Transcoded.ToString(),
+                HtmlInline => "",
+                _ => null,
+            };
+            if (separator is null || separator.Any(c => !char.IsWhiteSpace(c)
+                && c is not ('.' or ',' or ';' or '|' or '·' or '(' or ')' or '[' or ']'))) break;
         }
-        return citation is not null && first == container.FirstChild
-            && first is LinkInline or AutolinkInline or LiteralInline ? first : null;
+
+        if (citation is null) return null;
+        // The punctuation can be inside an emphasis node or in a separate literal.
+        var prefix = Clean(RenderInline(container, phrasing, citation)).TrimEnd(' ', '(', '[');
+        if (prefix.TrimEnd(':').TrimEnd().ToLowerInvariant() is "source" or "sources" or "references" or "références")
+            return container.FirstChild;
+        var sentence = prefix.TrimEnd(' ', ')', ']', '»', '"', '”');
+        return sentence.Length == 0 || sentence[^1] is '.' or '!' or '?' or '…' ? citation : null;
     }
 
     private static string RenderInline(ContainerInline? container, VoicePhrasing phrasing, Inline? stop = null)

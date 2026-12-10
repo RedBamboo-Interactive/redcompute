@@ -742,8 +742,10 @@ internal sealed class PipelineSession
     private async Task SpeakProgressAsync(Delegation delegation, string note)
     {
         if (_conversation is null) return;
-        var clean = Oralizer.Oralize(note, new() { MaxSentences = 1 }, _phrasing);
-        if (clean.Count != 1 || clean[0] == _phrasing.RepliedInChat || clean[0].Length > 180) return;
+        // Progress uses the opening sentence; Oralizer's chat pointer belongs to full answers.
+        var clean = Oralizer.Oralize(note, new() { MaxSentences = 1, MinSentenceChars = 0 }, _phrasing)
+            .FirstOrDefault();
+        if (clean is null || clean == _phrasing.RepliedInChat || clean.Length > 180) return;
 
         using var routing = CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
         int epoch;
@@ -758,7 +760,7 @@ internal sealed class PipelineSession
         }
         try
         {
-            var sentences = await _conversation.DescribeProgressAsync(clean[0], routing.Token).ConfigureAwait(false);
+            var sentences = await _conversation.DescribeProgressAsync(clean, routing.Token).ConfigureAwait(false);
             lock (_state)
             {
                 if (sentences is null || routing.IsCancellationRequested || epoch != _epoch || IsClosing

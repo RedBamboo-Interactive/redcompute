@@ -109,6 +109,32 @@ public sealed class OralizerTests
     public void A_prose_link_keeps_its_words_while_separate_sources_are_omitted(string markdown)
         => Assert.Equal(["Blue Cinema lists the preview."], Oralizer.Oralize(markdown, phrasing: VoicePhrasing.ForLanguage("en")));
 
+    [Fact]
+    public void Dune_call_omits_four_sources_when_the_last_sentence_ends_in_bold()
+    {
+        const string answer = """
+            The earliest public screening I found in Zürich is **Tuesday, December 15 at 7:00 p.m.**, at **blue Cinema Abaton’s First Lounge**. It’s in English with German and French subtitles. [7:00 p.m. preview tickets](https://www.bluecinema.ch/de/screening/3335175/seating)
+
+            There’s also an **IMAX preview at 7:30 p.m.** that same night at Abaton, with the same audio and subtitles. [7:30 p.m. IMAX tickets](https://www.bluecinema.ch/de/screening/3320578/seating)
+
+            Both previews are **two days before Zürich’s regular release on Thursday, December 17**. On opening day, Abaton lists English-language IMAX screenings at **5:00 and 8:30 p.m.** [Swiss release dates](https://procinema.ch/de/statistics/filmdb/1020572.html) · [Zürich showtimes](https://outnow.ch/Movies/2026/Dune-PartThree/Kinoprogramm/Zuerich/)
+            """;
+        Assert.Equal([
+            "The earliest public screening I found in Zürich is Tuesday, December 15 at 7:00 p.m., at blue Cinema Abaton’s First Lounge.",
+            "It’s in English with German and French subtitles.",
+            "There’s also an IMAX preview at 7:30 p.m. that same night at Abaton, with the same audio and subtitles.",
+            "Both previews are two days before Zürich’s regular release on Thursday, December 17.",
+            "On opening day, Abaton lists English-language IMAX screenings at 5:00 and 8:30 p.m.",
+        ], Oralizer.Oralize(answer, phrasing: VoicePhrasing.ForLanguage("en")));
+    }
+
+    [Theory]
+    [InlineData("The preview starts at **7 p.m.** [Listings](https://example.org).", "The preview starts at 7 p.m.")]
+    [InlineData("The preview starts at *7 p.m.* [Listings](https://example.org) · [Tickets](https://example.org).", "The preview starts at 7 p.m.")]
+    [InlineData("The venue is **called** [Blue Cinema](https://example.org).", "The venue is called Blue Cinema.")]
+    public void Citations_after_formatted_prose_are_dropped_and_prose_anchors_are_preserved(string markdown, string expected)
+        => Assert.Equal([expected], Oralizer.Oralize(markdown, phrasing: VoicePhrasing.ForLanguage("en")));
+
     private static object[] G(int corpusIndex, params string[] expected) => [Corpus[corpusIndex], expected];
 
     [Theory]

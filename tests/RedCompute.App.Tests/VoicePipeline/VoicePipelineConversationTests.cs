@@ -295,12 +295,18 @@ public sealed class VoicePipelineConversationTests
     }
 
     [Theory(Timeout = 30_000)]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Final_answer_stays_unique_if_progress_is_audible_or_still_synthesizing(bool progressAudible)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Final_answer_stays_unique_if_progress_is_audible_or_still_synthesizing(bool progressAudible, bool twoSentenceCheckpoint)
     {
         const string opening = "I'll check the Zürich cinema listings.";
-        const string finding = "Blue Cinema lists a Wednesday preview.";
+        var finding = twoSentenceCheckpoint
+            ? "The German-speaking Swiss release is December 17, and I found Zürich previews listed for the day before."
+            : "Blue Cinema lists a Wednesday preview.";
+        var checkpoint = twoSentenceCheckpoint
+            ? "The German-speaking Swiss release is December 17, and I found Zürich previews listed for the day before. I’m checking which one starts first."
+            : finding;
         const string progress = "Oh, Blue Cinema has a Wednesday preview listed.";
         const string result = "The regular release starts on Thursday.";
         var preparingProgress = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -326,7 +332,7 @@ public sealed class VoicePipelineConversationTests
             var id = call.ProviderSessionId;
             var owner = delegation.DelegationId!;
             await DrainItemAsync(peer, log, opening);
-            await provider.SendDelegationUpdateAsync(id, owner, Update("milestone", "progress", finding), default);
+            await provider.SendDelegationUpdateAsync(id, owner, Update("milestone", "progress", checkpoint), default);
             await preparingProgress.Task.WaitAsync(TimeSpan.FromSeconds(5));
             if (progressAudible)
             {
