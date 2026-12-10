@@ -46,7 +46,11 @@ public abstract class VoiceCallAuthorization
 public sealed record VoiceInferenceTarget(string Provider, string Model, string? Effort);
 
 /// <summary>A verified routing decision. Null speech delegates the utterance to the discussion.</summary>
-public sealed record VoiceConversationDecision(string? Speech);
+public sealed record VoiceConversationDecision(string? Speech)
+{
+    /// <summary>Optional speech for the call while the canonical discussion works on the delegation.</summary>
+    public string? Acknowledgment { get; init; }
+}
 
 /// <summary>
 /// One call of <c>stt</c> or <c>tts</c> made on behalf of an open voice session. It leaves no content behind:

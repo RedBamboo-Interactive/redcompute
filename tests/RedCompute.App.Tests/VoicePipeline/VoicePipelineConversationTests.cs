@@ -211,6 +211,89 @@ public sealed class VoicePipelineConversationTests
         finally { await provider.CloseVoiceSessionAsync(id, default); }
     }
 
+    [Theory(Timeout = 30_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Starts_Sol_while_Luna_acknowledges_and_gives_the_answer_one_playback_owner(bool acknowledgmentAlreadyAudible)
+    {
+        const string request = "Compare the two calendars.";
+        const string acknowledgment = "Let me compare those.";
+        const string answer = "The first calendar is clearer.";
+        const string fallbackCue = "Please wait for the example.";
+        var ttsStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseTts = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var marks = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var calls = new FakeCalls
+        {
+            SttDefaultText = request,
+            Decide = (_, _) => Task.FromResult<VoiceConversationDecision?>(new(null) { Acknowledgment = acknowledgment }),
+            TtsBody = invocation => (string)invocation.Parameters["text"]! == acknowledgment
+                ? new BlockBeforeFirstAudio(FakeCalls.ToneWav(400, 24000), ttsStarted, releaseTts.Task) : null,
+        };
+        var peer = new FakePeer(manualPlayback: true);
+        var log = new EventLog();
+        var provider = NewProvider(Config(options =>
+        {
+            Enable(options);
+            options["waitPhraseDelayMs"] = 50;
+            options["waitPhrase"] = fallbackCue;
+        }), _ => { }, calls, _ => peer);
+        provider.Trace = (_, stage, _) => marks.Enqueue(stage);
+        await provider.StartAsync();
+        var created = await provider.CreateVoiceSessionAsync(Request(), log.Sink, default);
+        var id = created.ProviderSessionId;
+        await log.WaitForType("session.started");
+        try
+        {
+            peer.Say();
+            var delegation = await log.WaitForType("session.delegation.created");
+            await ttsStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal(request, Assert.Single(log.Of("session.input_transcript.delta")).Delta);
+            Assert.DoesNotContain("acknowledgment_first_tx_frame", marks);
+            Assert.Equal(0, peer.Playback.QueuedSamples);
+
+            if (acknowledgmentAlreadyAudible)
+            {
+                releaseTts.SetResult();
+                Assert.True(await UntilAsync(() => peer.Playback.QueuedSamples > 0));
+                Assert.True(peer.TakeFrame(new short[PlaybackBuffer.FrameSamples]));
+                Assert.Contains("acknowledgment_first_tx_frame", marks);
+            }
+
+            await provider.SendDelegationUpdateAsync(id, delegation.DelegationId!, Update("thinking", "thinking", ""), default);
+            await Task.Delay(120);
+            await provider.SendDelegationUpdateAsync(id, delegation.DelegationId!, Update("result", "commentary", answer), default);
+            await DrainItemAsync(peer, log, answer);
+
+            var stages = marks.ToArray();
+            var caption = Assert.Single(log.Of("session.output_transcript.delta"));
+            Assert.Equal(answer + " ", caption.Delta);
+            Assert.Equal(delegation.DelegationId, caption.DelegationId);
+            Assert.Single(log.Of("session.delegation.created"));
+            Assert.Empty(log.Of("session.delegation.cancelled"));
+            Assert.DoesNotContain("cue_first_tx_frame", stages);
+            Assert.Single(calls.SpokenTexts, text => text == fallbackCue);
+            var acknowledgmentEnd = Array.IndexOf(stages, "acknowledgment_playback_complete");
+            var answerStart = Array.IndexOf(stages, "speech_first_tx_frame");
+            Assert.True(answerStart >= 0);
+            if (acknowledgmentAlreadyAudible)
+                Assert.InRange(acknowledgmentEnd, 0, answerStart - 1);
+            else
+                Assert.DoesNotContain("acknowledgment_first_tx_frame", stages);
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    private sealed class BlockBeforeFirstAudio(byte[] body, TaskCompletionSource started, Task release) : MemoryStream(body)
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            started.TrySetResult();
+            await release.WaitAsync(cancellationToken);
+            return await base.ReadAsync(buffer, cancellationToken);
+        }
+    }
+
     private sealed class WarmFixture : IVoiceConversationModel
     {
         public int Turns { get; private set; }

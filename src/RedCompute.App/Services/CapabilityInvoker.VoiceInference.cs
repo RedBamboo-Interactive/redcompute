@@ -13,8 +13,12 @@ public sealed partial class CapabilityInvoker
     private const string CodexVoiceOutput = """
         Your ordinary output goes directly to speech. For a conversational reply, write only the words to say,
         in one or two short plain sentences. No JSON, labels, quotes around the answer, or stage directions.
-        If the request requires delegation, output exactly __LEAF_DELEGATE__ by itself.
-        Do not speak a promise to do the work or combine the handoff signal with spoken text.
+        A request to remember, save, or recall information about the person is work, even if you could guess
+        or give general advice. A greeting or social aside does not change the work route.
+        If the request requires work, write __LEAF_DELEGATE__ on the first line and one short, natural
+        acknowledgment on the second line. Make it specific to the request. The deep session handles the work
+        while the acknowledgment is spoken. Acknowledge the intent without stating a result, inventing progress,
+        or making an external commitment. Never read the handoff marker aloud.
         """;
     internal Func<string, string, IReadOnlyList<(string Role, string Content)>, CancellationToken, Task<string?>>
         OllamaVoiceCompletion { get; init; } =
@@ -127,12 +131,21 @@ public sealed partial class CapabilityInvoker
     {
         var text = raw?.Trim();
         if (text == VoiceHandoff) return new(null);
-        if (text is not { Length: > 0 and <= 240 } || text[0] is '{' or '['
-            || text.Contains(VoiceHandoff, StringComparison.OrdinalIgnoreCase) || text.Any(char.IsControl)
-            || text.Contains('`') || text.Contains("://", StringComparison.Ordinal))
-            return null;
-        return new(text);
+        if (text is null) return null;
+
+        int lineEnd = text.IndexOf('\n');
+        if (lineEnd >= 0 && text[..lineEnd].TrimEnd('\r') == VoiceHandoff)
+        {
+            var acknowledgment = text[(lineEnd + 1)..].Trim();
+            return new(null) { Acknowledgment = IsPlainVoiceText(acknowledgment, 120) ? acknowledgment : null };
+        }
+        return IsPlainVoiceText(text, 240) ? new(text) : null;
     }
+
+    private static bool IsPlainVoiceText(string text, int maximumLength)
+        => text.Length > 0 && text.Length <= maximumLength && text[0] is not ('{' or '[')
+            && !text.Contains(VoiceHandoff, StringComparison.OrdinalIgnoreCase) && !text.Any(char.IsControl)
+            && !text.Contains('`') && !text.Contains("://", StringComparison.Ordinal);
 
     private static VoiceConversationDecision? ReadVoiceDecision(VoiceInferenceTarget target, string? raw)
     {

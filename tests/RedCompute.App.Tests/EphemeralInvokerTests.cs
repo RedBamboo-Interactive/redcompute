@@ -46,6 +46,19 @@ public sealed class EphemeralInvokerTests
         Assert.Null(CapabilityInvoker.ReadCodexVoiceDecision(raw));
     }
 
+    [Theory]
+    [InlineData("__LEAF_DELEGATE__\nLet me compare those.", "Let me compare those.")]
+    [InlineData("__LEAF_DELEGATE__\r\nJe regarde les deux options.", "Je regarde les deux options.")]
+    [InlineData("__LEAF_DELEGATE__\nI will check.\nThat is all.", null)]
+    [InlineData("__LEAF_DELEGATE__\nhttps://example.test", null)]
+    public void Codex_voice_can_acknowledge_an_explicit_handoff(string raw, string? acknowledgment)
+    {
+        var result = CapabilityInvoker.ReadCodexVoiceDecision(raw);
+        Assert.NotNull(result);
+        Assert.Null(result.Speech);
+        Assert.Equal(acknowledgment, result.Acknowledgment);
+    }
+
     // ---- who may call -------------------------------------------------------------------------------------
 
     [Fact]
