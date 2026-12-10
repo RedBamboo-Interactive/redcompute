@@ -13,7 +13,7 @@ namespace RedCompute.Plugin.Codex;
 
 public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEventSource, IJobExtendedProvider,
     ISessionProvider, IIdleSessionParkingProvider, IImageAttachmentSupportProvider, IProviderUsageSource,
-    ICliVersionManagedProvider, ISessionInferenceSettings
+    ICliVersionManagedProvider, ISessionInferenceSettings, IReusableToolFreeCompletionProvider
 {
     private readonly string _capabilitySlug;
     private readonly CodexSessionService _codex;
@@ -440,7 +440,10 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
             result.Isolation, result.IsolationMechanism, result.NativeResponseSchema);
     }
 
-    private static string BuildGeneratePrompt(string? system, string messagesJson, int maxTokens)
+    public Task<IReusableToolFreeCompletion?> OpenToolFreeCompletionAsync(string model, CancellationToken ct)
+        => _codex.OpenWarmToolFreeCompletionAsync(model, ct);
+
+    internal static string BuildGeneratePrompt(string? system, string messagesJson, int maxTokens)
     {
         using var doc = JsonDocument.Parse(messagesJson);
         if (doc.RootElement.ValueKind != JsonValueKind.Array)

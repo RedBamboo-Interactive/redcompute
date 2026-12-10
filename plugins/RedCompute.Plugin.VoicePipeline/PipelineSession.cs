@@ -168,6 +168,7 @@ internal sealed class PipelineSession
 
     public void Start()
     {
+        _conversation?.Start(_life.Token);
         _pump = Run("events", PumpAsync);
         _tasks.Add(Run("rx", RxLoopAsync));
         _tasks.Add(Run("turns", TurnLoopAsync));
@@ -299,6 +300,8 @@ internal sealed class PipelineSession
             if (channelOpen) await Task.Delay(100).ConfigureAwait(false); // let the last message leave the data channel
             Safe.Run(_peer.Dispose, _log);
             await Task.WhenAny(Task.WhenAll(_tasks), Task.Delay(2000)).ConfigureAwait(false);
+            if (_conversation is not null)
+                await _conversation.DisposeAsync().ConfigureAwait(false);
         }
         catch (Exception ex) { _log($"[voice-pipeline] {_id}: closing failed ({ex.GetType().Name})"); }
         finally { _closed.TrySetResult(); }

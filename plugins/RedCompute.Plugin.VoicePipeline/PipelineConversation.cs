@@ -4,7 +4,7 @@ using RedCompute.PluginSdk;
 namespace RedCompute.Plugin.VoicePipeline;
 
 /// <summary>Bounded, call-scoped context. Canonical history stays with Nova.</summary>
-internal sealed class PipelineConversation
+internal sealed class PipelineConversation : IAsyncDisposable
 {
     private const int RecentLimit = 10;
     private readonly IVoiceCapabilityCalls _calls;
@@ -14,6 +14,7 @@ internal sealed class PipelineConversation
     private readonly object _gate = new();
     private readonly Queue<VoiceHistoryMessage> _recent = new();
     private Task<VoiceConversationDecision?>? _inFlight;
+    private Task<IVoiceConversationModel?>? _warming;
 
     public PipelineConversation(IVoiceCapabilityCalls calls, VoiceSessionCreateRequest request, VoicePipelineSettings settings)
     {
@@ -36,6 +37,29 @@ internal sealed class PipelineConversation
             if (message.Role is "user" or "assistant") Remember(message.Role, message.Content);
     }
 
+    public void Start(CancellationToken ct) => _warming = WarmAsync(ct);
+
+    private async Task<IVoiceConversationModel?> WarmAsync(CancellationToken ct)
+    {
+        try { return await _calls.OpenVoiceConversationAsync(_authorization, ct).ConfigureAwait(false); }
+        catch { return null; } // A failed warm-up leaves the ordinary reply path usable.
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_warming is not null && await _warming.ConfigureAwait(false) is { } warmed)
+            await warmed.DisposeAsync().ConfigureAwait(false);
+    }
+
+    private async Task<VoiceConversationDecision?> DecideAsync(int pendingDelegations,
+        IReadOnlyList<VoiceHistoryMessage> messages, CancellationToken ct)
+    {
+        var system = _system + $"\nOpen delegated tasks in this call: {pendingDelegations}.";
+        if (_warming is not null && await _warming.WaitAsync(ct).ConfigureAwait(false) is { } warmed)
+            return await warmed.DecideAsync(system, messages, ct).ConfigureAwait(false);
+        return await _calls.DecideVoiceTurnAsync(_authorization, system, messages, ct).ConfigureAwait(false);
+    }
+
     public void Remember(string role, string text)
     {
         if (string.IsNullOrWhiteSpace(text)) return;
@@ -55,8 +79,7 @@ internal sealed class PipelineConversation
         budget.CancelAfter(_timeoutMs);
         try
         {
-            _inFlight = _calls.DecideVoiceTurnAsync(_authorization,
-                _system + $"\nOpen delegated tasks in this call: {pendingDelegations}.", messages, budget.Token);
+            _inFlight = DecideAsync(pendingDelegations, messages, budget.Token);
             var decision = await _inFlight.WaitAsync(budget.Token).ConfigureAwait(false);
             if (decision?.Speech is not { Length: > 0 and <= 240 } speech
                 || speech.Any(char.IsControl) || speech.Contains('`') || speech.Contains("://", StringComparison.Ordinal))

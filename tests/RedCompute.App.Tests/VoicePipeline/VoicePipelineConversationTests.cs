@@ -80,6 +80,46 @@ public sealed class VoicePipelineConversationTests
         finally { await provider.CloseVoiceSessionAsync(id, default); }
     }
 
+    [Fact(Timeout = 30_000)]
+    public async Task Warm_lane_speaks_directly_and_is_disposed_with_the_call()
+    {
+        var warm = new WarmFixture();
+        var calls = new FakeCalls { SttDefaultText = "Hello Nova.", WarmModel = warm };
+        var peer = new FakePeer(manualPlayback: true);
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, Enable);
+        try
+        {
+            peer.Say();
+            await DrainItemAsync(peer, log, "Hi, good to hear you.");
+            Assert.Equal(1, warm.Turns);
+            Assert.Empty(log.Of("session.delegation.created"));
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+
+        Assert.True(warm.Disposed);
+    }
+
+    private sealed class WarmFixture : IVoiceConversationModel
+    {
+        public int Turns { get; private set; }
+        public bool Disposed { get; private set; }
+
+        public Task<VoiceConversationDecision?> DecideAsync(string system, IReadOnlyList<VoiceHistoryMessage> messages,
+            CancellationToken ct)
+        {
+            Turns++;
+            Assert.Equal("Hello Nova.", messages[^1].Content);
+            return Task.FromResult<VoiceConversationDecision?>(new("Hi, good to hear you."));
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            Disposed = true;
+            return ValueTask.CompletedTask;
+        }
+    }
+
     private static async Task DrainItemAsync(FakePeer peer, EventLog log, string text)
     {
         Assert.True(await UntilAsync(() => peer.Playback.QueuedSamples > 0));

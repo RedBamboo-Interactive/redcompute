@@ -106,6 +106,11 @@ internal sealed class FakeCalls : IVoiceCapabilityCalls
     public Func<EphemeralInvocation, Stream?>? TtsBody { get; set; }
     public Func<IReadOnlyList<VoiceHistoryMessage>, CancellationToken, Task<VoiceConversationDecision?>>? Decide { get; set; }
 
+    public IVoiceConversationModel? WarmModel { get; set; }
+
+    public Task<IVoiceConversationModel?> OpenVoiceConversationAsync(VoiceCallAuthorization authorization, CancellationToken ct)
+        => Task.FromResult(WarmModel);
+
     public Task<VoiceConversationDecision?> DecideVoiceTurnAsync(VoiceCallAuthorization authorization, string system,
         IReadOnlyList<VoiceHistoryMessage> messages, CancellationToken ct)
         => Decide?.Invoke(messages, ct) ?? Task.FromResult<VoiceConversationDecision?>(null);

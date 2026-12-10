@@ -25,13 +25,58 @@ public sealed partial class CapabilityInvoker
         return schema!;
     }
 
+    public async Task<IVoiceConversationModel?> OpenVoiceConversationAsync(VoiceCallAuthorization authorization,
+        CancellationToken ct)
+    {
+        var grant = _voice?.Authorize(authorization);
+        if (grant?.InferenceTarget is not { } target || string.IsNullOrWhiteSpace(target.Model)
+            || _registry?.Get("ai-session")?.Providers.TryGetValue(target.Provider, out var backend) != true
+            || backend is not IReusableToolFreeCompletionProvider provider)
+            return null;
+
+        using var start = CancellationTokenSource.CreateLinkedTokenSource(ct, grant.SessionToken);
+        start.CancelAfter(TimeSpan.FromSeconds(12));
+        if (await backend.GetStatusAsync(start.Token).ConfigureAwait(false) != BackendStatus.Running)
+            return null;
+        var runtime = await provider.OpenToolFreeCompletionAsync(target.Model, start.Token).ConfigureAwait(false);
+        return runtime is null ? null : new ReusableVoiceConversation(runtime, target, grant.SessionToken);
+    }
+
+    private sealed class ReusableVoiceConversation(IReusableToolFreeCompletion runtime, VoiceInferenceTarget target,
+        CancellationToken sessionToken) : IVoiceConversationModel
+    {
+        public async Task<VoiceConversationDecision?> DecideAsync(string system,
+            IReadOnlyList<VoiceHistoryMessage> messages, CancellationToken ct)
+        {
+            if (!ValidVoicePrompt(system, messages)) return null;
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct, sessionToken);
+            budget.CancelAfter(TimeSpan.FromSeconds(5));
+            var result = await runtime.GenerateAsync(VoiceGenerateRequest(target, system, messages), budget.Token)
+                .ConfigureAwait(false);
+            budget.Token.ThrowIfCancellationRequested();
+            return result.Success && result.Isolation == SessionIsolation.VerifiedToolFree
+                ? ReadVoiceDecision(result.Text) : null;
+        }
+
+        public ValueTask DisposeAsync() => runtime.DisposeAsync();
+    }
+
+    private static bool ValidVoicePrompt(string system, IReadOnlyList<VoiceHistoryMessage> messages)
+        => system.Length <= 5_000 && messages.Count is >= 1 and <= 16 && messages[^1].Role == "user"
+            && messages.All(message => message.Role is ("user" or "assistant") && message.Content is { Length: <= 1_500 });
+
+    private static SessionGenerateRequest VoiceGenerateRequest(VoiceInferenceTarget target, string system,
+        IReadOnlyList<VoiceHistoryMessage> messages) =>
+        new(target.Model, system + "\n\n" + VoiceDecisionSchema.PromptInstruction(),
+            JsonSerializer.Serialize(messages, JsonSerializerOptions.Web), 120, target.Effort,
+            RequireToolFree: true, ResponseSchema: VoiceDecisionSchema);
+
     public async Task<VoiceConversationDecision?> DecideVoiceTurnAsync(VoiceCallAuthorization authorization, string system,
         IReadOnlyList<VoiceHistoryMessage> messages, CancellationToken ct)
     {
         var grant = _voice?.Authorize(authorization);
         if (grant?.InferenceTarget is not { } target || string.IsNullOrWhiteSpace(target.Model)
-            || system.Length > 5_000 || messages.Count is < 1 or > 16 || messages[^1].Role != "user"
-            || messages.Any(m => m.Role is not ("user" or "assistant") || m.Content is null or { Length: > 1_500 }))
+            || !ValidVoicePrompt(system, messages))
             return null;
 
         using var call = CancellationTokenSource.CreateLinkedTokenSource(ct, grant.SessionToken);
@@ -53,9 +98,7 @@ public sealed partial class CapabilityInvoker
             if (await backend.GetStatusAsync(call.Token).ConfigureAwait(false) != BackendStatus.Running) return null;
             call.Token.ThrowIfCancellationRequested();
             // The same provider contract and schema validation as /ai-session/generate, without a job or transcript write.
-            var request = new SessionGenerateRequest(target.Model, system + "\n\n" + VoiceDecisionSchema.PromptInstruction(),
-                JsonSerializer.Serialize(messages, JsonSerializerOptions.Web), 120, target.Effort,
-                RequireToolFree: true, ResponseSchema: VoiceDecisionSchema);
+            var request = VoiceGenerateRequest(target, system, messages);
             var result = await provider.GenerateAsync(request, call.Token).ConfigureAwait(false);
             call.Token.ThrowIfCancellationRequested();
             return result.Success && result.Isolation == SessionIsolation.VerifiedToolFree

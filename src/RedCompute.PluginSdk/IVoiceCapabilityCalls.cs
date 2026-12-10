@@ -97,6 +97,12 @@ public sealed class EphemeralStream : IAsyncDisposable
 /// session, without leaving the text or the audio in jobs, files or logs. Injected through the provider services and
 /// used when a call is made, not when the plugin is built.
 /// </summary>
+public interface IVoiceConversationModel : IAsyncDisposable
+{
+    Task<VoiceConversationDecision?> DecideAsync(string system, IReadOnlyList<VoiceHistoryMessage> messages,
+        CancellationToken ct);
+}
+
 public interface IVoiceCapabilityCalls
 {
     /// <summary>An ephemeral call whose whole answer is returned in memory.</summary>
@@ -104,6 +110,10 @@ public interface IVoiceCapabilityCalls
 
     /// <summary>An ephemeral call whose answer is read as the backend produces it.</summary>
     Task<EphemeralStream> InvokeEphemeralStreamAsync(EphemeralInvocation invocation, CancellationToken ct);
+
+    /// <summary>Warm the configured reusable model for this authorized call, if supported.</summary>
+    Task<IVoiceConversationModel?> OpenVoiceConversationAsync(VoiceCallAuthorization authorization, CancellationToken ct)
+        => Task.FromResult<IVoiceConversationModel?>(null);
 
     /// <summary>Run the call's pinned tool-free model in memory, using bounded context from its voice provider.</summary>
     Task<VoiceConversationDecision?> DecideVoiceTurnAsync(VoiceCallAuthorization authorization, string system,

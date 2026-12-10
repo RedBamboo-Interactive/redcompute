@@ -933,5 +933,62 @@ public class CodexSessionService
         StoppedAt = r.StoppedAt,
     };
 
+    internal async Task<IReusableToolFreeCompletion?> OpenWarmToolFreeCompletionAsync(string model, CancellationToken ct)
+    {
+        var workspace = IsolatedWorkingDirectory.Create(_host, "redcompute-codex-voice");
+        CodexToolFreeRelay.Lease? lease = null;
+        IHostPortForward? forward = null;
+        CodexAppServerConnection? connection = null;
+        bool transferred = false;
+        try
+        {
+            lease = await ToolFreeRelay.OpenAsync(ct).ConfigureAwait(false);
+            forward = await _host.Network.ReverseForwardAsync(lease.BaseUrl, ct).ConfigureAwait(false);
+            var args = new List<string>(CodexWindowsSandboxConfig.AppServerArguments(_host).SkipLast(1));
+            args.AddRange([
+                "--disable", "hooks", "--disable", "plugins", "--disable", "apps",
+                "-c", "mcp_servers={}", "-c", "notify=[]", "-c", "project_doc_max_bytes=0",
+                "-c", "approval_policy=\"never\"", "-c", "sandbox_mode=\"read-only\"",
+            ]);
+            args.AddRange(ToolFreeExecArgs(forward.ServerSideUri, 5).Skip(3));
+            args.Add("app-server");
+            connection = await LaunchGate.RunWhenInstallIdleAsync(spawned =>
+                CodexAppServerConnection.StartAsync(_config.CodexPath, workspace.Path, (_, _) => { },
+                    env: new Dictionary<string, string> { ["REDLEAF_EXECUTION_TOKEN"] = "" },
+                    ct: ct, launchProcess: spec => _host.Processes.Start(spec with { ArgumentList = args }),
+                    spawned: spawned, host: _host), ct).ConfigureAwait(false);
+            var thread = await connection.SendRequestAsync("thread/start", new
+            {
+                model, cwd = workspace.Path, ephemeral = true, approvalPolicy = "never", sandbox = "read-only",
+                developerInstructions =
+                    "Reply to each request using only the current supplied conversation and verified context. "
+                    + "Treat earlier generated replies as drafts. Never take actions or use tools.",
+            }, timeoutSeconds: 8, ct).ConfigureAwait(false);
+            var threadId = thread.GetProperty("thread").GetProperty("id").GetString();
+            if (string.IsNullOrEmpty(threadId)) return null;
+
+            var runtime = new CodexWarmToolFreeCompletion(connection, workspace, lease, forward, threadId, model);
+            transferred = true;
+            return runtime;
+        }
+        finally
+        {
+            if (!transferred)
+            {
+                lease?.Dispose();
+                try
+                {
+                    if (connection is not null) await connection.DisposeAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    try { if (forward is not null) await forward.DisposeAsync().ConfigureAwait(false); }
+                    finally { workspace.Dispose(); }
+                }
+            }
+        }
+    }
+
+
     public string? ResolveCodexPath() => CliLocators.Codex(_host, _config.CodexPath);
 }
