@@ -20,6 +20,7 @@ public sealed partial class TranscriptPagingTests
             null, new LiveSequences(), compactLive: true);
         var input = JsonSerializer.Serialize(new { file_path = "fixture.txt", content = new string('a', 220_000) });
         const string resultInput = """{"distinct":true}""";
+        const string exactTurn = "voice:vs_dune:deleg_1:user";
         var resultText = "Error " + new string('b', 180_000);
         var call = new UnifiedStreamEvent
         {
@@ -56,6 +57,7 @@ public sealed partial class TranscriptPagingTests
             {
                 Type = "tool_result", ToolInput = resultInput, ToolResult = resultText, Content = resultText,
                 MessageId = call.MessageId, MessageUid = call.MessageUid, ParentToolUseId = call.ParentToolUseId,
+                TurnId = exactTurn,
                 Phase = call.Phase, OriginProvider = call.OriginProvider,
             });
             pipeline.MirrorMessages([result, final]);
@@ -76,6 +78,7 @@ public sealed partial class TranscriptPagingTests
         Assert.Equal(input, durable[0].GetProperty("tool_input").GetString());
         Assert.Equal(resultInput, durable[1].GetProperty("tool_input").GetString());
         Assert.Equal("tool-output", durable[1].GetProperty("payload_kind").GetString());
+        Assert.Equal(exactTurn, durable[1].GetProperty("turn_id").GetString());
         Assert.Equal(resultText, Assert.Single(storage.PayloadBodies));
 
         using var handler = new PagingHandler(durable.Select((row, index) => new TestRecord(
@@ -102,6 +105,7 @@ public sealed partial class TranscriptPagingTests
         {
             Provider = Provider, OriginProvider = call.OriginProvider, SessionId = SessionId, Role = "assistant",
             EventType = type, MessageUid = call.MessageUid, ProviderPartId = type, Timestamp = DateTimeOffset.UnixEpoch,
+            TurnId = exactTurn,
             MessageId = type == "text" ? "text-final" : call.MessageId,
             ParentToolUseId = call.ParentToolUseId, ToolInput = toolInput,
             ToolName = type == "tool_use" ? call.ToolName : null,

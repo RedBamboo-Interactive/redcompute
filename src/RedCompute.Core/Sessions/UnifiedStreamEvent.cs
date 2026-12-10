@@ -30,6 +30,8 @@ public class UnifiedStreamEvent
     // the persisted records carry the same value, so a streamed block and its
     // reloaded counterpart resolve to the same id. Null on legacy events.
     public string? MessageUid { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? TurnId { get; init; }
     // The tool call that launched the background work (a subagent) this event belongs to. A child
     // event keeps the launching turn's MessageUid; clients attribute it by this id, never by
     // position or timing. Null for main-loop events.

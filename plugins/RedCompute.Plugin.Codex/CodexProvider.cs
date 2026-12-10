@@ -663,6 +663,7 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
         MessageId = e.MessageId,
         Phase = e.Phase,
         MessageUid = e.MessageUid,
+        TurnId = e.TurnId,
         ParentToolUseId = e.ParentToolUseId,
         RequestId = e.RequestId,
         Kind = e.Kind,
@@ -690,6 +691,7 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
         MessageId = m.MessageId,
         Phase = m.Phase,
         MessageUid = m.MessageUid,
+        TurnId = m.TurnId,
         ParentToolUseId = m.ParentToolUseId,
         Timestamp = m.Timestamp,
     };

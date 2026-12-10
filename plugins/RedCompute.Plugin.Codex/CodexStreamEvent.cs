@@ -18,6 +18,7 @@ public class CodexStreamEvent
     /// without knowing the session's current turn — it is stamped on the way out.
     /// </summary>
     public string? MessageUid { get; set; }
+    public string? TurnId { get; set; }
 
     /// <summary>
     /// Correlation id for a parked question, echoed back to

@@ -127,7 +127,7 @@ public sealed partial class SessionTranscriptPipeline
                     evt.Attachments is { Count: > 0 } ? JsonSerializer.Serialize(evt.Attachments) : null,
                     output,
                     stamp,
-                    evt.ParentToolUseId, evt.OriginProvider));
+                    evt.ParentToolUseId, evt.OriginProvider, evt.TurnId));
 
             _livePayloads[Fingerprint(provider, sessionId, evt.MessageUid, evt.MessageId, output)] = DateTimeOffset.UtcNow;
             Broadcast(provider, sessionId, WithPayload(evt, payloadRef),
@@ -163,6 +163,7 @@ public sealed partial class SessionTranscriptPipeline
                 MessageId = evt.MessageId,
                 Phase = evt.Phase,
                 MessageUid = evt.MessageUid,
+                TurnId = evt.TurnId,
                 ParentToolUseId = evt.ParentToolUseId,
                 TurnOrigin = evt.TurnOrigin,
                 Timestamp = DateTimeOffset.UtcNow,
@@ -217,7 +218,7 @@ public sealed partial class SessionTranscriptPipeline
         if (!string.IsNullOrEmpty(output))
             return PersistSynchronously(() => PersistToolOutputAsync(message.Provider, message.SessionId, message.Role,
                 message.ToolName, message.ToolInput, message.MessageId, message.MessageUid,
-                message.Timestamp, message.AttachmentsJson, output, stamp, message.ParentToolUseId, message.OriginProvider));
+                message.Timestamp, message.AttachmentsJson, output, stamp, message.ParentToolUseId, message.OriginProvider, message.TurnId));
 
         PersistSynchronously(() => _streams.AppendForEntityAsync("session-messages", SessionEntitySlug(message.Provider, message.SessionId),
             InlineData(message, stamp), TranscriptRecordId(stamp),
@@ -271,7 +272,7 @@ public sealed partial class SessionTranscriptPipeline
                             message.Provider, message.SessionId, message.Role,
                             message.ToolName, message.ToolInput, message.MessageId,
                             message.MessageUid, message.Timestamp, message.AttachmentsJson, output,
-                            _sequences.Next(message.Provider, message.SessionId), message.ParentToolUseId, message.OriginProvider));
+                            _sequences.Next(message.Provider, message.SessionId), message.ParentToolUseId, message.OriginProvider, message.TurnId));
                     continue;
                 }
                 catch (Exception ex)
@@ -328,7 +329,8 @@ public sealed partial class SessionTranscriptPipeline
         string output,
         TranscriptStamp stamp,
         string? parentToolUseId,
-        string? originProvider)
+        string? originProvider,
+        string? turnId)
     {
         var bytes = Encoding.UTF8.GetBytes(output);
         var descriptor = await _streams.AppendPayloadForEntityAsync(
@@ -344,6 +346,7 @@ public sealed partial class SessionTranscriptPipeline
                 tool_input = toolInput,
                 message_id = messageId,
                 message_uid = messageUid,
+                turn_id = turnId,
                 parent_tool_use_id = parentToolUseId,
                 epoch = stamp.Epoch,
                 sequence = stamp.Sequence,
@@ -491,6 +494,7 @@ public sealed partial class SessionTranscriptPipeline
         MessageId = evt.MessageId,
         Phase = evt.Phase,
         MessageUid = evt.MessageUid,
+        TurnId = evt.TurnId,
         ParentToolUseId = evt.ParentToolUseId,
         TurnOrigin = evt.TurnOrigin,
         RequestId = evt.RequestId,
@@ -517,6 +521,7 @@ public sealed partial class SessionTranscriptPipeline
         MessageId = evt.MessageId,
         Phase = evt.Phase,
         MessageUid = evt.MessageUid,
+        TurnId = evt.TurnId,
         ParentToolUseId = evt.ParentToolUseId,
         TurnOrigin = evt.TurnOrigin,
         RequestId = evt.RequestId,
@@ -616,6 +621,7 @@ public sealed partial class SessionTranscriptPipeline
         Content = "The generated image could not be stored safely.",
         MessageId = evt.MessageId,
         MessageUid = evt.MessageUid,
+        TurnId = evt.TurnId,
         ParentToolUseId = evt.ParentToolUseId,
         Epoch = evt.Epoch,
         Sequence = evt.Sequence,

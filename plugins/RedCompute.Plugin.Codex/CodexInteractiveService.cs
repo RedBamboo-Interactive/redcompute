@@ -1942,6 +1942,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         else
             evt.MessageUid = session.CurrentTurnUid ??= Guid.NewGuid().ToString("N");
 
+        evt.TurnId = turnId;
         if (broadcast) StreamEvent?.Invoke(session.Info.Id, evt);
         else if (evt.Type == "thinking" && !evt.IsPartial)
         {
