@@ -1142,7 +1142,7 @@ internal sealed class PipelineSession
                 lock (_state)
                 {
                     if (item.Epoch != _epoch || ct.IsCancellationRequested || IsClosing ||
-                        !_pendingCaptions.Contains(item) || glyphs.Length == 0) return;
+                        !_pendingCaptions.Contains(item) || glyphs.Length <= 1) return;
 
                     int duration = audio.TotalSamples;
                     // A streaming provider may still be generating the sentence. Until its duration is
@@ -1150,10 +1150,11 @@ internal sealed class PipelineSession
                     int count = duration > 0
                         ? (int)((long)samples * glyphs.Length / duration)
                         : (int)((long)samples * 13 / PlaybackBuffer.SampleRate);
-                    count = Math.Clamp(count, 1, glyphs.Length);
+                    // Only the completed-sentence event publishes the entire sentence.
+                    count = Math.Clamp(count, 1, glyphs.Length - 1);
                     if (count <= shown) return;
                     shown = count;
-                    var preview = count < glyphs.Length ? text[..glyphs[count]] : text;
+                    var preview = text[..glyphs[count]];
                     Emit("session.output_transcript.preview", delta: preview, delegationId: item.DelegationId,
                         captionId: item.CaptionId, captionReason: spokenCue ? stage : null,
                         utteranceId: item.UtteranceId, speechId: item.CaptionId, updateId: item.UpdateId);
