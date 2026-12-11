@@ -495,6 +495,54 @@ public sealed class VoicePipelineProviderTests
     }
 
     [Fact(Timeout = 10_000)]
+    public async Task Rolling_preview_recognizes_only_the_audio_after_a_usable_quiet_prefix()
+    {
+        var calls = new FakeCalls { SttDefaultText = "First phrase" };
+        var speech = new SpeechCapabilities(calls, new FakeAuthorization(),
+            new VoicePipelineSettings { SttProvider = "stt-local" }, "tts-test", "voice");
+        var detector = new TurnDetector();
+        var tone = Enumerable.Repeat((short)6000, TurnDetector.FrameSamples).ToArray();
+        for (int i = 0; i < 30; i++) detector.Feed(tone);
+        for (int i = 0; i < 16; i++) detector.Feed(new short[TurnDetector.FrameSamples]);
+        var prefix = Assert.IsType<SttPrefix>(speech.StartQuietPrefix(detector, null, default));
+        Assert.True((await prefix.Recognition).Ok);
+
+        calls.SttDefaultText = "Second phrase";
+        for (int i = 0; i < 40; i++) detector.Feed(tone);
+        var preview = Assert.IsType<SttPreview>(speech.StartPreview(detector, prefix, default));
+        var outcome = await preview.Recognition;
+        Assert.True(outcome.Ok);
+        Assert.Equal("First phrase Second phrase", SpeechCapabilities.PreviewText(preview.Prefix, outcome.Segments));
+        var wav = Convert.FromBase64String((string)calls.SttCalls[1].Parameters["audio_base64"]!);
+        Assert.Equal((preview.EndSample - prefix.EndSample) * sizeof(short) + 44, wav.Length);
+    }
+
+    [Fact(Timeout = 10_000)]
+    public async Task Final_transcription_can_show_an_inflight_prefix_before_its_tail_finishes()
+    {
+        var prefixResult = new TaskCompletionSource<SttOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var shown = new TaskCompletionSource<(int Samples, string Text)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tailGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new FakeCalls { SttDefaultText = "Second phrase", BeforeStt = (_, ct) => tailGate.Task.WaitAsync(ct) };
+        var speech = new SpeechCapabilities(calls, new FakeAuthorization(),
+            new VoicePipelineSettings { SttProvider = "stt-local" }, "tts-test", "voice");
+        var prefix = new SttPrefix(1600, prefixResult.Task, null);
+        var final = speech.TranscribeAsync(new short[3200], prefix, default, (samples, text) => shown.TrySetResult((samples, text)));
+
+        prefixResult.SetResult(new SttOutcome([("First phrase", 0.05)], null));
+        try
+        {
+            Assert.Equal((1600, "First phrase"), await shown.Task.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.False(final.IsCompleted);
+        }
+        finally { tailGate.TrySetResult(); }
+
+        var outcome = await final;
+        Assert.Equal("First phrase Second phrase", GhostFilter.Filter(outcome.Segments!).Text);
+        Assert.Single(calls.SttCalls);
+    }
+
+    [Fact(Timeout = 10_000)]
     public async Task A_short_open_turn_gets_a_preview_before_silence_and_commits_once()
     {
         var calls = new FakeCalls { SttDefaultText = "Good morning" };

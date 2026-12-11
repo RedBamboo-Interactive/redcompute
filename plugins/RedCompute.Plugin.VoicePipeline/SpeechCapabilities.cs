@@ -14,6 +14,9 @@ internal sealed record SttOutcome(IReadOnlyList<(string? Text, double NoSpeechPr
 /// <summary>One non-overlapping phrase already submitted for recognition during the open microphone turn.</summary>
 internal sealed record SttPrefix(int EndSample, Task<SttOutcome> Recognition, SttPrefix? Previous);
 
+/// <summary>A provisional snapshot of audio after an already recognized quiet prefix.</summary>
+internal sealed record SttPreview(int EndSample, SttPrefix? Prefix, Task<SttOutcome> Recognition);
+
 /// <summary>
 /// The pipeline's side of <see cref="IVoiceCapabilityCalls"/>, for one voice session: speech to text and text to
 /// speech with the session's authorization, with each provider named exactly (there is no fallback to the active
@@ -54,27 +57,36 @@ internal sealed class SpeechCapabilities
         return new(end, work, previous);
     }
 
-    public Task<SttOutcome>? StartPreview(TurnDetector detector, CancellationToken ct)
+    public SttPreview? StartPreview(TurnDetector detector, SttPrefix? prefix, CancellationToken ct)
     {
-        if (_settings.SttProvider != "stt-local" || ct.IsCancellationRequested || !_recognizer.Wait(0)) return null;
-        var pcm = detector.CopySpeechSlice(0, detector.CapturedSamples);
-        return Task.Run(() => TranscribeAcquiredAsync(pcm, Math.Min(2000, _settings.SttTimeoutMs), ct));
+        if (_settings.SttProvider != "stt-local" || ct.IsCancellationRequested) return null;
+        int end = detector.CapturedSamples;
+        if (prefix is not null &&
+            (!prefix.Recognition.IsCompletedSuccessfully || !HasSpeech(prefix.Recognition.Result))) prefix = null;
+        int start = prefix?.EndSample ?? 0;
+        if (end <= start || !_recognizer.Wait(0)) return null;
+        var pcm = detector.CopySpeechSlice(start, end);
+        var recognition = Task.Run(() => TranscribeAcquiredAsync(pcm, Math.Min(2000, _settings.SttTimeoutMs), ct));
+        return new(end, prefix, recognition);
     }
 
-    public static string PreviewText(SttPrefix prefix)
+    public static string PreviewText(SttPrefix? prefix,
+        IReadOnlyList<(string? Text, double NoSpeechProb)>? tail = null)
     {
         var ordered = new Stack<SttPrefix>();
         for (var part = prefix; part is not null; part = part.Previous) ordered.Push(part);
         var segments = new List<(string? Text, double NoSpeechProb)>();
         foreach (var part in ordered)
         {
-            if (!part.Recognition.IsCompletedSuccessfully || !HasSpeech(part.Recognition.Result)) break;
+            if (!part.Recognition.IsCompletedSuccessfully || !HasSpeech(part.Recognition.Result)) return "";
             segments.AddRange(part.Recognition.Result.Segments!);
         }
+        if (tail is not null) segments.AddRange(tail);
         return GhostFilter.Filter(segments).Text;
     }
 
-    public async Task<SttOutcome> TranscribeAsync(short[] pcm16k, SttPrefix? prefix, CancellationToken ct)
+    public async Task<SttOutcome> TranscribeAsync(short[] pcm16k, SttPrefix? prefix, CancellationToken ct,
+        Action<int, string>? onPrefix = null)
     {
         if (prefix is not null && prefix.EndSample <= pcm16k.Length)
         {
@@ -91,6 +103,8 @@ internal sealed class SpeechCapabilities
                     break;
                 }
                 segments.AddRange(result.Segments!);
+                if (item.EndSample < pcm16k.Length)
+                    onPrefix?.Invoke(item.EndSample, GhostFilter.Filter(segments).Text);
             }
             if (usable && prefix.EndSample == pcm16k.Length) return new(segments, null);
             if (usable)

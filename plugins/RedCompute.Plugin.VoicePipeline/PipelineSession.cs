@@ -114,7 +114,7 @@ internal sealed class PipelineSession
     private int _delegations, _interrupts, _stale, _sentences, _speechFailures, _sttFailures, _rateLimited;
 
     private sealed record TurnJob(string UtteranceId, DetectedTurn Turn, long StartMs, long EndMs,
-        DateTimeOffset LastVoicedAt, SttPrefix? Prefix);
+        DateTimeOffset LastVoicedAt, SttPrefix? Prefix, int PreviewedSamples, string? PreviewText);
 
     private sealed record OutgoingEvent(VoiceProviderEvent Event, string? CaptionId, bool CaptionFinal, string? Reason);
 
@@ -327,7 +327,8 @@ internal sealed class PipelineSession
         SttPrefix? prefix = null;
         string? utterance = null;
         string? previewText = null;
-        Task<SttOutcome>? snapshot = null;
+        int previewedSamples = 0;
+        SttPreview? snapshot = null;
         SttPrefix? shownPrefix = null;
         CancellationTokenSource? previewLife = null;
         // Short turns may finish before a regular snapshot would start.
@@ -345,6 +346,7 @@ internal sealed class PipelineSession
             previewLife = null;
             snapshot = null;
             shownPrefix = null;
+            previewedSamples = 0;
             previewText = null;
             nextPreviewMs = firstPreviewMs;
             prefix = null;
@@ -394,34 +396,38 @@ internal sealed class PipelineSession
                     && _detector.ConsecutiveVoicedMs >= _settings.BargeInMs
                     && Interlocked.CompareExchange(ref _bargeInLatch, 1, 0) == 0)
                     Interrupt("barge_in");
+                if (turn is null && !_detector.InSpeech)
+                {
+                    EndUtterance(discard: true);
+                    continue;
+                }
+
+                string utteranceId = utterance ??= $"utt_{Guid.NewGuid():N}";
+                void ShowPreview(int endSample, string recognized)
+                {
+                    if (endSample <= previewedSamples || string.IsNullOrWhiteSpace(recognized)) return;
+                    previewedSamples = endSample;
+                    if (previewText == recognized) return;
+                    previewText = recognized;
+                    nextPreviewMs = Math.Max(nextPreviewMs, _detector.VoicedMs + previewIntervalMs);
+                    EmitPreview(utteranceId, recognized);
+                }
+
+                if (snapshot is { Recognition.IsCompleted: true })
+                {
+                    if (snapshot.Recognition.IsCompletedSuccessfully &&
+                        snapshot.Recognition.Result is { Ok: true, Segments: { } segments })
+                        ShowPreview(snapshot.EndSample, SpeechCapabilities.PreviewText(snapshot.Prefix, segments));
+                    snapshot = null;
+                }
+                if (prefix is not null && prefix != shownPrefix && prefix.Recognition.IsCompleted)
+                {
+                    shownPrefix = prefix;
+                    ShowPreview(prefix.EndSample, SpeechCapabilities.PreviewText(prefix));
+                }
+
                 if (turn is null)
                 {
-                    if (!_detector.InSpeech)
-                    {
-                        EndUtterance(discard: true);
-                        continue;
-                    }
-
-                    utterance ??= $"utt_{Guid.NewGuid():N}";
-                    string? recognized = null;
-                    if (snapshot is { IsCompleted: true })
-                    {
-                        if (snapshot.IsCompletedSuccessfully && snapshot.Result is { Ok: true, Segments: { } segments })
-                            recognized = GhostFilter.Filter(segments).Text;
-                        snapshot = null;
-                    }
-                    if (prefix is not null && prefix != shownPrefix && prefix.Recognition.IsCompleted)
-                    {
-                        shownPrefix = prefix;
-                        recognized = SpeechCapabilities.PreviewText(prefix);
-                    }
-                    if (!string.IsNullOrWhiteSpace(recognized) && previewText != recognized)
-                    {
-                        previewText = recognized;
-                        nextPreviewMs = Math.Max(nextPreviewMs, _detector.VoicedMs + previewIntervalMs);
-                        Emit("session.input_transcript.preview", delta: recognized, utteranceId: utterance);
-                        Mark("stt_preview", utterance);
-                    }
                     if (_speech.StartQuietPrefix(_detector, prefix, _life.Token) is { } next)
                     {
                         prefix = next;
@@ -431,7 +437,7 @@ internal sealed class PipelineSession
                         && _turns.Reader.Count == 0 && _detector.VoicedMs >= nextPreviewMs)
                     {
                         previewLife ??= CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
-                        snapshot = _speech.StartPreview(_detector, previewLife.Token);
+                        snapshot = _speech.StartPreview(_detector, shownPrefix, previewLife.Token);
                         if (snapshot is not null)
                         {
                             nextPreviewMs = _detector.VoicedMs + (previewText is null ? firstPreviewMs : previewIntervalMs);
@@ -442,15 +448,21 @@ internal sealed class PipelineSession
                 }
                 long endMs = _audioFrames * TurnDetector.FrameMs;
                 long startMs = Math.Max(0, endMs - _settings.SilenceMs - turn.DurationMs);
-                string utteranceId = utterance ?? $"utt_{Guid.NewGuid():N}";
                 long committedAtMs = _clock.ElapsedMilliseconds;
                 Mark("last_voiced_frame", utteranceId, atMs: _lastVoicedMs);
-                _turns.Writer.TryWrite(new TurnJob(utteranceId, turn, startMs, startMs + turn.DurationMs, _lastVoiced, prefix));
+                _turns.Writer.TryWrite(new TurnJob(utteranceId, turn, startMs, startMs + turn.DurationMs,
+                    _lastVoiced, prefix, previewedSamples, previewText));
                 Mark("turn_detected", utteranceId, atMs: committedAtMs);
                 EndUtterance(discard: false);
             }
         }
         finally { EndUtterance(discard: true); }
+    }
+
+    private void EmitPreview(string utteranceId, string text)
+    {
+        Emit("session.input_transcript.preview", delta: text, utteranceId: utteranceId);
+        Mark("stt_preview", utteranceId);
     }
 
     private void EndPreview(string utteranceId)
@@ -547,7 +559,13 @@ internal sealed class PipelineSession
         }
 
         Mark("stt_start", job.UtteranceId);
-        var stt = await _speech.TranscribeAsync(job.Turn.Pcm, job.Prefix, _life.Token).ConfigureAwait(false);
+        string? preview = job.PreviewText;
+        var stt = await _speech.TranscribeAsync(job.Turn.Pcm, job.Prefix, _life.Token, (samples, text) =>
+        {
+            if (_detector.InSpeech || samples <= job.PreviewedSamples || text.Length == 0 || text == preview) return;
+            preview = text;
+            EmitPreview(job.UtteranceId, text);
+        }).ConfigureAwait(false);
         Mark("stt_done", job.UtteranceId);
         if (!stt.Ok)
         {
