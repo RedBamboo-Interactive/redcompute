@@ -603,9 +603,12 @@ internal sealed class PipelineSession
                 utteranceId: job.UtteranceId);
             Mark("delegation_created", job.UtteranceId, delegationId: delegation.Id);
             // The backend already has its work event. Audio starts on the separate playback queue.
-            if (acknowledgment is not null && !_detector.InSpeech && _turns.Reader.Count == 0)
-                EnqueueSpeech(ItemKind.Acknowledgment, acknowledgment, delta: true,
-                    delegation, prepare: true);
+            Mark(acknowledgment is null ? "acknowledgment_unavailable" : "acknowledgment_usable",
+                job.UtteranceId, delegationId: delegation.Id);
+            if (acknowledgment is null || _detector.InSpeech || _turns.Reader.Count != 0)
+                Mark("acknowledgment_queue_skipped", job.UtteranceId, delegationId: delegation.Id);
+            else
+                EnqueueSpeech(ItemKind.Acknowledgment, acknowledgment, delta: true, delegation, prepare: true);
         }
         Interlocked.Increment(ref _delegations);
         _ = Run("delegation-timers", () => WatchDelegationAsync(delegation));
@@ -656,7 +659,11 @@ internal sealed class PipelineSession
             }
             // This utterance has already committed. A newer microphone turn can preempt fast
             // speech, but the exact deep path still owns any request the fast path hasn't answered.
-            if (_turns.Reader.Count != 0 || _detector.InSpeech) return default;
+            if (_turns.Reader.Count != 0 || _detector.InSpeech)
+            {
+                Mark("model_decision_skipped", job.UtteranceId);
+                return default;
+            }
             if (_routing is { } previous) CancelQuietly(previous);
             _routing = routing;
             voice = _nextVoice;
@@ -665,8 +672,10 @@ internal sealed class PipelineSession
         try
         {
             Mark("model_start", job.UtteranceId);
-            var (sentences, acknowledgment) = await _conversation!.ChooseAsync(text, pending, routing.Token).ConfigureAwait(false);
+            var (sentences, acknowledgment, hasDecision) = await _conversation!.ChooseAsync(text, pending, routing.Token)
+                .ConfigureAwait(false);
             routing.Token.ThrowIfCancellationRequested();
+            if (!hasDecision) Mark("model_decision_unavailable", job.UtteranceId);
             Mark(sentences is null ? "model_delegate" : "model_speak", job.UtteranceId);
             if (sentences is null) return (false, acknowledgment);
 
@@ -701,6 +710,7 @@ internal sealed class PipelineSession
         }
         catch (Exception) when (routing.IsCancellationRequested)
         {
+            Mark("model_decision_cancelled", job.UtteranceId);
             return (IsClosing, null);
         }
         finally
@@ -957,6 +967,8 @@ internal sealed class PipelineSession
         {
             if (IsClosing || sentences.Count == 0 || (delegation is not null && !OwnsDelegation(delegation)))
             {
+                if (kind == ItemKind.Acknowledgment)
+                    Mark("acknowledgment_queue_rejected", delegation?.UtteranceId, delegationId: delegation?.Id);
                 if (firstSentence is { } unused)
                 {
                     CancelQuietly(unused.Life);
@@ -982,8 +994,14 @@ internal sealed class PipelineSession
             if (_speechQueue.Writer.TryWrite(item))
             {
                 if (item.Delta) _pendingCaptions.Add(item);
+                if (kind == ItemKind.Acknowledgment)
+                    Mark("acknowledgment_queue_admitted", item.UtteranceId,
+                        speechId: item.CaptionId, delegationId: item.DelegationId);
                 return;
             }
+            if (kind == ItemKind.Acknowledgment)
+                Mark("acknowledgment_queue_rejected", item.UtteranceId,
+                    speechId: item.CaptionId, delegationId: item.DelegationId);
             Interlocked.Decrement(ref _queuedItems);
             _cues.Remove(item);
             CancelQuietly(item.Cts);

@@ -128,7 +128,7 @@ internal sealed class PipelineConversation : IAsyncDisposable
     public void RememberVerified(string content)
         => Remember("assistant", $"Verified Sol result (source text): {content}");
 
-    public async Task<(IReadOnlyList<string>? Reply, IReadOnlyList<string>? Acknowledgment)> ChooseAsync(
+    public async Task<(IReadOnlyList<string>? Reply, IReadOnlyList<string>? Acknowledgment, bool HasDecision)> ChooseAsync(
         string text, int pendingDelegations, CancellationToken ct)
     {
         if (text.Length > 1_500) return default;
@@ -142,8 +142,8 @@ internal sealed class PipelineConversation : IAsyncDisposable
             system += "\nThis turn asks for an activity recap or challenges its completeness. Hand off to Sol and give only a brief acknowledgment.";
         var decision = await RequestDecisionAsync(system, messages, ct).ConfigureAwait(false);
         return !requiresMemory && decision?.Speech is { } speech
-            ? (SplitSpeech(speech, 240, 2), null)
-            : (null, SplitSpeech(decision?.Acknowledgment, 120, 1));
+            ? (SplitSpeech(speech, 240, 2), null, true)
+            : (null, SplitSpeech(decision?.Acknowledgment, 120, 1), decision is not null);
     }
 
     public async Task<IReadOnlyList<string>?> DescribeProgressAsync(string note, CancellationToken ct)

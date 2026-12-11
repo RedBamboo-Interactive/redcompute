@@ -115,6 +115,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         public HashSet<string> FinalizedExplicitTranscripts { get; } = new(StringComparer.Ordinal);
         public HashSet<string> SeenUpdates { get; } = new(StringComparer.Ordinal);
         public HashSet<string> CancelledDelegations { get; } = new(StringComparer.Ordinal);
+        public HashSet<string>? PendingSolHandoffs { get; init; }
         public Dictionary<string, PendingDelegationUpdate> PendingDelegationUpdates { get; } =
             new(StringComparer.Ordinal);
         // Unsolicited backend updates. Spoken ones wait for a quiet conversation; the
@@ -218,6 +219,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
             CallbackAccessToken = request.CallbackAccessToken,
             CallAuthorization = new SessionCallAuthorization(id),
             InferenceTarget = exactResults ? provider.InferenceTarget : null,
+            PendingSolHandoffs = exactResults ? new(StringComparer.Ordinal) : null,
             CreatedAt = now,
             LastActivityAt = now,
         };
@@ -262,6 +264,8 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         await state.Gate.WaitAsync(ct);
         try
         {
+            if (state.Status is "closing" or "closed" or "error" || state.ErrorCode is "idle_timeout" or "max_lifetime")
+                return false;
             if (state.CancelledDelegations.Contains(delegationId)) return true;
             if (!state.SeenUpdates.Add(update.EventId)) return true;
             var marksSpokenDelivery = update.Kind is "commentary" or "failed";
@@ -286,7 +290,11 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                 await state.Provider.SendDelegationUpdateAsync(
                     state.ProviderSessionId, delegationId, update, ct);
                 state.LastActivityAt = _utcNow();
-                if (marksSpokenDelivery) state.LastSpeechAt = state.LastActivityAt;
+                if (marksSpokenDelivery)
+                {
+                    state.PendingSolHandoffs?.Remove(delegationId);
+                    state.LastSpeechAt = state.LastActivityAt;
+                }
             }
             catch
             {
@@ -587,7 +595,10 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                         await FinalizeExplicitTranscriptAsync(state, $"assistant:{endedSpeech}", evt.TranscriptReason ?? "interrupted");
                     break;
                 case "session.delegation.created":
-                    if (string.IsNullOrWhiteSpace(evt.DelegationId)) break;
+                    if (string.IsNullOrWhiteSpace(evt.DelegationId)
+                        || state.Status is "closing" or "closed" or "error"
+                        || state.ErrorCode is "idle_timeout" or "max_lifetime") break;
+                    state.PendingSolHandoffs?.Add(evt.DelegationId);
                     state.DelegationCount++;
                     if (evt.UtteranceId is null)
                         await FlushUtteranceAsync(state, "delegation", evt.DelegationId, CancellationToken.None);
@@ -602,6 +613,8 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                 case "session.delegation.cancelled":
                     if (string.IsNullOrWhiteSpace(evt.DelegationId)
                         || !state.CancelledDelegations.Add(evt.DelegationId)) break;
+                    if (state.PendingSolHandoffs?.Remove(evt.DelegationId) == true)
+                        state.LastActivityAt = _utcNow();
                     if (state.OpenRole == "assistant" && state.OpenDelegationId == evt.DelegationId)
                         await FlushUtteranceAsync(state, "interrupted", null, CancellationToken.None);
                     if (state.ActiveSpokenDelegationId == evt.DelegationId)
@@ -843,7 +856,8 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         {
             if (state.Status is "closed" or "closing" or "error") return true;
             if (now - state.CreatedAt >= _maxLifetime) reason = "max_lifetime";
-            else if (now - state.LastActivityAt >= _idleTimeout) reason = "idle_timeout";
+            else if (state.PendingSolHandoffs is not { Count: > 0 }
+                && now - state.LastActivityAt >= _idleTimeout) reason = "idle_timeout";
             if (reason is null) return false;
             state.ErrorCode = reason;
             state.ErrorMessage = reason == "idle_timeout"

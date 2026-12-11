@@ -1,3 +1,4 @@
+using RedCompute.App.Services;
 using RedCompute.Plugin.VoicePipeline.Audio;
 using RedCompute.PluginSdk;
 using Xunit;
@@ -15,6 +16,72 @@ public sealed class VoicePipelineConversationTests
         options["conversationModel"] = "fixture-model";
         options["conversationTimeoutMs"] = 150;
         options["fullDuplex"] = true;
+    }
+
+    [Theory(Timeout = 30_000)]
+    [InlineData("__LEAF_DELEGATE__\nI’ll check those two calendars.", true, true)]
+    [InlineData("__LEAF_DELEGATE__\nI’ll check. Give me a moment.", true, false)]
+    [InlineData("__LEAF_DELEGATE__", true, false)]
+    [InlineData(null, false, false)]
+    public async Task Handoff_diagnostics_trace_the_parsed_model_decision_and_queue_without_content(
+        string? modelOutput, bool hasDecision, bool hasUsableCue)
+    {
+        const string acknowledgment = "I’ll check those two calendars.";
+        const string answer = "The first calendar is clearer.";
+        var calls = new FakeCalls
+        {
+            SttDefaultText = "Compare those two calendars.",
+            Decide = (_, _) => Task.FromResult(CapabilityInvoker.ReadCodexVoiceDecision(modelOutput)),
+        };
+        var stages = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        using var peer = new FakePeer(manualPlayback: true);
+        var log = new EventLog();
+        var provider = NewProvider(Config(Enable), stages.Enqueue, calls, _ => peer);
+        await provider.StartAsync();
+        var response = await provider.CreateVoiceSessionAsync(Request(), log.Sink, default);
+        var id = response.ProviderSessionId;
+        await log.WaitForType("session.started");
+        try
+        {
+            peer.Say();
+            var delegation = await log.WaitForType("session.delegation.created");
+            string cueStage = hasUsableCue ? "acknowledgment_usable" : "acknowledgment_unavailable";
+            Assert.True(await UntilAsync(() => stages.Any(line => line.Contains($"stage={cueStage} "))));
+            string cue = Assert.Single(stages, line => line.Contains($"stage={cueStage} "));
+            Assert.Contains($"utteranceId={delegation.UtteranceId} ", cue);
+            Assert.EndsWith($"delegationId={delegation.DelegationId}", cue);
+            string model = Assert.Single(stages, line => line.Contains("stage=model_delegate "));
+            Assert.Contains($"utteranceId={delegation.UtteranceId} ", model);
+            Assert.Equal(!hasDecision, stages.Any(line => line.Contains("stage=model_decision_unavailable ")));
+
+            if (hasUsableCue)
+            {
+                await DrainItemAsync(peer, log, acknowledgment);
+                var caption = Assert.Single(log.Of("session.output_transcript.delta"));
+                string admission = Assert.Single(stages, line => line.Contains("stage=acknowledgment_queue_admitted "));
+                Assert.Contains($"utteranceId={delegation.UtteranceId} speechId={caption.SpeechId} ", admission);
+                Assert.EndsWith($"delegationId={delegation.DelegationId}", admission);
+                Assert.DoesNotContain(stages, line => line.Contains("stage=result_ready "));
+            }
+            else
+            {
+                Assert.DoesNotContain(stages, line => line.Contains("stage=acknowledgment_queue_admitted "));
+                Assert.True(await UntilAsync(() =>
+                    stages.Any(line => line.Contains("stage=acknowledgment_queue_skipped "))));
+                string skipped = Assert.Single(stages, line => line.Contains("stage=acknowledgment_queue_skipped "));
+                Assert.Contains($"utteranceId={delegation.UtteranceId} ", skipped);
+                Assert.EndsWith($"delegationId={delegation.DelegationId}", skipped);
+                Assert.Empty(calls.SpokenTexts);
+            }
+
+            await provider.SendDelegationUpdateAsync(id, delegation.DelegationId!,
+                Update("result", "commentary", answer), default);
+            await DrainItemAsync(peer, log, answer);
+            Assert.Single(log.Of("session.output_transcript.delta"), part => part.TranscriptReason is null);
+            Assert.DoesNotContain(stages, line => line.Contains(calls.SttDefaultText)
+                || line.Contains(acknowledgment) || line.Contains(answer) || line.Contains("__LEAF_DELEGATE__"));
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
     }
 
     [Fact(Timeout = 30_000)]

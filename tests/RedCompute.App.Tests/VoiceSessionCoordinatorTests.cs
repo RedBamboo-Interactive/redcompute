@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Claims;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
+using RedCompute.App.Tests.VoicePipeline;
 using RedCompute.App.Api.Endpoints;
 using RedCompute.App.Services;
 using RedCompute.App.Services.SessionBindings;
@@ -303,6 +304,117 @@ public sealed class VoiceSessionCoordinatorTests
         var snapshot = coordinator.Get(created.Session.Id, "user-1");
         Assert.Equal("closed", snapshot!.State);
         Assert.Equal("idle_timeout", snapshot.ErrorCode);
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task Exact_Sol_result_after_idle_budget_reaches_the_pipeline_once()
+    {
+        const string answer = "The first calendar is clearer.";
+        var now = new DateTimeOffset(2026, 12, 11, 18, 48, 41, TimeSpan.Zero);
+        var callbacks = new RecordingHandler();
+        var coordinator = new VoiceSessionCoordinator(
+            new HttpClient(callbacks), (_, _) => { }, "http://127.0.0.1:18804",
+            watchdogInterval: TimeSpan.FromHours(1), utcNow: () => now);
+        var calls = new FakeCalls { SttDefaultText = "Compare the two calendars." };
+        using var peer = new FakePeer();
+        var provider = VoicePipelineTestKit.NewProvider(VoicePipelineTestKit.Config(), _ => { }, calls, _ => peer);
+        await provider.StartAsync();
+        var call = await coordinator.CreateAsync(provider, Start("offer") with
+        {
+            Model = provider.DefaultModel,
+            Voice = "tts-test/Serena",
+            AcceptsExactTurnResults = true,
+        }, default, boundSessionSupportsExactTurnResults: true);
+        try
+        {
+            Assert.True(await VoicePipelineTestKit.UntilAsync(
+                () => coordinator.Get(call.Session.Id, "user-1")?.State == "connected"));
+            peer.Say();
+            string? delegationId = null;
+            Assert.True(await VoicePipelineTestKit.UntilAsync(() =>
+            {
+                lock (callbacks.Bodies)
+                {
+                    foreach (var body in callbacks.Bodies.Where(
+                        body => body.GetProperty("type").GetString() == "voice.delegation.created"))
+                        delegationId = body.GetProperty("data").GetProperty("delegationId").GetString();
+                    return delegationId is not null;
+                }
+            }));
+
+            now = now.AddSeconds(64);
+            Assert.False(await coordinator.ExpireIfInactiveAsync(call.Session.Id, now));
+
+            var update = new VoiceDelegationUpdate("result-1", "commentary", answer);
+            Assert.True(await coordinator.UpdateDelegationAsync(call.Session.Id, delegationId!, update,
+                "user-1", false, default));
+            Assert.True(await coordinator.UpdateDelegationAsync(call.Session.Id, delegationId!, update,
+                "user-1", false, default));
+            Assert.True(await VoicePipelineTestKit.UntilAsync(() =>
+                peer.Sent.Any(message => message.Contains(answer, StringComparison.Ordinal))));
+            Assert.Single(peer.Sent, message => message.Contains(answer, StringComparison.Ordinal));
+            Assert.Equal([answer], calls.SpokenTexts);
+
+            Assert.False(await coordinator.ExpireIfInactiveAsync(call.Session.Id, now.AddSeconds(59)));
+            Assert.True(await coordinator.ExpireIfInactiveAsync(call.Session.Id, now.AddSeconds(61)));
+            Assert.Equal("idle_timeout", coordinator.Get(call.Session.Id, "user-1")!.ErrorCode);
+        }
+        finally { await coordinator.CloseAsync(call.Session.Id, "user-1", false, default); }
+    }
+
+    [Fact]
+    public async Task Remaining_Sol_handoffs_protect_the_call_until_the_last_one_settles()
+    {
+        var now = new DateTimeOffset(2026, 12, 11, 18, 48, 41, TimeSpan.Zero);
+        var provider = new FakeVoiceProvider { SupportsExactTurnResults = true };
+        var coordinator = new VoiceSessionCoordinator(
+            new HttpClient(new RecordingHandler()), (_, _) => { }, "http://127.0.0.1:18804",
+            watchdogInterval: TimeSpan.FromHours(1), utcNow: () => now);
+        var call = await coordinator.CreateAsync(provider, Start("offer") with { AcceptsExactTurnResults = true },
+            default, boundSessionSupportsExactTurnResults: true);
+        await provider.Emit(new("session.delegation.created", "first", DelegationId: "task-1"));
+        await provider.Emit(new("session.delegation.created", "second", DelegationId: "task-2"));
+
+        Assert.True(await coordinator.UpdateDelegationAsync(call.Session.Id, "task-1",
+            new("failure", "failed", "Unavailable"), "user-1", false, default));
+        Assert.True(await coordinator.UpdateDelegationAsync(call.Session.Id, "task-2",
+            new("progress", "progress", "Checking"), "user-1", false, default));
+        now = now.AddSeconds(64);
+        Assert.False(await coordinator.ExpireIfInactiveAsync(call.Session.Id, now));
+
+        await provider.Emit(new("session.delegation.cancelled", "cancelled", DelegationId: "task-2"));
+        Assert.False(await coordinator.ExpireIfInactiveAsync(call.Session.Id, now.AddSeconds(59)));
+        Assert.True(await coordinator.ExpireIfInactiveAsync(call.Session.Id, now.AddSeconds(61)));
+        Assert.Equal(1, provider.CloseCount);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Pending_Sol_handoff_cannot_extend_explicit_close_or_the_absolute_lifetime(bool explicitClose)
+    {
+        var now = new DateTimeOffset(2026, 12, 11, 18, 48, 41, TimeSpan.Zero);
+        var provider = new FakeVoiceProvider { SupportsExactTurnResults = true };
+        var coordinator = new VoiceSessionCoordinator(
+            new HttpClient(new RecordingHandler()), (_, _) => { }, "http://127.0.0.1:18804",
+            watchdogInterval: TimeSpan.FromHours(1), utcNow: () => now);
+        var call = await coordinator.CreateAsync(provider, Start("offer") with { AcceptsExactTurnResults = true },
+            default, boundSessionSupportsExactTurnResults: true);
+        await provider.Emit(new("session.delegation.created", "handoff", DelegationId: "task"));
+
+        if (explicitClose)
+            Assert.True(await coordinator.CloseAsync(call.Session.Id, "user-1", false, default));
+        else
+        {
+            Assert.False(await coordinator.ExpireIfInactiveAsync(call.Session.Id, now.AddMinutes(15).AddSeconds(-1)));
+            Assert.True(await coordinator.ExpireIfInactiveAsync(call.Session.Id, now.AddMinutes(15)));
+            Assert.Equal("max_lifetime", coordinator.Get(call.Session.Id, "user-1")!.ErrorCode);
+        }
+
+        Assert.Equal(1, provider.CloseCount);
+        Assert.False(await coordinator.UpdateDelegationAsync(call.Session.Id, "task",
+            new("late", "commentary", "Late result"), "user-1", false, default));
+        Assert.Empty(provider.Updates);
     }
 
     [Fact]
