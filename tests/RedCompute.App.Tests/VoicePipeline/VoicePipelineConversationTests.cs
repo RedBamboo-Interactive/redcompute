@@ -192,7 +192,8 @@ public sealed class VoicePipelineConversationTests
         });
         try
         {
-            peer.Voice(500);
+            // Exercise pause-triggered recognition below the rolling preview threshold.
+            peer.Voice(400);
             peer.Silence(300);
             await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
             Assert.Empty(log.Of("session.input_transcript.delta"));

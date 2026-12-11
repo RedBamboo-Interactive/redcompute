@@ -328,8 +328,10 @@ internal sealed class PipelineSession
         Task<SttOutcome>? snapshot = null;
         SttPrefix? shownPrefix = null;
         CancellationTokenSource? previewLife = null;
+        // Short turns may finish before a regular snapshot would start.
+        var firstPreviewMs = Math.Max(500, _settings.MinSpeechMs);
         const int previewIntervalMs = 1_200;
-        var nextPreviewMs = previewIntervalMs;
+        var nextPreviewMs = firstPreviewMs;
         void EndUtterance(bool discard)
         {
             if (discard && utterance is not null && previewText is not null) EndPreview(utterance);
@@ -342,7 +344,7 @@ internal sealed class PipelineSession
             snapshot = null;
             shownPrefix = null;
             previewText = null;
-            nextPreviewMs = previewIntervalMs;
+            nextPreviewMs = firstPreviewMs;
             prefix = null;
             utterance = null;
         }
@@ -414,6 +416,7 @@ internal sealed class PipelineSession
                     if (!string.IsNullOrWhiteSpace(recognized) && previewText != recognized)
                     {
                         previewText = recognized;
+                        nextPreviewMs = Math.Max(nextPreviewMs, _detector.VoicedMs + previewIntervalMs);
                         Emit("session.input_transcript.preview", delta: recognized, utteranceId: utterance);
                         Mark("stt_preview", utterance);
                     }
@@ -422,12 +425,16 @@ internal sealed class PipelineSession
                         prefix = next;
                         Mark("stt_prefix_start", utterance);
                     }
-                    else if (_detector.LastFrameVoiced && snapshot is null && _turns.Reader.Count == 0
-                        && _detector.VoicedMs >= nextPreviewMs)
+                    else if (_detector.LastFrameVoiced && snapshot is null && prefix == shownPrefix
+                        && _turns.Reader.Count == 0 && _detector.VoicedMs >= nextPreviewMs)
                     {
                         previewLife ??= CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
                         snapshot = _speech.StartPreview(_detector, previewLife.Token);
-                        if (snapshot is not null) nextPreviewMs = _detector.VoicedMs + previewIntervalMs;
+                        if (snapshot is not null)
+                        {
+                            nextPreviewMs = _detector.VoicedMs + (previewText is null ? firstPreviewMs : previewIntervalMs);
+                            Mark("stt_preview_start", utterance);
+                        }
                     }
                     continue;
                 }

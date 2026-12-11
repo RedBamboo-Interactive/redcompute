@@ -428,6 +428,40 @@ public sealed class VoicePipelineProviderTests
         finally { await provider.CloseVoiceSessionAsync(id, default); }
     }
 
+    [Fact(Timeout = 10_000)]
+    public async Task A_short_open_turn_gets_a_preview_before_silence_and_commits_once()
+    {
+        var calls = new FakeCalls { SttDefaultText = "Good morning" };
+        using var peer = new FakePeer();
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, c => c["sttProvider"] = "stt-local");
+        JsonElement[] Events(string type) => peer.Sent.Select(json => JsonSerializer.Deserialize<JsonElement>(json))
+            .Where(evt => evt.GetProperty("type").GetString() == type).ToArray();
+        try
+        {
+            peer.Voice(680);
+            Assert.True(await UntilAsync(() => calls.SttCalls.Count > 0, timeoutMs: 1_000),
+                "Short speech has to start recognition while the microphone turn is open.");
+            peer.Voice(320);
+            Assert.True(await UntilAsync(() => Events("session.input_transcript.preview").Length == 1, timeoutMs: 1_000));
+            Assert.Empty(Events("session.input_transcript.committed"));
+            Assert.Empty(log.Of("session.input_transcript.preview"));
+            Assert.Empty(log.Of("session.delegation.created"));
+
+            calls.SttDefaultText = "Good morning, Nova.";
+            peer.Silence(500);
+            var delegated = await log.WaitForType("session.delegation.created");
+            var preview = Assert.Single(Events("session.input_transcript.preview"));
+            var final = Assert.Single(Events("session.input_transcript.committed"));
+            Assert.Equal(delegated.UtteranceId, preview.GetProperty("utterance_id").GetString());
+            Assert.Equal(delegated.UtteranceId, final.GetProperty("utterance_id").GetString());
+            Assert.Equal("Good morning, Nova.", final.GetProperty("delta").GetString());
+            Assert.Single(log.Of("session.input_transcript.delta"));
+            Assert.Single(log.Of("session.delegation.created"));
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
     // ---- barge-in and half-duplex ----
 
     [Fact(Timeout = 30_000)]
