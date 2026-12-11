@@ -357,7 +357,8 @@ public class JobTrackingService : IJobTracker
                 byJob.TryGetValue(job.Id, out var session);
                 var provenance = session == null ? BackfilledUnknown(job) : BackfilledFromSession(job, session);
                 job.CreationProvenance = provenance;
-                if (session != null && (string.IsNullOrWhiteSpace(job.UserId) || job.UserId == "local-user"))
+                // Confidential owner recovery uses the authenticated, field-level evidence path.
+                if (!job.Confidential && session != null && (string.IsNullOrWhiteSpace(job.UserId) || job.UserId == "local-user"))
                     job.UserId = session.UserId;
                 job.UserName ??= session?.UserName;
                 job.UserAvatarUrl ??= session?.UserAvatarUrl;
@@ -1058,6 +1059,13 @@ public class JobTrackingService : IJobTracker
             var beneficiary = mayUpgradeLegacy && IsUnverifiedLegacyBeneficiary(current.OnBehalfOf) &&
                 !IsUnknown(evidence.OnBehalfOf.Kind)
                 ? evidence.OnBehalfOf : current.OnBehalfOf;
+            if (job.Confidential && beneficiary.Kind == "user" && !string.Equals(job.UserId, beneficiary.Id, StringComparison.Ordinal)
+                && (!string.Equals(evidence.Origin.Service, "redleaf", StringComparison.Ordinal)
+                    || fieldAssurance?.GetValueOrDefault("beneficiary") != "exact"
+                    || !string.Equals(evidence.OnBehalfOf.Id, beneficiary.Id, StringComparison.Ordinal)
+                    || string.IsNullOrWhiteSpace(beneficiary.Id) || beneficiary.Id is "local-user" or "system"))
+                return false;
+
             var assurance = evidence.Assurance == JobProvenanceAssurance.Unknown
                 ? current.Assurance : evidence.Assurance;
             var enriched = current with
@@ -1085,6 +1093,18 @@ public class JobTrackingService : IJobTracker
         JobEventAppended?.Invoke(evt!);
         return true;
     }
+
+    internal async Task<IReadOnlyList<JobAuditHoldCount>> GetAuditHoldCountsAsync(CancellationToken ct)
+    {
+        using var db = _dbFactory();
+        var rows = await db.JobAuditHolds.AsNoTracking().Where(hold => hold.SupersededBy == null)
+            .GroupBy(hold => hold.Reason)
+            .Select(group => new { Reason = group.Key, Count = group.Count(), Oldest = group.Min(hold => hold.HeldAt) })
+            .ToListAsync(ct);
+        return rows.Select(row => new JobAuditHoldCount(row.Reason, row.Count, row.Oldest)).ToArray();
+    }
+
+    internal sealed record JobAuditHoldCount(string Reason, int Count, DateTimeOffset Oldest);
 
     public static bool IsAuditComplete(JobProvenance? p)
     {
@@ -1151,10 +1171,16 @@ public class JobTrackingService : IJobTracker
                 if (File.Exists(clipPath)) try { File.Delete(clipPath); } catch { }
             }
         }
+        using var tx = db.Database.BeginTransaction();
+        var jobIds = ids.ToArray();
+        var outboxRemoved = JobAuditHold.PurgeableOutbox(db, jobIds).ExecuteDelete();
+        db.JobAuditHolds.Where(hold => jobIds.Contains(hold.JobId) && hold.Reason == JobAuditHold.Superseded)
+            .ExecuteDelete();
         db.JobEvents.RemoveRange(db.JobEvents.Where(e => ids.Contains(e.JobId)));
-        db.JobOutbox.RemoveRange(db.JobOutbox.Where(e => ids.Contains(e.JobId)));
         db.Jobs.RemoveRange(old);
-        return db.SaveChanges();
+        var removed = db.SaveChanges() + outboxRemoved;
+        tx.Commit();
+        return removed;
     }
 
     private void FinishExternalJob(Guid jobId, string leaseToken,
@@ -1501,7 +1527,8 @@ public class JobTrackingService : IJobTracker
     {
         var source = string.IsNullOrWhiteSpace(session.Source) ? "unknown" : session.Source.Trim();
         var realUser = !string.IsNullOrWhiteSpace(session.UserId)
-            && session.UserId is not ("local-user" or "system");
+            && session.UserId is not ("local-user" or "system")
+            && (!job.Confidential || string.Equals(job.UserId, session.UserId, StringComparison.Ordinal));
         var context = new List<JobContextReference>
         {
             new("session", session.Id, NameSnapshot: session.Title ?? session.ProjectName),

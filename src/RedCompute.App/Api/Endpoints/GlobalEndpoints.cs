@@ -256,6 +256,17 @@ public static class GlobalEndpoints
             });
         });
 
+        endpoints.MapGet("/maintenance/job-audit",
+            "Read aggregate job audit delivery holds. Requires a signed administrator execution.",
+            async (HttpContext ctx) =>
+            {
+                var identity = ConfidentialResourcePolicy.ExecutionIdentity(ctx);
+                var roles = ExecutionIdentityClaims.ReadRoles(ctx.User);
+                if (identity is null || !roles.Contains("admin", StringComparer.OrdinalIgnoreCase))
+                    return Results.Json(new { error = "forbidden" }, statusCode: StatusCodes.Status403Forbidden);
+                return Results.Ok(new { holds = await jobTracker.GetAuditHoldCountsAsync(ctx.RequestAborted) });
+            });
+
         endpoints.MapPost("/jobs/{id:guid}/backfill-provenance", "Apply conservative RedLeaf evidence to a legacy job", async (Guid id, HttpContext ctx) =>
         {
             if (!ProvenanceCapture.IsTrustedRedLeafService(ctx))

@@ -15,6 +15,7 @@ public class RedComputeDbContext : DbContext
     public DbSet<JobRecord> Jobs => Set<JobRecord>();
     public DbSet<JobLifecycleEvent> JobEvents => Set<JobLifecycleEvent>();
     public DbSet<JobOutboxMessage> JobOutbox => Set<JobOutboxMessage>();
+    internal DbSet<JobAuditHold> JobAuditHolds => Set<JobAuditHold>();
     public DbSet<LogEntry> LogEntries => Set<LogEntry>();
 
     public RedComputeDbContext()
@@ -157,6 +158,16 @@ public class RedComputeDbContext : DbContext
             CREATE INDEX IF NOT EXISTS IX_JobOutbox_Pending ON JobOutbox(AcknowledgedAt, NextAttemptAt);
             CREATE INDEX IF NOT EXISTS IX_JobOutbox_JobId ON JobOutbox(JobId);
 
+            CREATE TABLE IF NOT EXISTS JobAuditHolds (
+                OutboxId INTEGER PRIMARY KEY,
+                JobId TEXT NOT NULL,
+                Reason TEXT NOT NULL,
+                HeldAt TEXT NOT NULL,
+                SupersededBy INTEGER NULL
+            );
+            CREATE INDEX IF NOT EXISTS IX_JobAuditHolds_JobId ON JobAuditHolds(JobId);
+            CREATE INDEX IF NOT EXISTS IX_JobAuditHolds_Reason_HeldAt ON JobAuditHolds(Reason, HeldAt);
+
             CREATE TABLE IF NOT EXISTS JobAuditState (
                 Key TEXT PRIMARY KEY,
                 Value TEXT NOT NULL,
@@ -290,6 +301,17 @@ public class RedComputeDbContext : DbContext
                 v => v != null ? DateTimeOffset.Parse(v) : null);
             entity.HasIndex(e => e.MessageId).IsUnique();
             entity.HasIndex(e => new { e.AcknowledgedAt, e.NextAttemptAt });
+        });
+
+        modelBuilder.Entity<JobAuditHold>(entity =>
+        {
+            entity.ToTable("JobAuditHolds");
+            entity.HasKey(hold => hold.OutboxId);
+            entity.Property(hold => hold.OutboxId).ValueGeneratedNever();
+            entity.Property(hold => hold.HeldAt).HasConversion(
+                value => value.ToString("O"), value => DateTimeOffset.Parse(value));
+            entity.HasIndex(hold => hold.JobId);
+            entity.HasIndex(hold => new { hold.Reason, hold.HeldAt });
         });
 
         modelBuilder.Entity<LogEntry>(entity =>

@@ -1,4 +1,6 @@
 using System.Data.Common;
+using System.Net;
+using System.Net.Http;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.EntityFrameworkCore;
@@ -11,7 +13,7 @@ namespace RedCompute.App.Services.Jobs;
 
 /// <summary>
 /// Ships the transactional job outbox to RedLeaf. Delivery is at-least-once locally and
-/// idempotent remotely. Messages are never abandoned; failures only move next-attempt time.
+/// idempotent remotely. Definitively invalid messages are retained outside the delivery queue.
 /// <para>
 /// Reconciliation repairs remote mirror gaps incrementally. A persisted keyset watermark
 /// (QueuedAt, Id) walks the Jobs table once, checking each batch's compute-job entities and
@@ -73,18 +75,21 @@ public sealed class JobAuditOutboxService
     private readonly Action<string, Guid?> _log;
     private readonly Func<RedComputeDbContext> _dbFactory;
     private readonly Func<DateTimeOffset> _clock;
+    private readonly Func<DateTimeOffset> _deliveryClock;
     private DateTimeOffset _nextReconcile;
     private DateTimeOffset _nextPurge;
     private RetentionHorizon? _horizon;
     private DateTimeOffset _nextHorizonRefresh = DateTimeOffset.MinValue;
 
     public JobAuditOutboxService(RedLeafStreamClient client, Action<string, Guid?> log,
-        Func<RedComputeDbContext>? dbFactory = null, Func<DateTimeOffset>? clock = null)
+        Func<RedComputeDbContext>? dbFactory = null, Func<DateTimeOffset>? clock = null,
+        Func<DateTimeOffset>? deliveryClock = null)
     {
         _client = client;
         _log = log;
         _dbFactory = dbFactory ?? (() => new RedComputeDbContext());
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
+        _deliveryClock = deliveryClock ?? (() => DateTimeOffset.UtcNow);
         _nextReconcile = _clock();
         _nextPurge = _clock() + FirstPurgeDelay;
     }
@@ -128,31 +133,56 @@ public sealed class JobAuditOutboxService
         List<JobOutboxMessage> pending;
         using (var db = _dbFactory())
         {
-            var now = DateTimeOffset.UtcNow;
+            var now = _deliveryClock();
             pending = await db.JobOutbox.AsNoTracking()
-                .Where(m => m.AcknowledgedAt == null && m.NextAttemptAt <= now)
+                .Where(m => m.AcknowledgedAt == null && m.NextAttemptAt <= now
+                    && !db.JobAuditHolds.Any(hold => hold.OutboxId == m.Id))
                 .OrderBy(m => m.Id).Take(100).ToListAsync(ct);
         }
 
-        foreach (var message in pending)
+        // A row kept for retry can be older than an already-sent projection. Project the
+        // newest snapshot in a batch first, then append immutable events in their existing order.
+        foreach (var message in pending.OrderBy(m => m.Kind))
         {
             try
             {
-                var payload = JsonSerializer.Deserialize<JsonElement>(message.PayloadJson);
+                if (!await HasSourceJobAsync(message, ct))
+                {
+                    await HoldAsync(message, JobAuditHold.MissingJob, ct);
+                    continue;
+                }
+
+                if (!TryReadPayload(message, out var payload, out var problem))
+                {
+                    var replacement = message.Kind == JobOutboxKind.JobProjection
+                        ? await FindNewerProjectionAsync(message, ct, acknowledgedOnly: true) : null;
+                    await HoldAsync(message, problem!, ct, replacement);
+                    continue;
+                }
+
                 if (message.Kind == JobOutboxKind.JobProjection)
                 {
-                    var name = payload.TryGetProperty("name", out var nameEl) && nameEl.ValueKind == JsonValueKind.String
-                        ? nameEl.GetString()!
-                        : payload.TryGetProperty("capability", out var cap) ? cap.GetString() ?? "Compute Job" : "Compute Job";
+                    if (await FindNewerProjectionAsync(message, ct) is { } newer)
+                    {
+                        var reason = message.Attempts > 0 ? JobAuditHold.SupersededAfterFailure : JobAuditHold.Superseded;
+                        await HoldAsync(message, reason, ct, newer);
+                        continue;
+                    }
+                    var name = Text(payload, "name") ?? Text(payload, "capability") ?? "Compute Job";
                     await _client.UpsertEntityAsync(JobSlug(message.JobId), ComputeJobType, name, payload, ct);
                 }
                 else
                 {
+                    if (await HasUnrepairedProjectionAsync(message.JobId, ct))
+                    {
+                        await HoldAsync(message, JobAuditHold.WaitingForProjection, ct);
+                        continue;
+                    }
                     var eventId = message.JobEventId ?? message.MessageId;
                     await _client.AppendForEntityAsync(EventStream, JobSlug(message.JobId), payload,
                         EventExternalId(eventId), createdAt: message.CreatedAt, ct: ct);
                 }
-                await AcknowledgeAsync(message.Id, ct);
+                await AcknowledgeAsync(message, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
@@ -234,23 +264,21 @@ public sealed class JobAuditOutboxService
             missingEvents.AddRange(chunk.Where(id => !present.Contains(EventExternalId(id))));
         }
 
-        // Projections first, so each repaired event's parent is delivered before it.
+        var queuedProjections = 0;
         foreach (var jobId in missingJobs)
-        {
-            JobRecord? job;
-            using (var db = _dbFactory())
-                job = await db.Jobs.AsNoTracking().FirstOrDefaultAsync(j => j.Id == jobId, ct);
-            if (job is not null) await EnsureProjectionOutboxAsync(job, ct);
-        }
+            if (await EnsureProjectionOutboxAsync(jobId, ct)) queuedProjections++;
+
+        var queuedEvents = 0;
         foreach (var chunk in missingEvents.Chunk(PresenceChunk))
         {
             List<JobLifecycleEvent> events;
             using (var db = _dbFactory())
                 events = await db.JobEvents.AsNoTracking().Where(e => chunk.Contains(e.Id)).ToListAsync(ct);
-            foreach (var evt in events) await EnsureEventOutboxAsync(evt, ct);
+            foreach (var evt in events)
+                if (await EnsureEventOutboxAsync(evt, ct)) queuedEvents++;
         }
-        if (missingJobs.Length > 0 || missingEvents.Count > 0)
-            _log($"[job-audit] Reconciliation queued {missingJobs.Length} projection and {missingEvents.Count} event repair(s)" +
+        if (queuedProjections > 0 || queuedEvents > 0)
+            _log($"[job-audit] Reconciliation queued {queuedProjections} projection and {queuedEvents} event repair(s)" +
                  (skipped > 0 ? $"; {skipped} job(s) past the {horizon.Days}-day retention horizon left alone" : ""), null);
 
         if (scanned.Count > 0)
@@ -340,7 +368,9 @@ public sealed class JobAuditOutboxService
         if (expired.Length == 0) return 0;
 
         await db.JobEvents.Where(e => expired.Contains(e.JobId)).ExecuteDeleteAsync(ct);
-        await db.JobOutbox.Where(m => expired.Contains(m.JobId)).ExecuteDeleteAsync(ct);
+        await JobAuditHold.PurgeableOutbox(db, expired).ExecuteDeleteAsync(ct);
+        await db.JobAuditHolds.Where(hold => expired.Contains(hold.JobId) && hold.Reason == JobAuditHold.Superseded)
+            .ExecuteDeleteAsync(ct);
         var deleted = await db.Jobs.Where(j => expired.Contains(j.Id) && TerminalStatuses.Contains(j.Status))
             .ExecuteDeleteAsync(ct);
         await tx.CommitAsync(ct);
@@ -349,8 +379,8 @@ public sealed class JobAuditOutboxService
 
     /// <summary>
     /// A job's last activity: the latest of its terminal time, start, newest lifecycle event and
-    /// newest undelivered outbox row, else its queue time. Acknowledged outbox rows do not count:
-    /// a past repair re-sending an old projection is not activity.
+    /// newest deliverable outbox row, else its queue time. Receipts and delivery holds carry no
+    /// new job activity; keep their original audit timestamps independently of this horizon.
     /// </summary>
     internal static DateTimeOffset LastActivity(JobFacts job, DateTimeOffset? latestEvent, DateTimeOffset? latestPending)
     {
@@ -377,7 +407,8 @@ public sealed class JobAuditOutboxService
     {
         if (ids.Length == 0) return [];
         var rows = await db.JobOutbox.AsNoTracking()
-            .Where(m => m.AcknowledgedAt == null && ids.Contains(m.JobId))
+            .Where(m => m.AcknowledgedAt == null && ids.Contains(m.JobId)
+                && !db.JobAuditHolds.Any(hold => hold.OutboxId == m.Id))
             .Select(m => new { m.JobId, m.CreatedAt }).ToListAsync(ct);
         return rows.GroupBy(r => r.JobId).ToDictionary(g => g.Key, g => g.Max(r => r.CreatedAt));
     }
@@ -516,12 +547,16 @@ public sealed class JobAuditOutboxService
 
     // ---- Outbox rows ----
 
-    private async Task EnsureProjectionOutboxAsync(JobRecord job, CancellationToken ct)
+    private async Task<bool> EnsureProjectionOutboxAsync(Guid jobId, CancellationToken ct)
     {
         using var db = _dbFactory();
-        var alreadyPending = await db.JobOutbox.AnyAsync(m => m.Kind == JobOutboxKind.JobProjection &&
-            m.JobId == job.Id && m.AcknowledgedAt == null, ct);
-        if (alreadyPending) return;
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        var newest = await db.JobOutbox.Where(m => m.Kind == JobOutboxKind.JobProjection && m.JobId == jobId
+                && !db.JobAuditHolds.Any(hold => hold.OutboxId == m.Id && hold.SupersededBy != null))
+            .OrderByDescending(m => m.Id).Select(m => new { m.AcknowledgedAt }).FirstOrDefaultAsync(ct);
+        if (newest is { AcknowledgedAt: null }) return false;
+        var job = await db.Jobs.AsNoTracking().FirstOrDefaultAsync(j => j.Id == jobId, ct);
+        if (job is null) return false;
         db.JobOutbox.Add(new JobOutboxMessage
         {
             Kind = JobOutboxKind.JobProjection,
@@ -529,14 +564,17 @@ public sealed class JobAuditOutboxService
             PayloadJson = JobTrackingService.SerializeProjection(job),
         });
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+        return true;
     }
 
-    private async Task EnsureEventOutboxAsync(JobLifecycleEvent evt, CancellationToken ct)
+    private async Task<bool> EnsureEventOutboxAsync(JobLifecycleEvent evt, CancellationToken ct)
     {
         using var db = _dbFactory();
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
         var alreadyPending = await db.JobOutbox.AnyAsync(m => m.Kind == JobOutboxKind.JobEvent &&
             m.JobEventId == evt.Id && m.AcknowledgedAt == null, ct);
-        if (alreadyPending) return;
+        if (alreadyPending || !await db.JobEvents.AnyAsync(e => e.Id == evt.Id, ct)) return false;
         db.JobOutbox.Add(new JobOutboxMessage
         {
             Kind = JobOutboxKind.JobEvent,
@@ -546,16 +584,108 @@ public sealed class JobAuditOutboxService
             CreatedAt = evt.OccurredAt,
         });
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+        return true;
     }
 
-    private async Task AcknowledgeAsync(long id, CancellationToken ct)
+    private async Task<bool> HasSourceJobAsync(JobOutboxMessage message, CancellationToken ct)
     {
         using var db = _dbFactory();
-        var row = await db.JobOutbox.FindAsync([id], ct);
+        return await db.Jobs.AnyAsync(job => job.Id == message.JobId, ct);
+    }
+
+    private async Task<long?> FindNewerProjectionAsync(JobOutboxMessage message, CancellationToken ct,
+        bool acknowledgedOnly = false)
+    {
+        using var db = _dbFactory();
+        return await db.JobOutbox.Where(row => row.JobId == message.JobId && row.Id > message.Id
+                && row.Kind == JobOutboxKind.JobProjection && (!acknowledgedOnly || row.AcknowledgedAt != null))
+            .MaxAsync(row => (long?)row.Id, ct);
+    }
+
+    private async Task<bool> HasUnrepairedProjectionAsync(Guid jobId, CancellationToken ct)
+    {
+        using var db = _dbFactory();
+        return await db.JobAuditHolds.AnyAsync(hold => hold.JobId == jobId && hold.SupersededBy == null
+            && (hold.Reason == JobAuditHold.MissingOwner || hold.Reason == JobAuditHold.InvalidPayload)
+            && db.JobOutbox.Any(row => row.Id == hold.OutboxId && row.Kind == JobOutboxKind.JobProjection), ct);
+    }
+
+    private static bool TryReadPayload(JobOutboxMessage message, out JsonElement payload, out string? problem)
+    {
+        problem = JobAuditHold.InvalidPayload;
+        payload = default;
+        try { payload = JsonSerializer.Deserialize<JsonElement>(message.PayloadJson); }
+        catch (JsonException) { return false; }
+        if (payload.ValueKind != JsonValueKind.Object) return false;
+
+        // Match RedLeaf's confidential entity validator, including its historical user_id alias.
+        if (message.Kind == JobOutboxKind.JobProjection
+            && payload.TryGetProperty("confidential", out var confidential)
+            && confidential.ValueKind == JsonValueKind.True
+            && string.IsNullOrWhiteSpace(Text(payload, "owner_id") ?? Text(payload, "user_id")))
+        {
+            problem = JobAuditHold.MissingOwner;
+            return false;
+        }
+        problem = null;
+        return true;
+    }
+
+    private static string? Text(JsonElement payload, string key)
+        => payload.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString() : null;
+
+    private async Task HoldAsync(JobOutboxMessage message, string reason, CancellationToken ct, long? newer = null)
+    {
+        using var db = _dbFactory();
+        var now = _deliveryClock();
+        // Retain the exact original payload and any delivery attempts. No HTTP request occurred here.
+        var inserted = await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO JobAuditHolds (OutboxId, JobId, Reason, HeldAt, SupersededBy)
+            SELECT Id, JobId, {reason}, {now.ToString("O")}, {newer}
+            FROM JobOutbox WHERE Id = {message.Id} AND AcknowledgedAt IS NULL
+            ON CONFLICT(OutboxId) DO NOTHING
+            """, ct);
+        if (inserted != 0 && newer is null && reason != JobAuditHold.WaitingForProjection)
+            _log($"[job-audit] Delivery held ({reason})", null);
+    }
+
+    private async Task AcknowledgeAsync(JobOutboxMessage message, CancellationToken ct)
+    {
+        using var db = _dbFactory();
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        var row = await db.JobOutbox.FindAsync([message.Id], ct);
         if (row == null) return;
-        row.AcknowledgedAt = DateTimeOffset.UtcNow;
+        row.AcknowledgedAt = _deliveryClock();
         row.LastError = null;
         await db.SaveChangesAsync(ct);
+        if (message.Kind == JobOutboxKind.JobProjection)
+        {
+            // Persist ordering even if the newer receipt is later pruned by ordinary retention.
+            // Failed earlier sends remain evidence. The repair supersedes them without claiming delivery.
+            var now = row.AcknowledgedAt.Value.ToString("O");
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO JobAuditHolds (OutboxId, JobId, Reason, HeldAt, SupersededBy)
+                SELECT Id, JobId,
+                    CASE WHEN Attempts > 0 THEN {JobAuditHold.SupersededAfterFailure} ELSE {JobAuditHold.Superseded} END,
+                    {now}, {message.Id}
+                FROM JobOutbox
+                WHERE JobId = (SELECT JobId FROM JobOutbox WHERE Id = {message.Id})
+                    AND Kind = {nameof(JobOutboxKind.JobProjection)} AND Id < {message.Id} AND AcknowledgedAt IS NULL
+                ON CONFLICT(OutboxId) DO NOTHING
+                """, ct);
+            await db.JobAuditHolds.Where(hold => hold.JobId == message.JobId
+                    && hold.OutboxId < message.Id && hold.SupersededBy == null
+                    && db.JobOutbox.Any(original => original.Id == hold.OutboxId
+                        && original.Kind == JobOutboxKind.JobProjection))
+                .ExecuteUpdateAsync(setters => setters.SetProperty(hold => hold.SupersededBy, message.Id), ct);
+            // The same event outbox rows become eligible again, preserving their IDs and timestamps.
+            await db.JobAuditHolds.Where(hold => hold.JobId == message.JobId
+                    && hold.Reason == JobAuditHold.WaitingForProjection)
+                .ExecuteDeleteAsync(ct);
+        }
+        await tx.CommitAsync(ct);
     }
 
     private async Task RescheduleAsync(JobOutboxMessage message, Exception ex, CancellationToken ct)
@@ -564,12 +694,23 @@ public sealed class JobAuditOutboxService
         var row = await db.JobOutbox.FindAsync([message.Id], ct);
         if (row == null) return;
         row.Attempts++;
-        var seconds = Math.Min(300, Math.Pow(2, Math.Min(row.Attempts, 8)));
-        row.NextAttemptAt = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(seconds);
-        row.LastError = ex.Message.Length > 1000 ? ex.Message[..1000] : ex.Message;
+        var status = (ex as HttpRequestException)?.StatusCode;
+        var failure = status switch
+        {
+            HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => "authentication_or_access",
+            HttpStatusCode.TooManyRequests => "rate_limited",
+            >= HttpStatusCode.InternalServerError => "remote_unavailable",
+            >= HttpStatusCode.BadRequest => "remote_refusal",
+            _ when ex is HttpRequestException or OperationCanceledException => "transport",
+            _ => "delivery_unavailable",
+        };
+        var minSeconds = failure is "authentication_or_access" or "remote_refusal" ? 60 : 2;
+        var seconds = Math.Max(minSeconds, Math.Pow(2, Math.Min(row.Attempts, 8)));
+        row.NextAttemptAt = _deliveryClock() + TimeSpan.FromSeconds(seconds + Random.Shared.NextDouble() * seconds / 8);
+        row.LastError = status is { } httpStatus ? $"{failure} ({(int)httpStatus})" : failure;
         await db.SaveChangesAsync(ct);
         if (row.Attempts == 1 || row.Attempts % 10 == 0)
-            _log($"[job-audit] RedLeaf delivery retry {row.Attempts} for outbox {row.Id}: {row.LastError}", row.JobId);
+            _log($"[job-audit] RedLeaf delivery retry {row.Attempts}: {row.LastError}", null);
     }
 
     internal static string JobSlug(Guid id) => $"compute-job-{id:N}";
