@@ -622,24 +622,25 @@ public sealed partial class RedLeafSessionReader : ISessionRollbackTranscript
             hasLater);
     }
 
-    public async Task<(UnifiedSessionInfo? Info, List<UnifiedMessageRecord> History)> GetSessionByJobIdAsync(Guid jobId)
+    public async Task<(UnifiedSessionInfo? Info, List<UnifiedMessageRecord> History)> GetSessionByJobIdAsync(
+        Guid jobId, Func<UnifiedSessionInfo, bool> canRead)
     {
         // Migrated entities carry the SQLite text form (uppercase), the live
         // mirror writes lowercase — try both.
-        var result = await GetByDataFilterAsync($"data.job_id={jobId.ToString().ToLowerInvariant()}");
+        var result = await GetByDataFilterAsync($"data.job_id={jobId.ToString().ToLowerInvariant()}", canRead);
         if (result.Info == null)
-            result = await GetByDataFilterAsync($"data.job_id={jobId.ToString().ToUpperInvariant()}");
+            result = await GetByDataFilterAsync($"data.job_id={jobId.ToString().ToUpperInvariant()}", canRead);
         return result;
     }
 
     private async Task<(UnifiedSessionInfo? Info, List<UnifiedMessageRecord> History)> GetByDataFilterAsync(
-        string filter, int? tail = null)
+        string filter, Func<UnifiedSessionInfo, bool> canRead)
     {
         using var doc = await GetJsonAsync($"api/entities?type=ai-session&{filter}&limit=1");
         var items = doc.RootElement.GetProperty("items");
         if (items.GetArrayLength() == 0)
             return (null, []);
-        return await FromEntityAsync(items[0], tail);
+        return await FromEntityAsync(items[0], null, canRead);
     }
 
     /// <summary>The most entity ids <see cref="ReadSessionEntityAsync"/> remembers; past it the map starts over.</summary>
@@ -724,14 +725,14 @@ public sealed partial class RedLeafSessionReader : ISessionRollbackTranscript
     }
 
     private async Task<(UnifiedSessionInfo? Info, List<UnifiedMessageRecord> History)> FromEntityAsync(
-        JsonElement entity, int? tail)
+        JsonElement entity, int? tail, Func<UnifiedSessionInfo, bool>? canRead = null)
     {
         var info = MapSession(entity);
         if (info == null)
             return (null, []);
 
-        // tail 0 is the info-only read: the entity alone, no session-messages records.
-        if (tail == 0)
+        // Do not load transcript records for metadata-only reads or a caller outside the session policy.
+        if (tail == 0 || canRead?.Invoke(info) == false)
             return (info, []);
 
         var entityId = entity.GetProperty("id").GetString()!;

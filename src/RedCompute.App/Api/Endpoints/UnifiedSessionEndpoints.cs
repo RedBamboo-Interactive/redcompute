@@ -26,6 +26,22 @@ namespace RedCompute.App.Api.Endpoints;
 
 public static partial class UnifiedSessionEndpoints
 {
+    private static RedBamboo.AppHost.Discovery.EndpointBuilder MapSessionRead(
+        EndpointRegistry endpoints, string pattern, string description, Delegate handler)
+        => endpoints.MapGet(pattern, description, handler)
+            .AddEndpointFilter(static (invocation, next) =>
+            {
+                var context = invocation.HttpContext;
+                if (!ComputeResourceAccess.HasSessionReadIdentity(context))
+                {
+                    context.Response.Headers.WWWAuthenticate = "Bearer";
+                    return ValueTask.FromResult<object?>(
+                        Error(StatusCodes.Status401Unauthorized, "sign_in_required", "Sign in to read AI sessions"));
+                }
+
+                return next(invocation);
+            });
+
     private sealed record OfflineSessionNode(string SessionId, string Name, string? Icon, string? Os);
 
     internal static Task<SessionInputAdmissionResult> AdmitWithCurrentCallerAsync(HttpContext ctx,
@@ -415,7 +431,7 @@ public static partial class UnifiedSessionEndpoints
             .WithParam("provider", "string", description: "AI session provider id or configured provider reference", enumValues: usageProviderEnum)
             .WithParam("refresh", "boolean", description: "Bypass the short provider cache", defaultValue: false, location: ParamLocation.Query);
 
-        endpoints.MapGet("/ai-session/sessions",
+        MapSessionRead(endpoints, "/ai-session/sessions",
             "List sessions across providers: Active and Starting first, then dormant history; newest StartedAt first within each group. Authorization and source filtering precede the requested limit. " +
             WorkStateDescription, async (HttpContext ctx) =>
         {
@@ -449,7 +465,7 @@ public static partial class UnifiedSessionEndpoints
             .WithParam("all", "boolean", description: "Include dismissed sessions (presence flag)", location: ParamLocation.Query)
             .WithParam("excludeSource", "string", description: "Exclude sessions whose source matches this value", location: ParamLocation.Query);
 
-        endpoints.MapGet("/ai-session/sessions/offline-nodes",
+        MapSessionRead(endpoints, "/ai-session/sessions/offline-nodes",
             "Report the offline Leaf Node, if any, for each requested AI session the signed caller may read. Only the active execution binding is considered.",
             async (HttpContext ctx) =>
         {
@@ -509,7 +525,7 @@ public static partial class UnifiedSessionEndpoints
         })
             .WithParam("sessionId", "string", description: "Repeat for up to 64 exact session identifiers.", location: ParamLocation.Query);
 
-        endpoints.MapGet("/ai-session/sessions/archived",
+        MapSessionRead(endpoints, "/ai-session/sessions/archived",
             "List dismissed (archived) sessions, most recently updated first, as { items, nextOffset }. Paging is over stored rows and authorization filters each page, " +
             "so a page may hold fewer items than the limit; pass nextOffset back until it is null.", async (HttpContext ctx) =>
         {
@@ -846,7 +862,7 @@ public static partial class UnifiedSessionEndpoints
                 + "marked unattended later through POST /ai-session/sessions/{id}/access-level {unattended: true}.", defaultValue: false, location: ParamLocation.Body);
 
 
-        endpoints.MapGet("/ai-session/sessions/{id}",
+        MapSessionRead(endpoints, "/ai-session/sessions/{id}",
             "Get session details and message history. pendingQuestions lists the structured questions the live session is parked on " +
             "(Claude AskUserQuestion, Codex requestUserInput) and the tool calls waiting for a person's approval (kind permission, with permission.toolName, " +
             "summary, input and options), with requestId, askedAt and expiresAt; answer one with " +
@@ -893,7 +909,7 @@ public static partial class UnifiedSessionEndpoints
 
         MapTranscriptPage(compact: false);
         MapTranscriptPage(compact: true);
-        void MapTranscriptPage(bool compact) => endpoints.MapGet(
+        void MapTranscriptPage(bool compact) => MapSessionRead(endpoints,
             compact ? "/ai-session/sessions/{id}/transcript-page/compact" : "/ai-session/sessions/{id}/transcript-page",
             compact ? "Read a compact-v1 durable transcript page with on-demand tool details"
                 : "Read one canonical durable transcript page without splitting a messageUid boundary",
@@ -1041,7 +1057,7 @@ public static partial class UnifiedSessionEndpoints
             .WithParam("after", "string", description: "Opaque newest-edge cursor returned by a previous page", location: ParamLocation.Query)
             .WithResponse(TranscriptPageResponseSchema);
 
-        endpoints.MapGet("/ai-session/sessions/{id}/artifacts",
+        MapSessionRead(endpoints, "/ai-session/sessions/{id}/artifacts",
             "Deduplicated artifacts (images, video, audio, documents, links, entities) of the session's current epoch, derived from the canonical transcript",
             async (HttpContext ctx, string id) =>
         {
@@ -1142,7 +1158,7 @@ public static partial class UnifiedSessionEndpoints
             .WithParam("cursor", "string", description: "Opaque cursor returned in page.nextCursor", location: ParamLocation.Query)
             .WithResponse(ArtifactsResponseSchema);
 
-        endpoints.MapGet("/ai-session/sessions/search",
+        MapSessionRead(endpoints, "/ai-session/sessions/search",
             "Search sessions by title and by user and assistant transcript text (never thinking, tool calls or tool output), newest first. " +
             "Served from RedLeaf's search indexes in two bounded queries (at most 100 title and 100 transcript candidates), filtered by the caller's read access. " +
             "Confidential sessions are not in the ambient index and never match. Each item is { session, snippet, messageUid, archived }: snippet is the " +
@@ -1427,7 +1443,7 @@ public static partial class UnifiedSessionEndpoints
             .WithParam("id", "string", required: true, location: ParamLocation.Path)
             .WithParam("supervisorSessionId", "string", required: true, description: "The delegating session, or null to clear", location: ParamLocation.Body);
 
-        endpoints.MapGet("/ai-session/sessions/{id}/messages/{recordId:long}/output",
+        MapSessionRead(endpoints, "/ai-session/sessions/{id}/messages/{recordId:long}/output",
             "Stream a payload-backed transcript output. Supports HTTP byte ranges; bytes are loaded only when requested.", async (HttpContext ctx, string id, long recordId) =>
         {
             UnifiedSessionInfo? info;
@@ -1495,19 +1511,22 @@ public static partial class UnifiedSessionEndpoints
 
         MapTranscriptFieldEndpoints(endpoints, CanReadSession);
 
-        endpoints.MapGet("/ai-session/sessions/by-job/{jobId:guid}",
+        MapSessionRead(endpoints, "/ai-session/sessions/by-job/{jobId:guid}",
             "Get the session associated with a job ID", async (HttpContext ctx, Guid jobId) =>
         {
             UnifiedSessionInfo? info;
             List<UnifiedMessageRecord> history;
             try
             {
-                (info, history) = await _redLeafReader!.GetSessionByJobIdAsync(jobId);
+                (info, history) = await _redLeafReader!.GetSessionByJobIdAsync(jobId, session => CanReadSession(ctx, session));
             }
             catch (Exception ex)
             {
                 return Error(503, "redleaf_unavailable", $"RedLeaf is required for session reads: {ex.Message}");
             }
+
+            if (info is not null && !CanReadSession(ctx, info))
+                return ComputeResourceAccess.SessionDenied(info);
 
             if (info != null)
                 return Results.Json(new
@@ -1519,7 +1538,7 @@ public static partial class UnifiedSessionEndpoints
             return Results.Json(new ErrorResponse { Error = "not_found", Message = $"No session for job '{jobId}'" }, statusCode: 404);
         });
 
-        endpoints.MapGet("/ai-session/sessions/{id}/inference-settings",
+        MapSessionRead(endpoints, "/ai-session/sessions/{id}/inference-settings",
             "Discover AI Session inference settings. Read the current Model, Thinking (reasoning effort), provider-supported choices "
             + "and pending changes. A providers list offers harness targets for eligible sessions. "
             + "Use these choices with PUT inference-settings?validateOnly=true before applying a change.",
@@ -1941,7 +1960,7 @@ public static partial class UnifiedSessionEndpoints
             .WithParam("X-Idempotency-Key", "string", required: false, location: ParamLocation.Header,
                 description: "Retry-safe key scoped to the session, owner, and creation provenance. Reuse with a different payload returns 409.");
 
-        endpoints.MapGet("/ai-session/sessions/{id}/input-queue",
+        MapSessionRead(endpoints, "/ai-session/sessions/{id}/input-queue",
             "List the durable FIFO for a session. Active items are returned by default; includeTerminal exposes 24-hour delivery and cancellation receipts.",
             async (HttpContext ctx, string id) =>
         {
@@ -1963,7 +1982,7 @@ public static partial class UnifiedSessionEndpoints
                 defaultValue: false, description: "Include delivered and cancelled receipts retained for 24 hours")
             .WithResponse(QueueListResponseSchema);
 
-        endpoints.MapGet("/ai-session/sessions/{id}/input-queue/{itemId}",
+        MapSessionRead(endpoints, "/ai-session/sessions/{id}/input-queue/{itemId}",
             "Get an exact AI Session queue receipt using the id returned by message admission or PUT inference-settings. "
             + "A delivered inference-settings receipt records Model and Thinking in metadata.applied. A delivered execution-binding receipt records the committed Provider and native thread there. "
             + "A failed receipt returns its error and whether it can be retried. Opt in to the exact turn result with includeTurnResult=true.",

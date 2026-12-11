@@ -86,6 +86,7 @@ public sealed class SessionListActivityTests
         Assert.Equal(20, list.Length);
         Assert.Equal(["own-starting", "own-active"], list.Take(2).Select(s => s.GetProperty("id").GetString()));
         Assert.DoesNotContain(list, s => s.GetProperty("id").GetString() == "foreign-confidential");
+        Assert.DoesNotContain(list, s => s.GetProperty("id").GetString() == "foreign-ordinary");
         var bounded = await Read("?excludeSource=hidden&limit=2");
         Assert.Equal(2, bounded.Length); Assert.Contains(bounded, s => s.GetProperty("id").GetString() == "own-active");
     }
@@ -166,6 +167,88 @@ public sealed class SessionListActivityTests
 
         f.Runtime.Missing = true;
         Assert.Equal(404, (await Call(restore, "POST", "/ai-session/sessions/missing/restore")).Status);
+    }
+
+    [Fact]
+    public async Task Private_session_reads_challenge_callers_without_a_verified_subject_before_storage()
+    {
+        using var f = new SessionRecoveryTests.Fixture("maintenance_restart");
+        var handler = new ListHandler([new("own", "Idle", 1), new("foreign", "Idle", 2, Owner: "other")]);
+        await using var app = WebApplication.CreateSlimBuilder().Build();
+        UnifiedSessionEndpoints.Map(new EndpointRegistry(app), f.Registry, null!, (_, _) => { }, f.Config,
+            redLeafReader: Reader(f, handler), attachmentStore: f.Attachments, inputQueue: f.Service());
+        var privateReads = ((IEndpointRouteBuilder)app).DataSources.SelectMany(d => d.Endpoints)
+            .OfType<RouteEndpoint>()
+            .Where(e => e.RoutePattern.RawText!.StartsWith("/ai-session/sessions", StringComparison.Ordinal)
+                && e.Metadata.GetMetadata<HttpMethodMetadata>()!.HttpMethods.Contains("GET"))
+            .ToArray();
+        Assert.Contains(privateReads, e => e.RoutePattern.RawText == "/ai-session/sessions");
+
+        var callers = new ClaimsPrincipal[]
+        {
+            new(new ClaimsIdentity()),
+            new(new ClaimsIdentity([new Claim("sub", "local-user")], "LocalDefault")),
+            new(new ClaimsIdentity([new Claim("sub", "local-user")], "Bearer")),
+            new(new ClaimsIdentity(authenticationType: "Bearer")),
+        };
+        foreach (var endpoint in privateReads)
+        {
+            foreach (var caller in callers)
+            {
+                var context = new DefaultHttpContext { RequestServices = app.Services, User = caller };
+                context.SetEndpoint(endpoint);
+                context.Request.Method = "GET";
+                foreach (var parameter in endpoint.RoutePattern.Parameters)
+                {
+                    context.Request.RouteValues[parameter.Name] = parameter.Name switch
+                    {
+                        "jobId" => Guid.Empty.ToString(),
+                        "recordId" => "1",
+                        _ => "fixture",
+                    };
+                }
+                using var body = new MemoryStream();
+                context.Response.Body = body;
+                await endpoint.RequestDelegate!(context);
+                Assert.True(context.Response.StatusCode == 401,
+                    $"{endpoint.RoutePattern.RawText} returned {context.Response.StatusCode} instead of 401.");
+                Assert.Equal("Bearer", context.Response.Headers.WWWAuthenticate.ToString());
+                body.Position = 0;
+                using var json = await JsonDocument.ParseAsync(body);
+                Assert.Equal("sign_in_required", json.RootElement.GetProperty("error").GetString());
+            }
+        }
+        Assert.Empty(handler.Requests);
+    }
+
+    [Theory]
+    [InlineData(false, 403)]
+    [InlineData(true, 404)]
+    public async Task Session_lookup_by_job_applies_ownership_before_loading_the_transcript(
+        bool confidential, int expectedStatus)
+    {
+        using var f = new SessionRecoveryTests.Fixture("maintenance_restart");
+        var handler = new ListHandler([new("fixture", "Idle", 1, Owner: "other", Confidential: confidential)]);
+        await using var app = WebApplication.CreateSlimBuilder().Build();
+        UnifiedSessionEndpoints.Map(new EndpointRegistry(app), f.Registry, null!, (_, _) => { }, f.Config,
+            redLeafReader: Reader(f, handler), attachmentStore: f.Attachments, inputQueue: f.Service());
+        var endpoint = ((IEndpointRouteBuilder)app).DataSources.SelectMany(d => d.Endpoints)
+            .OfType<RouteEndpoint>().Single(e => e.RoutePattern.RawText == "/ai-session/sessions/by-job/{jobId:guid}");
+        var context = new DefaultHttpContext
+        {
+            RequestServices = app.Services,
+            User = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "owner")], "signed")),
+        };
+        context.SetEndpoint(endpoint);
+        context.Request.Method = "GET";
+        context.Request.RouteValues["jobId"] = Guid.Empty.ToString();
+        using var response = new MemoryStream();
+        context.Response.Body = response;
+
+        await endpoint.RequestDelegate!(context);
+
+        Assert.Equal(expectedStatus, context.Response.StatusCode);
+        Assert.StartsWith("/api/entities?", Assert.Single(handler.Requests));
     }
 
     private static RedLeafSessionReader Reader(SessionRecoveryTests.Fixture f, Row[] rows) => Reader(f, new ListHandler(rows));

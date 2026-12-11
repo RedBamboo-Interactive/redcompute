@@ -9,6 +9,9 @@ internal static class ComputeResourceAccess
 {
     private const string LocalUserSubject = "local-user";
 
+    internal static bool HasSessionReadIdentity(HttpContext context)
+        => !IsAnonymous(context) && !string.IsNullOrWhiteSpace(context.User.FindFirst("sub")?.Value);
+
     public static bool CanReadSession(
         HttpContext context,
         UnifiedSessionInfo session,

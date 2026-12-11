@@ -82,7 +82,7 @@ public sealed class RemoteSessionEndpointsTests
         var item = Assert.Single(offline.Body.GetProperty("items").EnumerateArray());
         Assert.Equal(id, item.GetProperty("sessionId").GetString());
         Assert.Equal("TITINE-VI", item.GetProperty("name").GetString());
-        Assert.Empty((await Call("GET", offlineRoute, null, signed: false, sessionIds: [id])).Body.GetProperty("items").EnumerateArray());
+        Assert.Equal(401, (await Call("GET", offlineRoute, null, signed: false, sessionIds: [id])).Status);
         Assert.Empty((await Call("GET", offlineRoute, null, owner: "someone-else", sessionIds: [id])).Body.GetProperty("items").EnumerateArray());
         Assert.Equal(400, (await Call("GET", offlineRoute, null, sessionIds: Enumerable.Repeat(id, 65).ToArray())).Status);
 

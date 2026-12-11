@@ -22,7 +22,7 @@ public static partial class UnifiedSessionEndpoints
         MapField("arguments", TranscriptField.Arguments);
         MapField("result", TranscriptField.Result);
 
-        void MapField(string name, TranscriptField field) => endpoints.MapGet(
+        void MapField(string name, TranscriptField field) => MapSessionRead(endpoints,
                 $"/ai-session/sessions/{{id}}/messages/{{recordId:long}}/{name}",
                 $"Read recorded transcript {name} as inert text in the current compact transcript epoch",
                 (HttpContext ctx, string id, long recordId) =>

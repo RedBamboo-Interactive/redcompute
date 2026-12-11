@@ -34,7 +34,7 @@ public static partial class UnifiedSessionEndpoints
             Func<HttpContext, UnifiedSessionInfo, bool> canRead, Func<bool> draining)
         {
             if (registry is null) return;
-            endpoints.MapGet(NodePlacementRoute,
+            MapSessionRead(endpoints, NodePlacementRoute,
                 "Discover the AI Session's active node and generation, eligible Change Node destinations and any held activation. A signed owner or Agent can preview, apply or redirect an idle session.",
                 async (HttpContext ctx, string id) =>
                 {
