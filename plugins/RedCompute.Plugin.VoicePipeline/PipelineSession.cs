@@ -24,6 +24,8 @@ internal sealed record PipelineMetrics(int Delegations, int Interrupts, int Stal
 /// </summary>
 internal sealed class PipelineSession
 {
+    private static readonly TimeSpan SpeechAudioTimeout = TimeSpan.FromSeconds(3);
+
     private enum ItemKind { Acknowledgment, Progress, Spoken }
 
     private sealed class SpeechItem
@@ -685,7 +687,7 @@ internal sealed class PipelineSession
             var audio = StartSentence(sentences[0], voice, firstSentenceLife.Token,
                 () => Mark("direct_first_tts_audio", job.UtteranceId), directFirstSentence: true);
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(routing.Token);
-            budget.CancelAfter(TimeSpan.FromSeconds(3));
+            budget.CancelAfter(SpeechAudioTimeout);
             if (!await audio.WaitToReadAsync(budget.Token).ConfigureAwait(false))
             {
                 Mark("direct_audio_fallback", job.UtteranceId);
@@ -1188,7 +1190,7 @@ internal sealed class PipelineSession
             try
             {
                 using var budget = directFirstSentence ? CancellationTokenSource.CreateLinkedTokenSource(ct) : null;
-                budget?.CancelAfter(TimeSpan.FromSeconds(3));
+                budget?.CancelAfter(SpeechAudioTimeout);
                 var synthesisToken = budget?.Token ?? ct;
                 int remaining = directFirstSentence ? 12 * PlaybackBuffer.SampleRate : int.MaxValue;
                 await using var stream = await _speech.OpenSpeechAsync(text, voice, synthesisToken).ConfigureAwait(false);
@@ -1197,6 +1199,9 @@ internal sealed class PipelineSession
                 {
                     if (chunk.Length > remaining) throw new TtsFailure("tts_audio_too_long");
                     remaining -= chunk.Length;
+                    synthesisToken.ThrowIfCancellationRequested();
+                    // Keep the deadline on audio progress so a reply can finish as PCM arrives.
+                    budget?.CancelAfter(SpeechAudioTimeout);
                     onFirstAudio?.Invoke();
                     onFirstAudio = null;
                     channel.Writer.TryWrite(chunk);

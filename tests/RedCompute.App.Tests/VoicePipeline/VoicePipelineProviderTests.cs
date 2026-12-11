@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Pipelines;
 using System.Text.Json;
 using RedCompute.Core.Providers;
 using RedCompute.Plugin.VoicePipeline;
@@ -208,6 +209,71 @@ public sealed class VoicePipelineProviderTests
         Assert.Single(calls.TtsCalls);
         Assert.InRange(peer.FramesPlayed, 1, 14);                      // one 200 ms sentence, not two
         await provider.CloseVoiceSessionAsync(id, default);
+    }
+
+    [Theory(Timeout = 20_000)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Short_speech_has_a_pcm_inactivity_deadline(bool acknowledgment, bool stalls)
+    {
+        const string sentence = "I'll check that.";
+        var audio = new Pipe();
+        var calls = new FakeCalls
+        {
+            TtsFirstByteDelay = TimeSpan.FromMilliseconds(1_600),
+            TtsBody = _ => audio.Reader.AsStream(),
+            Decide = (_, _) => Task.FromResult<VoiceConversationDecision?>(acknowledgment
+                ? new(null) { Acknowledgment = sentence }
+                : new(sentence))
+        };
+        using var peer = new FakePeer();
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, config =>
+        {
+            config["conversationEnabled"] = true;
+            config["conversationProvider"] = "codex";
+            config["conversationModel"] = "test-fast";
+        });
+        try
+        {
+            var wav = FakeCalls.ToneWav(400, 24_000);
+            int split = (wav.Length + 44) / 2;
+            await audio.Writer.WriteAsync(wav.AsMemory(0, split));
+            peer.Say();
+            Assert.True(await UntilAsync(() => peer.FramesPlayed > 0, timeoutMs: 5_000),
+                "The first PCM must play within the startup window.");
+
+            if (!stalls)
+            {
+                // First PCM took 1.6 s. The next chunk arrives after the original 3 s deadline,
+                // with only 1.7 s of silence between chunks.
+                await Task.Delay(1_700);
+                await audio.Writer.WriteAsync(wav.AsMemory(split));
+                await audio.Writer.CompleteAsync();
+            }
+
+            var output = await log.WaitAsync(e => e.Type is "session.output_transcript.delta" or "session.output_transcript.ended", 7_000);
+            if (stalls)
+            {
+                Assert.Equal("session.output_transcript.ended", output.Type);
+                Assert.Equal("error", output.TranscriptReason);
+                await log.WaitAsync(e => e.Type == "session.notice" && e.ErrorCode == "tts_failed");
+            }
+            else
+            {
+                Assert.Equal("session.output_transcript.delta", output.Type);
+                Assert.True(output.TranscriptFinal);
+                Assert.Equal(sentence, output.Delta?.Trim());
+                Assert.Equal(acknowledgment ? "acknowledgment" : null, output.TranscriptReason);
+            }
+            Assert.Equal(acknowledgment ? 1 : 0, log.Of("session.delegation.created").Length);
+        }
+        finally
+        {
+            await audio.Writer.CompleteAsync();
+            await provider.CloseVoiceSessionAsync(id, default);
+        }
     }
 
     [Theory(Timeout = 30_000)]
