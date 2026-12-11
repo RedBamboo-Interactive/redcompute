@@ -43,6 +43,7 @@ public sealed record VoiceSessionStart(
     bool AcceptsExactTurnResults = false)
 {
     internal VoiceIceServer? RelayIceServer { get; init; }
+    internal VoiceInferenceTarget? TalkInferenceTarget { get; init; }
 }
 
 public enum VoiceBackendUpdateOutcome
@@ -218,7 +219,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
             Provenance = request.Provenance,
             CallbackAccessToken = request.CallbackAccessToken,
             CallAuthorization = new SessionCallAuthorization(id),
-            InferenceTarget = exactResults ? provider.InferenceTarget : null,
+            InferenceTarget = exactResults ? request.TalkInferenceTarget ?? provider.InferenceTarget : null,
             PendingSolHandoffs = exactResults ? new(StringComparer.Ordinal) : null,
             CreatedAt = now,
             LastActivityAt = now,

@@ -1,7 +1,10 @@
 using System.Net;
 using System.Text;
 using RedCompute.App.Services;
+using RedCompute.Core.Capabilities;
 using RedCompute.Core.Configuration;
+using RedCompute.Core.Providers;
+using RedCompute.Core.Sessions;
 using RedCompute.PluginSdk;
 using Xunit;
 
@@ -104,6 +107,37 @@ public sealed class QualityModeServiceTests
             Assert.Equal("high", resolved.Effort);
             Assert.Equal(75, resolved.TimeoutSeconds);
             Assert.Equal("deep", resolved.QualityTier);
+        }
+        finally
+        {
+            DeleteCache(cachePath);
+        }
+    }
+
+    [Fact]
+    public async Task Talk_quality_resolves_within_the_configured_tool_free_runtime()
+    {
+        var cachePath = TempCachePath();
+        try
+        {
+            var service = CreateService(new CatalogHandler(), cachePath);
+            Assert.True(await service.InitialSyncAsync());
+            using var fixture = new SessionRecoveryTests.Fixture("completed");
+            var registry = new CapabilityRegistry();
+            var runtime = fixture.Registry.Get("ai-session")!.Providers["test"];
+            registry.Register("ai-session",
+                new CapabilityDefinition { Slug = "ai-session", DisplayName = "Test" },
+                new CapabilityConfig(),
+                new Dictionary<string, IBackendProvider> { ["codex"] = runtime }, "codex");
+            var configured = new VoiceInferenceTarget("codex", "legacy-model", "low");
+
+            Assert.Null(VoiceCallOptions.ResolveTalkTarget(registry, service, configured, "deep"));
+
+            fixture.Runtime.ExtraCapabilities = SessionCapabilities.Generate
+                | SessionCapabilities.ToolFreeGenerate;
+            Assert.Equal(new VoiceInferenceTarget("codex", "gpt-5.6-sol", "high"),
+                VoiceCallOptions.ResolveTalkTarget(registry, service, configured, "deep"));
+            Assert.Null(VoiceCallOptions.ResolveTalkTarget(registry, service, configured, "missing"));
         }
         finally
         {

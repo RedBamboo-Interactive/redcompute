@@ -43,6 +43,30 @@ public sealed class VoiceSessionCoordinatorTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Selected_talk_target_is_pinned_only_for_exact_result_calls(bool supportsExactResults)
+    {
+        var provider = new FakeVoiceProvider
+        {
+            SupportsExactTurnResults = true,
+            InferenceTarget = new("fixture", "fast-model", "low"),
+        };
+        var coordinator = NewCoordinator(new RecordingHandler());
+        var selected = new VoiceInferenceTarget("fixture", "deep-model", "high");
+        var created = await coordinator.CreateAsync(provider, Start("offer") with
+        {
+            AcceptsExactTurnResults = true,
+            TalkInferenceTarget = selected,
+        }, default, supportsExactResults);
+
+        var grant = Assert.IsType<VoiceCallGrant>(coordinator.Authorize(provider.Request!.CallAuthorization));
+        Assert.Equal(supportsExactResults ? selected : null, grant.InferenceTarget);
+        Assert.Equal("fast-model", provider.InferenceTarget.Model);
+        await coordinator.CloseAsync(created.Session.Id, "user-1", false, default);
+    }
+
+    [Theory]
     [InlineData("codex", true, null, "owner", true)]
     [InlineData("codex", false, null, "owner", false)]
     [InlineData("codex", true, "paired-node", "owner", false)]

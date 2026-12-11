@@ -13,7 +13,8 @@ public static partial class VoiceSessionEndpoints
     private static readonly TimeSpan CallbackTokenLifetime = TimeSpan.FromMinutes(20);
 
     public static void Map(EndpointRegistry endpoints, CapabilityRegistry registry,
-        VoiceSessionCoordinator coordinator, Func<HttpContext, string, bool>? boundSessionSupportsExactTurnResults = null)
+        VoiceSessionCoordinator coordinator, Func<HttpContext, string, bool>? boundSessionSupportsExactTurnResults = null,
+        QualityModeService? qualityModes = null)
     {
         var relayTickets = new VoiceRelayTickets();
         MapRelayCredentials(endpoints, registry, relayTickets);
@@ -21,7 +22,7 @@ public static partial class VoiceSessionEndpoints
         endpoints.MapGet("/voice-session/options", "List local Voice Session and speech provider choices", async (HttpContext ctx) =>
         {
             NoStore(ctx);
-            return Results.Ok(await VoiceCallOptions.ReadAsync(registry, ctx.RequestAborted));
+            return Results.Ok(await VoiceCallOptions.ReadAsync(registry, ctx.RequestAborted, qualityModes));
         });
 
         endpoints.MapPost("/voice-session/sessions", "Create a provider-neutral WebRTC voice session", async (HttpContext ctx) =>
@@ -81,6 +82,11 @@ public static partial class VoiceSessionEndpoints
                 voice = $"{speech.Reference}/{voice}";
             }
 
+            var hasTalkTier = body.TryGetProperty("talkQualityTier", out var talkTierValue);
+            var talkTier = String(body, "talkQualityTier");
+            if (hasTalkTier && talkTierValue.ValueKind != JsonValueKind.Null && !VoiceId.IsValid(talkTier))
+                return Error(422, "invalid_talk_quality", "Select a valid Talk quality mode.");
+
             var provenance = JobProvenanceHttp.Resolve(ctx, "/voice-session/sessions");
             var callbackAccessToken = SessionExecutionToken.Issue(
                 ctx, provider.VoiceProviderId, provider.VoiceProviderId, CallbackTokenLifetime);
@@ -91,6 +97,15 @@ public static partial class VoiceSessionEndpoints
             {
                 bool supportsExactResults = provider.SupportsExactTurnResults
                     && (boundSessionSupportsExactTurnResults?.Invoke(ctx, aiSessionId!) ?? false);
+                VoiceInferenceTarget? talkTarget = null;
+                if (hasTalkTier && provider is IVoicePipelineOptions && provider.InferenceTarget is { } configured)
+                {
+                    talkTarget = VoiceCallOptions.ResolveTalkTarget(registry, qualityModes, configured,
+                        talkTier ?? VoiceCallOptions.DefaultTalkQualityTier);
+                    if (talkTier is not null && talkTarget is null)
+                        return Error(422, "talk_quality_unavailable", "Choose a Talk quality mode supported by this call provider.");
+                }
+
                 VoiceIceServer? relay = null;
                 if (relayScope is not null)
                 {
@@ -105,7 +120,8 @@ public static partial class VoiceSessionEndpoints
                     voice ?? provider.DefaultVoice, instructions!, discussionId!, aiSessionId!, provenance,
                     History(body), callbackAccessToken, listeningLanguage, replyLanguage,
                     body.TryGetProperty("acceptsExactTurnResults", out var acceptsExact)
-                        && acceptsExact.ValueKind == JsonValueKind.True) { RelayIceServer = relay },
+                        && acceptsExact.ValueKind == JsonValueKind.True)
+                    { RelayIceServer = relay, TalkInferenceTarget = talkTarget },
                     ctx.RequestAborted, supportsExactResults);
                 return Results.Json(new
                 {
@@ -143,6 +159,8 @@ public static partial class VoiceSessionEndpoints
         })
             .WithParam("relayTicket", "string", location: ParamLocation.Body,
                 description: "Optional single-use ticket from /voice-session/relay-credentials.")
+            .WithParam("talkQualityTier", "string", location: ParamLocation.Body,
+                description: "Selects the call's tool-free inference tier. Null uses Fast where available; omission uses provider settings.")
             .WithParam("acceptsExactTurnResults", "boolean", defaultValue: false, location: ParamLocation.Body,
                 description: "The client consumes exact queue-turn results. Admission reports supportsExactTurnResults.");
 

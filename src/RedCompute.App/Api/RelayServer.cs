@@ -561,7 +561,7 @@ public class RelayServer
                 _log($"[Voice] Exact turn-result capability could not be resolved ({ex.GetType().Name})", null);
                 return false;
             }
-        });
+        }, _qualityModes);
         _ = DetachedWork.Start(() => RunAttachmentCleanupAsync(ct));
         GenericCapabilityEndpoints.Map(_app, registry, _registry, _jobTracker, _log, _hardwareMonitor, _config, _nodes);
 

@@ -1,20 +1,32 @@
 using RedCompute.Core.Providers;
+using RedCompute.Core.Sessions;
 using RedCompute.PluginSdk;
 
 namespace RedCompute.App.Services;
 
 internal sealed record VoiceSpeechChoice(string Id, string Name, string? UnavailableReason, string? DefaultVoice);
 internal sealed record VoiceProviderChoice(string Id, string Name, string? UnavailableReason, string DefaultVoice,
-    string? DefaultSpeechProvider, VoiceSpeechChoice[]? SpeechProviders, string? DefaultListeningLanguage = null);
-internal sealed record VoiceCallChoices(string? DefaultProvider, VoiceProviderChoice[] Providers);
+    string? DefaultSpeechProvider, VoiceSpeechChoice[]? SpeechProviders, string? DefaultListeningLanguage = null)
+{
+    public string[]? TalkQualityTiers { get; init; }
+}
+internal sealed record VoiceCallChoices(string? DefaultProvider, VoiceProviderChoice[] Providers)
+{
+    public string? DefaultQualityTier { get; init; }
+    public QualityTier[]? QualityTiers { get; init; }
+}
 internal sealed record VoiceSpeechRoute(string Reference, IBackendProvider Backend);
 
 internal static class VoiceCallOptions
 {
-    public static async Task<VoiceCallChoices> ReadAsync(CapabilityRegistry registry, CancellationToken ct)
+    internal const string DefaultTalkQualityTier = "fast";
+
+    public static async Task<VoiceCallChoices> ReadAsync(CapabilityRegistry registry, CancellationToken ct,
+        QualityModeService? qualityModes = null)
     {
         var voiceEntry = registry.Get("voice-session");
         if (voiceEntry is null) return new(null, []);
+        var tiers = qualityModes?.GetTiers().ToArray();
         var choices = new List<VoiceProviderChoice>();
         foreach (var backend in voiceEntry.Providers.Values)
         {
@@ -47,9 +59,32 @@ internal static class VoiceCallOptions
                         ? provider.DefaultVoice : null));
                 }
             }
-            choices.Add(new(provider.VoiceProviderId, backend.Name, reason, provider.DefaultVoice, defaultSpeech, [.. speech], pipeline.DefaultListeningLanguage));
+            var target = provider.InferenceTarget;
+            choices.Add(new(provider.VoiceProviderId, backend.Name, reason, provider.DefaultVoice, defaultSpeech,
+                [.. speech], pipeline.DefaultListeningLanguage)
+            {
+                TalkQualityTiers = tiers?.Where(tier => ResolveTalkTarget(registry, qualityModes, target, tier.Slug) is not null)
+                    .Select(tier => tier.Slug).ToArray(),
+            });
         }
-        return new((voiceEntry.ActiveProvider as IVoiceSessionProvider)?.VoiceProviderId, [.. choices]);
+        return new((voiceEntry.ActiveProvider as IVoiceSessionProvider)?.VoiceProviderId, [.. choices])
+        {
+            DefaultQualityTier = qualityModes?.DefaultTierSlug,
+            QualityTiers = tiers,
+        };
+    }
+
+    internal static VoiceInferenceTarget? ResolveTalkTarget(CapabilityRegistry registry, QualityModeService? qualityModes,
+        VoiceInferenceTarget? configured, string tier)
+    {
+        if (configured is null || qualityModes is null
+            || registry.Get("ai-session")?.Providers.GetValueOrDefault(configured.Provider) is not ISessionProvider backend
+            || !backend.Capabilities.HasFlag(SessionCapabilities.Generate | SessionCapabilities.ToolFreeGenerate)
+            || !qualityModes.TryResolveRequested(tier, configured.Provider, out var mode, out _)
+            || mode?.Model is not { Length: > 0 } model)
+            return null;
+
+        return new(configured.Provider, model, mode.Effort);
     }
 
     public static VoiceSpeechRoute? ResolveSpeech(CapabilityRegistry registry, IVoicePipelineOptions pipeline, string id)
