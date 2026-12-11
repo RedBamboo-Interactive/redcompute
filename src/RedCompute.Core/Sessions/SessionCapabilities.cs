@@ -39,4 +39,6 @@ public enum SessionCapabilities
     StructuredQuestions = 1 << 17,
     /// <summary>Publishes the exact input, assistant UID and canonical final text proof when a turn ends.</summary>
     ExactTurnResults = 1 << 18,
+    /// <summary>Stateless generation accepts a caller-managed lifetime and honors caller cancellation.</summary>
+    CallerManagedGenerate = 1 << 19,
 }

@@ -173,6 +173,15 @@ public sealed class ClaudeToolAvailabilityTests
         Assert.Contains("refused a non-empty init tool list: Read", result.Error);
     }
 
+    [WindowsFact("the fake Claude CLI is a PowerShell script")]
+    public async Task Claude_one_shot_can_complete_with_a_caller_managed_lifetime()
+    {
+        using var fixture = new OneshotFixture(ToolFreeOutput([]));
+        var result = await fixture.ExecuteAsync(timeout: Timeout.Infinite);
+        Assert.True(result.Success, result.Error);
+        Assert.Equal("ok", result.Text);
+    }
+
     [LiveClaudeFact]
     public async Task Real_claude_reads_an_image_in_a_tool_free_launch_and_cannot_read_files()
     {
@@ -289,12 +298,12 @@ public sealed class ClaudeToolAvailabilityTests
             _service.LaunchOneshotProcess = HostSeams.From(Launch);
         }
 
-        public async Task<ClaudeSessionService.OneshotResult> ExecuteAsync(IReadOnlyList<GenerateImage>? images = null)
+        public async Task<ClaudeSessionService.OneshotResult> ExecuteAsync(IReadOnlyList<GenerateImage>? images = null, int timeout = 10)
         {
             using var document = JsonDocument.Parse("[{\"role\":\"user\",\"content\":\"hello\"}]");
             return await _service.ExecuteOneshotAsync(
                 "claude-test", "system-test", document.RootElement, 32,
-                CancellationToken.None, "low", 10, images);
+                CancellationToken.None, "low", timeout, images);
         }
 
         private Process Launch(ProcessStartInfo requested)

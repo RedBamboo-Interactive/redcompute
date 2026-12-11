@@ -197,7 +197,7 @@ public class CodexSessionService
     {
         using var workingDirectory = IsolatedWorkingDirectory.Create(_host, "redcompute-codex-generate");
         using var schema = OutputSchemaFile.Create(_host, strictSchema);
-        using var lease = await ToolFreeRelay.OpenAsync(ct, images);
+        using var lease = await ToolFreeRelay.OpenAsync(ct, images, callerManagedDeadline: timeout == Timeout.Infinite);
         // The relay listens on RedCompute's loopback; the CLI reaches it through its host's forward
         // (locally the very same URL).
         await using var relay = await _host.Network.ReverseForwardAsync(lease.BaseUrl, ct);
@@ -295,21 +295,29 @@ public class CodexSessionService
     /// response headers arrive (a header-less stall did not trip a 3 s idle timeout), so the
     /// call timeout, enforced by RedCompute killing the process, is the bound that applies.
     /// </summary>
-    internal static List<string> ToolFreeExecArgs(Uri relayBaseUrl, int timeoutSeconds) =>
-    [
-        "--ephemeral",
-        "--ignore-user-config",
-        "--ignore-rules",
-        "--disable", "enable_request_compression",
-        "-c", $"model_provider=\"{ToolFreeProviderId}\"",
-        "-c", $"model_providers.{ToolFreeProviderId}.name=\"RedCompute tool-free relay\"",
-        "-c", $"model_providers.{ToolFreeProviderId}.base_url=\"{relayBaseUrl}\"",
-        "-c", $"model_providers.{ToolFreeProviderId}.wire_api=\"responses\"",
-        "-c", $"model_providers.{ToolFreeProviderId}.requires_openai_auth=true",
-        "-c", $"model_providers.{ToolFreeProviderId}.request_max_retries=0",
-        "-c", $"model_providers.{ToolFreeProviderId}.stream_max_retries=0",
-        "-c", $"model_providers.{ToolFreeProviderId}.stream_idle_timeout_ms={ToolFreeStreamIdleTimeoutMs(timeoutSeconds)}",
-    ];
+    internal static List<string> ToolFreeExecArgs(Uri relayBaseUrl, int timeoutSeconds)
+    {
+        List<string> args =
+        [
+            "--ephemeral",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--disable", "enable_request_compression",
+            "-c", $"model_provider=\"{ToolFreeProviderId}\"",
+            "-c", $"model_providers.{ToolFreeProviderId}.name=\"RedCompute tool-free relay\"",
+            "-c", $"model_providers.{ToolFreeProviderId}.base_url=\"{relayBaseUrl}\"",
+            "-c", $"model_providers.{ToolFreeProviderId}.wire_api=\"responses\"",
+            "-c", $"model_providers.{ToolFreeProviderId}.requires_openai_auth=true",
+            "-c", $"model_providers.{ToolFreeProviderId}.request_max_retries=0",
+            "-c", $"model_providers.{ToolFreeProviderId}.stream_max_retries=0",
+        ];
+        if (timeoutSeconds != Timeout.Infinite)
+        {
+            args.Add("-c");
+            args.Add($"model_providers.{ToolFreeProviderId}.stream_idle_timeout_ms={ToolFreeStreamIdleTimeoutMs(timeoutSeconds)}");
+        }
+        return args;
+    }
 
     internal static long ToolFreeStreamIdleTimeoutMs(int timeoutSeconds)
         => (Math.Max(timeoutSeconds, 1) + 60L) * 1000;
@@ -503,7 +511,8 @@ public class CodexSessionService
         _log($"[Codex] Process started in {sw.ElapsedMilliseconds}ms", null);
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeout));
+        if (timeout != Timeout.Infinite)
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeout));
 
         try
         {

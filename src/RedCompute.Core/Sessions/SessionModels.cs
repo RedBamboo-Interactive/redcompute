@@ -41,6 +41,8 @@ public record SessionGenerateResult(
 
 /// <summary>One stateless completion request as admitted by <c>/ai-session/generate</c>.</summary>
 /// <param name="System">System prompt. When a schema is present it already carries the schema instruction.</param>
+/// <param name="Timeout">Seconds, null for the provider default, or <see cref="System.Threading.Timeout.Infinite"/>
+/// when the provider advertises <see cref="SessionCapabilities.CallerManagedGenerate"/> and the caller owns cancellation.</param>
 /// <param name="RequireToolFree">The caller requires <see cref="SessionIsolation.VerifiedToolFree"/> for this call.</param>
 /// <param name="ResponseSchema">Optional parsed response schema. Providers may enforce it natively; RedCompute validates regardless.</param>
 /// <param name="Images">Images attached to the final user message, already decoded and validated by RedCompute.</param>

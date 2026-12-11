@@ -44,7 +44,8 @@ public class ClaudeCodeProvider : IPluginProvider, IPluginEventSource, IJobExten
         SessionCapabilities.Resume | SessionCapabilities.Interrupt |
         SessionCapabilities.SendMessage | SessionCapabilities.PermissionMode |
         SessionCapabilities.ImageAttachments | SessionCapabilities.FileAttachments |
-        SessionCapabilities.Generate | SessionCapabilities.ToolFreeGenerate | SessionCapabilities.GenerateVision |
+        SessionCapabilities.Generate | SessionCapabilities.ToolFreeGenerate | SessionCapabilities.CallerManagedGenerate |
+        SessionCapabilities.GenerateVision |
         SessionCapabilities.SupportsSteering | SessionCapabilities.SupportsBackgroundTaskStop |
         SessionCapabilities.SupportsRollback | SessionCapabilities.StructuredQuestions;
     public SessionCapabilities Capabilities => DeclaredCapabilities;

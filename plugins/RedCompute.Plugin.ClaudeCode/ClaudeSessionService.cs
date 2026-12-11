@@ -904,9 +904,10 @@ public partial class ClaudeSessionService
 
         _log($"[Claude] Oneshot process started in {sw.ElapsedMilliseconds}ms", null);
 
-        var clampedTimeout = Math.Clamp(timeout, 10, 600);
+        var clampedTimeout = timeout == Timeout.Infinite ? Timeout.Infinite : Math.Clamp(timeout, 10, 600);
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(clampedTimeout));
+        if (clampedTimeout != Timeout.Infinite)
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(clampedTimeout));
 
         var rawSb = new StringBuilder();
         var tsSb = new StringBuilder();

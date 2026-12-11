@@ -58,7 +58,8 @@ public sealed class CodexToolFreeRelay : IAsyncDisposable
     private readonly ConcurrentDictionary<string, RelayCall> _calls = new(StringComparer.Ordinal);
 
     /// <summary>One registered call: its evidence and the validated images the relay itself injects.</summary>
-    private sealed record RelayCall(ToolFreeEvidence Evidence, IReadOnlyList<GenerateImage> Images);
+    private sealed record RelayCall(ToolFreeEvidence Evidence, IReadOnlyList<GenerateImage> Images,
+        bool CallerManagedDeadline, CancellationToken CallerLifetime);
 
     // The rebuilt body goes upstream as JSON and is never embedded in HTML, so the default encoder's
     // escaping of '+' and '/' (which would inflate base64 image data) is unnecessary.
@@ -84,7 +85,7 @@ public sealed class CodexToolFreeRelay : IAsyncDisposable
         _log = log;
         _upstream = new HttpClient(upstreamHandler ?? CreateUpstreamHandler())
         {
-            Timeout = TimeSpan.FromMinutes(11),
+            Timeout = Timeout.InfiniteTimeSpan,
         };
         _chatGptUpstream = chatGptUpstream ?? ChatGptUpstream;
         _apiKeyUpstream = apiKeyUpstream ?? ApiKeyUpstream;
@@ -104,12 +105,14 @@ public sealed class CodexToolFreeRelay : IAsyncDisposable
     /// model on this call: the relay removes every image part Codex sends and appends exactly these,
     /// as data URLs, to the final user message of each model request.
     /// </summary>
-    public async Task<Lease> OpenAsync(CancellationToken ct, IReadOnlyList<GenerateImage>? images = null)
+    public async Task<Lease> OpenAsync(CancellationToken ct, IReadOnlyList<GenerateImage>? images = null,
+        bool callerManagedDeadline = false)
     {
         var origin = await EnsureStartedAsync(ct);
         var nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
         var evidence = new ToolFreeEvidence { ExpectedImages = images?.Count ?? 0 };
-        _calls[nonce] = new RelayCall(evidence, images ?? []);
+        _calls[nonce] = new RelayCall(evidence, images ?? [], callerManagedDeadline,
+            callerManagedDeadline ? ct : CancellationToken.None);
         return new Lease(this, nonce, new Uri(origin, $"{nonce}/v1"), evidence);
     }
 
@@ -167,13 +170,16 @@ public sealed class CodexToolFreeRelay : IAsyncDisposable
             return;
         }
 
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, call.CallerLifetime);
+        if (!call.CallerManagedDeadline)
+            deadline.CancelAfter(TimeSpan.FromMinutes(11));
         try
         {
             if (HttpMethods.IsGet(context.Request.Method) && path == "models")
             {
                 // The model catalog carries no tool definitions and grants no authority.
                 using var request = CreateUpstreamRequest(context, HttpMethod.Get, path, evidence);
-                using var response = await _upstream.SendAsync(request, context.RequestAborted);
+                using var response = await _upstream.SendAsync(request, deadline.Token);
                 if (await RefusedRedirectAsync(context, response, evidence)) return;
                 await WriteAsync(context, (int)response.StatusCode,
                     response.Content.Headers.ContentType?.ToString(),
@@ -183,7 +189,7 @@ public sealed class CodexToolFreeRelay : IAsyncDisposable
 
             if (HttpMethods.IsPost(context.Request.Method) && path == "responses")
             {
-                await RelayResponsesAsync(context, evidence, call.Images);
+                await RelayResponsesAsync(context, evidence, call.Images, deadline.Token);
                 return;
             }
 
@@ -191,7 +197,7 @@ public sealed class CodexToolFreeRelay : IAsyncDisposable
             await WriteErrorAsync(context, StatusCodes.Status404NotFound,
                 "RedCompute tool-free relay only serves the Responses API");
         }
-        catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
+        catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested || call.CallerLifetime.IsCancellationRequested)
         {
         }
         catch (Exception ex)
@@ -204,7 +210,7 @@ public sealed class CodexToolFreeRelay : IAsyncDisposable
     }
 
     private async Task RelayResponsesAsync(HttpContext context, ToolFreeEvidence evidence,
-        IReadOnlyList<GenerateImage> images)
+        IReadOnlyList<GenerateImage> images, CancellationToken upstreamCt)
     {
         var encoding = context.Request.Headers.ContentEncoding.ToString();
         if (!string.IsNullOrEmpty(encoding) && !encoding.Equals("identity", StringComparison.OrdinalIgnoreCase))
@@ -230,7 +236,7 @@ public sealed class CodexToolFreeRelay : IAsyncDisposable
         using var request = CreateUpstreamRequest(context, HttpMethod.Post, "responses", evidence);
         request.Content = new ByteArrayContent(sanitized.Body!);
         request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
-        using var response = await _upstream.SendAsync(request, context.RequestAborted);
+        using var response = await _upstream.SendAsync(request, upstreamCt);
         if (await RefusedRedirectAsync(context, response, evidence)) return;
         var body = await response.Content.ReadAsByteArrayAsync(context.RequestAborted);
         var contentType = response.Content.Headers.ContentType?.ToString();

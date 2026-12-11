@@ -50,6 +50,7 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
         // Only for requests that require it: CodexToolFreeRelay strips every tool at the model
         // boundary and verifies the call before text is returned.
         | SessionCapabilities.ToolFreeGenerate
+        | SessionCapabilities.CallerManagedGenerate
         // Generate images: injected at the relay on tool-free calls, --image files otherwise.
         | SessionCapabilities.GenerateVision
         | SessionCapabilities.PersistentSessions

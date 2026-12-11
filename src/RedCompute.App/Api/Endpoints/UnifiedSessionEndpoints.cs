@@ -3110,6 +3110,8 @@ public static partial class UnifiedSessionEndpoints
             .WithParam("model", "string", description: "Model to use", location: ParamLocation.Body)
             .WithParam("system", "string", description: "System prompt", location: ParamLocation.Body)
             .WithParam("maxTokens", "integer", description: "Maximum tokens to generate, clamped to 1-8192", defaultValue: 1024, location: ParamLocation.Body)
+            .WithParam("timeout", "integer", description: "Provider generation timeout in seconds, clamped to 10-600. Omit for the provider default.", location: ParamLocation.Body)
+            .WithParam("callerManagedDeadline", "boolean", description: "Keep generation alive until completion, provider failure or request cancellation. Requires a provider that supports this lifetime. Mutually exclusive with timeout.", defaultValue: false, location: ParamLocation.Body)
             .WithParam("requireToolFree", "boolean", description: "Require a runtime that enforces and verifies an empty tool surface. The response reports isolation 'verified-tool-free' or the call fails (422 tool_free_unavailable before running, 502 tool_free_unverified after).", defaultValue: false, location: ParamLocation.Body)
             .WithParam("images", "array", description: "Optional images for the final user message, at most 4: each { attachmentId } (staged via POST /ai-session/input-attachments) or { mediaType, base64 }. PNG, JPEG, still WebP or GIF (first frame), at most 5 MiB and 4096 px per side; every image is decoded, validated and re-encoded as PNG before forwarding. Bodies over 32 MiB answer 413 request_too_large. Providers without vision answer 422 vision_unavailable; refused images answer 422 invalid_images.", location: ParamLocation.Body)
             .WithParam("responseSchema", "object", description: "Optional JSON Schema (bounded subset: type, properties, required, additionalProperties, items, enum, const, minLength, maxLength, pattern, minimum, maximum, exclusiveMinimum, exclusiveMaximum, minItems, maxItems, title, description). Enforced natively where the provider supports strict structured output, otherwise by prompt; RedCompute always validates and returns json, schemaValid, errors and schemaMode.", location: ParamLocation.Body)
@@ -3166,6 +3168,26 @@ public static partial class UnifiedSessionEndpoints
         => body.TryGetProperty("confidential", out var value)
             && value.ValueKind == JsonValueKind.True;
 
+    internal static (int? Timeout, IResult? Error) ResolveGenerationTimeout(JsonElement body, SessionCapabilities capabilities)
+    {
+        var hasTimeout = body.TryGetProperty("timeout", out var timeout);
+        if (body.TryGetProperty("callerManagedDeadline", out var managed))
+        {
+            if (managed.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                return (null, Error(422, "validation_failed", "callerManagedDeadline must be a boolean"));
+            if (managed.GetBoolean())
+            {
+                if (hasTimeout && timeout.ValueKind != JsonValueKind.Null)
+                    return (null, Error(422, "validation_failed", "callerManagedDeadline and timeout are mutually exclusive"));
+                if (!capabilities.HasFlag(SessionCapabilities.CallerManagedGenerate))
+                    return (null, Error(422, "caller_managed_deadline_unavailable", "This provider does not support caller-managed generation"));
+                return (System.Threading.Timeout.Infinite, null);
+            }
+        }
+        return (hasTimeout && timeout.ValueKind == JsonValueKind.Number && timeout.TryGetInt32(out var seconds)
+            ? Math.Clamp(seconds, 10, 600) : null, null);
+    }
+
     private static async Task<IResult> HandleGenerateOneshot(
         HttpContext ctx, JsonElement body, ISessionProvider provider, IJobTracker jobTracker, QualityResolution q)
     {
@@ -3200,16 +3222,15 @@ public static partial class UnifiedSessionEndpoints
         if (!body.TryGetProperty("messages", out var messages) || messages.ValueKind != JsonValueKind.Array || messages.GetArrayLength() == 0)
             return Error(422, "validation_failed", "messages is required and must be a non-empty array");
 
+        var (timeout, timeoutError) = ResolveGenerationTimeout(body, provider.Capabilities);
+        if (timeoutError != null) return timeoutError;
+
         var (images, imageError) = await ReadGenerateImagesAsync(ctx, body, provider);
         if (imageError != null) return imageError;
 
         var maxTokens = 1024;
         if (body.TryGetProperty("maxTokens", out var mt) && mt.ValueKind == JsonValueKind.Number && mt.TryGetInt32(out var mtv))
             maxTokens = Math.Clamp(mtv, 1, 8192);
-
-        int? timeout = null;
-        if (body.TryGetProperty("timeout", out var to) && to.ValueKind == JsonValueKind.Number && to.TryGetInt32(out var tov))
-            timeout = Math.Clamp(tov, 10, 600);
 
         var model = q.Model;
         var effort = q.Effort;
@@ -3234,6 +3255,7 @@ public static partial class UnifiedSessionEndpoints
         {
             model = model ?? "default", messageCount = messages.GetArrayLength(), maxTokens, effort, prompt, system,
             messages, provider = provider.ProviderId, requireToolFree = toolFreeRequired,
+            callerManagedDeadline = timeout == System.Threading.Timeout.Infinite,
             responseSchema = responseSchema?.Json,
             // Image bytes stay out of the job record; their identity does not.
             images = images.Select(image => new
@@ -3252,6 +3274,7 @@ public static partial class UnifiedSessionEndpoints
         var job = jobTracker.CreateJob(new JobSubmission("ai-session", provider.ProviderDisplayName,
             inputJson, provenance, Name: jobName, Confidential: IsConfidentialGenerate(body)));
         jobTracker.StartInvocation(job.Id, provenance);
+        ctx.Response.Headers["X-Job-Id"] = job.Id.ToString();
 
         try
         {
@@ -3277,10 +3300,9 @@ public static partial class UnifiedSessionEndpoints
             var resultJson = GenerateResultJson(result, isolation, responseSchema,
                 provider.Capabilities.HasFlag(SessionCapabilities.GenerateVision), images.Count);
             jobTracker.MarkCompleted(job.Id, resultJson: resultJson, costUsd: result.CostUsd);
-            ctx.Response.Headers["X-Job-Id"] = job.Id.ToString();
             return Results.Content(resultJson, "application/json");
         }
-        catch (TaskCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
+        catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
         {
             jobTracker.MarkCancelled(job.Id);
             return Results.Empty;

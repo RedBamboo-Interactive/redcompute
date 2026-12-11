@@ -627,10 +627,65 @@ public sealed class GenerateModeTests
         Assert.Equal(0, response.RootElement.GetProperty("imageCount").GetInt32());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Caller_managed_generate_uses_the_request_token_and_records_its_terminal_state(bool cancel)
+    {
+        using var caller = new CancellationTokenSource();
+        var result = await InvokeGenerateAsync(
+            SessionCapabilities.Generate | SessionCapabilities.ToolFreeGenerate | SessionCapabilities.CallerManagedGenerate,
+            extra: new() { ["callerManagedDeadline"] = true },
+            configure: provider =>
+            {
+                provider.Isolation = SessionIsolation.VerifiedToolFree;
+                if (cancel) provider.OnGenerate = caller.Cancel;
+            },
+            requestAborted: caller.Token);
+
+        Assert.Equal(Timeout.Infinite, result.Provider.LastRequest!.Timeout);
+        Assert.Equal(caller.Token, result.Provider.LastCancellation);
+        Assert.Equal(cancel, result.Jobs.Cancelled);
+        Assert.Equal(!cancel, result.Jobs.Completed);
+        Assert.Equal(1, result.GenerateCalls);
+    }
+
+    [Theory]
+    [InlineData(false, false, "caller_managed_deadline_unavailable")]
+    [InlineData(true, true, "validation_failed")]
+    public async Task Caller_managed_generate_refuses_incompatible_requests_before_admission(
+        bool supported, bool includeTimeout, string expected)
+    {
+        var capabilities = SessionCapabilities.Generate | SessionCapabilities.ToolFreeGenerate;
+        if (supported) capabilities |= SessionCapabilities.CallerManagedGenerate;
+        var extra = new Dictionary<string, object?> { ["callerManagedDeadline"] = true };
+        if (includeTimeout) extra["timeout"] = 120;
+        var result = await InvokeGenerateAsync(capabilities, extra: extra);
+
+        Assert.Equal(422, result.StatusCode);
+        Assert.Contains(expected, result.Body);
+        Assert.Equal(0, result.GenerateCalls);
+        Assert.Null(result.Jobs.LastSubmission);
+    }
+
+    [Theory]
+    [InlineData("{}", null)]
+    [InlineData("{\"timeout\":5}", 10)]
+    [InlineData("{\"timeout\":120}", 120)]
+    [InlineData("{\"timeout\":900}", 600)]
+    public void Existing_generate_timeouts_keep_their_defaults_and_bounds(string json, int? expected)
+    {
+        using var document = JsonDocument.Parse(json);
+        var result = UnifiedSessionEndpoints.ResolveGenerationTimeout(document.RootElement, SessionCapabilities.Generate);
+        Assert.Equal(expected, result.Timeout);
+        Assert.Null(result.Error);
+    }
+
     private static async Task<(int StatusCode, string Body, int GenerateCalls, GenerateProvider Provider, MemoryJobTracker Jobs)> InvokeGenerateAsync(
         SessionCapabilities capabilities, bool? requireToolFree = true,
         Dictionary<string, object?>? extra = null, Action<GenerateProvider>? configure = null,
-        Func<InputAttachmentStore, Dictionary<string, object?>, Task>? stage = null)
+        Func<InputAttachmentStore, Dictionary<string, object?>, Task>? stage = null,
+        CancellationToken requestAborted = default)
     {
         using var f = new SessionRecoveryTests.Fixture("maintenance_restart");
         var provider = CreateProvider(capabilities);
@@ -649,7 +704,7 @@ public sealed class GenerateModeTests
             .OfType<RouteEndpoint>()
             .Single(item => item.RoutePattern.RawText == "/ai-session/generate"
                 && item.Metadata.GetMetadata<HttpMethodMetadata>()!.HttpMethods.Contains("POST"));
-        var context = new DefaultHttpContext { RequestServices = app.Services };
+        var context = new DefaultHttpContext { RequestServices = app.Services, RequestAborted = requestAborted };
         context.SetEndpoint(endpoint);
         context.Request.Method = "POST";
         context.Request.ContentType = "application/json";
@@ -703,6 +758,8 @@ public sealed class GenerateModeTests
         public string Text { get; set; } = "generated";
         public bool NativeSchema { get; set; }
         public SessionGenerateRequest? LastRequest { get; private set; }
+        public CancellationToken LastCancellation { get; private set; }
+        public Action? OnGenerate { get; set; }
 
         protected override object? Invoke(MethodInfo? method, object?[]? args)
             => SessionProviderProxy.Route(method, args, InvokeProvider);
@@ -728,6 +785,9 @@ public sealed class GenerateModeTests
         {
             GenerateCalls++;
             LastRequest = args?[0] as SessionGenerateRequest;
+            LastCancellation = args?[1] is CancellationToken ct ? ct : default;
+            OnGenerate?.Invoke();
+            LastCancellation.ThrowIfCancellationRequested();
             return Task.FromResult(new SessionGenerateResult(
                 true, Text, "stream", "test-model", 1, 1, null, null,
                 Isolation, Isolation == null ? null : "test-mechanism", NativeSchema));
@@ -737,6 +797,8 @@ public sealed class GenerateModeTests
     private sealed class MemoryJobTracker : IJobTracker
     {
         public JobSubmission? LastSubmission { get; private set; }
+        public bool Cancelled { get; private set; }
+        public bool Completed { get; private set; }
 
         public JobRecord CreateJob(JobSubmission submission)
         {
@@ -745,9 +807,9 @@ public sealed class GenerateModeTests
         }
         public void MarkRunning(Guid jobId) { }
         public void MarkCompleted(Guid jobId, string? outputLocation = null, long? outputSizeBytes = null,
-            string? contentType = null, string? resultJson = null, double? costUsd = null) { }
+            string? contentType = null, string? resultJson = null, double? costUsd = null) => Completed = true;
         public void MarkFailed(Guid jobId, string errorMessage, string? errorDetails = null, string? resultJson = null) { }
-        public void MarkCancelled(Guid jobId) { }
+        public void MarkCancelled(Guid jobId) => Cancelled = true;
         public void UpdateName(Guid jobId, string name) { }
     }
 

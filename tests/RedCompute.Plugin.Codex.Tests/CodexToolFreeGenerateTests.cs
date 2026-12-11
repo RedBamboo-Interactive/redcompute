@@ -435,6 +435,42 @@ public sealed class CodexToolFreeGenerateTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Caller_managed_codex_relay_keeps_the_tool_boundary_and_propagates_cancellation()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var upstreamCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _upstream.Hold = async ct =>
+        {
+            entered.TrySetResult();
+            try { await Task.Delay(Timeout.Infinite, ct); }
+            finally { if (ct.IsCancellationRequested) upstreamCancelled.TrySetResult(); }
+        };
+
+        using var lifetime = new CancellationTokenSource();
+        using var lease = await _relay.OpenAsync(lifetime.Token, callerManagedDeadline: true);
+        using var client = new HttpClient();
+        var args = CodexSessionService.ToolFreeExecArgs(lease.BaseUrl, Timeout.Infinite);
+        Assert.DoesNotContain(args, arg => arg.Contains("stream_idle_timeout_ms", StringComparison.Ordinal));
+        Assert.Contains("model_providers.redcompute_tool_free.stream_max_retries=0", args);
+
+        using var body = new StringContent("""{"model":"gpt-test","input":"hello","tools":[{"type":"function","name":"tool"}]}""",
+            Encoding.UTF8, "application/json");
+        var pending = client.PostAsync(lease.BaseUrl + "/responses", body);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(pending.IsCompleted);
+            Assert.True(lease.Evidence.StrippedToolDefinitions > 0);
+        }
+        finally
+        {
+            lifetime.Cancel();
+        }
+        await upstreamCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        using var response = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
     public async Task Tool_free_generate_never_reruns_codex_after_a_failure()
     {
         var service = CreateService(out var launches, _ => CodexGenerateIsolationTests.StartOutputProcess(
@@ -625,6 +661,7 @@ public sealed class CodexToolFreeGenerateTests : IAsyncLifetime
 
         public List<(Uri Uri, Dictionary<string, string> Headers, string Body)> Requests { get; } = [];
 
+        public Func<CancellationToken, Task>? Hold { get; set; }
         public void Respond(string sse) => _sse = sse;
 
         public void Redirect(string location) => _location = location;
@@ -634,6 +671,7 @@ public sealed class CodexToolFreeGenerateTests : IAsyncLifetime
             var headers = request.Headers.ToDictionary(h => h.Key, h => string.Join(",", h.Value), StringComparer.OrdinalIgnoreCase);
             var body = request.Content == null ? "" : await request.Content.ReadAsStringAsync(ct);
             lock (Requests) Requests.Add((request.RequestUri!, headers, body));
+            if (Hold is not null) await Hold(ct);
             if (_location != null)
                 return new HttpResponseMessage(HttpStatusCode.Found)
                 {
