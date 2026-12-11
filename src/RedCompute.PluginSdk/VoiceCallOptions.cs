@@ -1,6 +1,6 @@
 namespace RedCompute.PluginSdk;
 
-/// <summary>A cloud TTS engine that explicitly supports signed, cancellable live speech calls.</summary>
+/// <summary>A TTS engine that explicitly supports signed, cancellable live speech calls.</summary>
 public interface ILiveSpeechSynthesis
 {
     bool LiveSpeechConfigured { get; }

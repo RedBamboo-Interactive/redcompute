@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -192,6 +193,67 @@ public sealed class HostNetworkSeamTests
         await tts.DisposeAsync();
     }
 
+    [Fact]
+    public async Task Tts_live_speech_reads_pcm_before_the_host_finishes_synthesis()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var backend = await Backend.StartAsync(async context =>
+        {
+            using var body = await JsonDocument.ParseAsync(context.Request.Body, cancellationToken: context.RequestAborted);
+            Assert.Equal("Serena", body.RootElement.GetProperty("speaker").GetString());
+            Assert.False(body.RootElement.TryGetProperty("voice", out _));
+            Assert.False(body.RootElement.GetProperty("adaptive_buffer").GetBoolean());
+            context.Response.ContentType = "audio/pcm";
+            await context.Response.Body.WriteAsync(new byte[] { 1, 2 }, context.RequestAborted);
+            await context.Response.Body.FlushAsync(context.RequestAborted);
+            await finish.Task.WaitAsync(context.RequestAborted);
+        });
+        var host = new SentinelNetworkHost();
+        await using var tts = new TtsLocalProvider(
+            new ProviderConfig { Type = "TtsLocal", BackendPort = backend.Port }, "tts", _ => { }, host);
+        Assert.True(await tts.StartAsync(timeout.Token));
+
+        try
+        {
+            using var response = await tts.OpenLiveSpeechAsync(new Dictionary<string, object?>
+            {
+                ["text"] = "Local PCM fixture.", ["voice"] = "Serena", ["language"] = "English"
+            }, timeout.Token);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal("audio/pcm; rate=24000", response.Content.Headers.ContentType!.ToString());
+            await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
+            var firstSample = new byte[2];
+            await stream.ReadExactlyAsync(firstSample, timeout.Token);
+            Assert.Equal(new byte[] { 1, 2 }, firstSample);
+            Assert.Equal(["GET /health", "GET /model/info", "POST /synthesize/stream"], backend.Requests);
+            Assert.Equal("/synthesize/wav", tts.ProxyGeneratePath);
+        }
+        finally
+        {
+            finish.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task Tts_live_speech_uses_wav_on_a_backend_without_the_stream_route()
+    {
+        await using var backend = await Backend.StartAsync();
+        var host = new SentinelNetworkHost();
+        await using var tts = new TtsLocalProvider(
+            new ProviderConfig { Type = "TtsLocal", BackendPort = backend.Port }, "tts", _ => { }, host);
+        Assert.True(await tts.StartAsync());
+
+        using var response = await tts.OpenLiveSpeechAsync(new Dictionary<string, object?>
+        {
+            ["text"] = "Local WAV fixture.", ["voice"] = "Serena", ["language"] = "English"
+        }, CancellationToken.None);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("audio/wav", response.Content.Headers.ContentType!.MediaType);
+        Assert.Equal(["GET /health", "GET /model/info", "POST /synthesize/stream", "POST /synthesize/wav"],
+            backend.Requests);
+    }
+
     /// <summary>A speech backend: health, the STT and TTS info routes, and an echo for the catch-all.</summary>
     private sealed class Backend : IAsyncDisposable
     {
@@ -201,7 +263,7 @@ public sealed class HostNetworkSeamTests
 
         private Backend(WebApplication app) => _app = app;
 
-        public static async Task<Backend> StartAsync()
+        public static async Task<Backend> StartAsync(RequestDelegate? streamSpeech = null)
         {
             var builder = WebApplication.CreateSlimBuilder();
             builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -215,6 +277,8 @@ public sealed class HostNetworkSeamTests
             app.MapGet("/health", () => Results.Ok());
             app.MapGet("/models", () => Results.Text("""{"models":["base"]}""", "application/json"));
             app.MapGet("/model/info", () => Results.Text("""{"speakers":["Serena"]}""", "application/json"));
+            if (streamSpeech is not null) app.MapPost("/synthesize/stream", streamSpeech);
+            app.MapPost("/synthesize/wav", () => Results.Bytes(new byte[] { 82, 73, 70, 70 }, "audio/wav"));
             app.MapGet("/echo/{**rest}", (HttpContext context) =>
                 Results.Text($"echo:{context.Request.Path}{context.Request.QueryString}"));
             await app.StartAsync();

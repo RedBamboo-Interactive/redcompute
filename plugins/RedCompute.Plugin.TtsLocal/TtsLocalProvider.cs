@@ -1,5 +1,7 @@
 using System.IO;
+using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
@@ -15,7 +17,7 @@ using RedCompute.PluginSdk.Hosting.Local;
 
 namespace RedCompute.Plugin.TtsLocal;
 
-public class TtsLocalProvider : IPluginProvider, ICustomEndpointProvider, IServiceProxyClient
+public class TtsLocalProvider : IPluginProvider, ICustomEndpointProvider, IServiceProxyClient, ILiveSpeechSynthesis
 {
     private readonly LocalWslProvider _inner;
     private readonly ProviderConfig _config;
@@ -60,7 +62,52 @@ public class TtsLocalProvider : IPluginProvider, ICustomEndpointProvider, IServi
     public string ProviderType => "TtsLocal";
     public bool IsProxy => true;
     public string ProxyGeneratePath => "/synthesize/wav";
+    public bool LiveSpeechConfigured => true;
     public bool SupportsProgress => false;
+
+    public async Task<HttpResponseMessage> OpenLiveSpeechAsync(
+        IReadOnlyDictionary<string, object?> parameters, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (GetProxyTargetUrl() is not { } baseUrl)
+            return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+
+        var body = TransformParameters(new Dictionary<string, object?>(parameters));
+        var error = await PrepareAsync(body, baseUrl, ct);
+        ct.ThrowIfCancellationRequested();
+        if (error is not null)
+            return new HttpResponseMessage(HttpStatusCode.BadGateway);
+
+        // The live reader consumes mono 24 kHz s16le samples, without the worker's adaptive framing.
+        body["adaptive_buffer"] = false;
+        var response = await RequestSpeechAsync(baseUrl, "/synthesize/stream", body, ct);
+        if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed)
+        {
+            response.Dispose();
+            return await RequestSpeechAsync(baseUrl, ProxyGeneratePath, body, ct);
+        }
+
+        if (response.IsSuccessStatusCode)
+        {
+            if (response.Content.Headers.ContentType?.MediaType != "audio/pcm")
+            {
+                response.Dispose();
+                return new HttpResponseMessage(HttpStatusCode.BadGateway);
+            }
+            response.Content.Headers.ContentType = MediaTypeHeaderValue.Parse("audio/pcm; rate=24000");
+        }
+        return response;
+    }
+    private async Task<HttpResponseMessage> RequestSpeechAsync(string baseUrl, string path,
+        Dictionary<string, object?> body, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, baseUrl.TrimEnd('/') + path)
+        {
+            Content = JsonContent.Create(body)
+        };
+        return await ProxyClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+    }
+
     public bool SupportsRerun => true;
 
     public Dictionary<string, ParameterSchema> InputParameters => new()
