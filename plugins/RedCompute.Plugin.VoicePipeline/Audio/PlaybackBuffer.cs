@@ -29,12 +29,22 @@ internal sealed class PlaybackBuffer
     public long PlayedSamples { get { lock (_lock) return _played; } }
     public TimeSpan Queued => TimeSpan.FromSeconds((double)QueuedSamples / SampleRate);
 
-    public void Enqueue(short[] pcm48k, Action? onFirstFrame = null)
+    public void Enqueue(short[] pcm48k, Action? onFirstFrame = null, Action<int>? onProgress = null)
     {
         if (pcm48k.Length == 0) return;
         lock (_lock)
         {
             if (onFirstFrame is not null) _markers.Add((_enqueued + 1, onFirstFrame));
+            if (onProgress is not null)
+            {
+                const int interval = 4 * FrameSamples;
+                for (int offset = interval; offset < pcm48k.Length; offset += interval)
+                {
+                    int consumed = offset;
+                    _markers.Add((_enqueued + consumed, () => onProgress(consumed)));
+                }
+                _markers.Add((_enqueued + pcm48k.Length, () => onProgress(pcm48k.Length)));
+            }
             _chunks.Enqueue(pcm48k);
             _queued += pcm48k.Length;
             _enqueued += pcm48k.Length;

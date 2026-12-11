@@ -1,3 +1,4 @@
+using System.Text.Json;
 using RedCompute.App.Services;
 using RedCompute.Plugin.VoicePipeline.Audio;
 using RedCompute.PluginSdk;
@@ -188,9 +189,21 @@ public sealed class VoicePipelineConversationTests
         {
             peer.Say();
             await tailWaiting.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            Assert.True(await UntilAsync(() => peer.Playback.QueuedSamples >= PlaybackBuffer.FrameSamples, 750));
-            peer.TakeFrame(new short[PlaybackBuffer.FrameSamples]);
-            Assert.True(peer.Playback.PlayedSamples > 0);
+            Assert.True(await UntilAsync(() => peer.Playback.QueuedSamples >= PlaybackBuffer.SampleRate / 4, 750));
+            string[] Previews() => peer.Sent.Select(json => JsonSerializer.Deserialize<JsonElement>(json))
+                .Where(evt => evt.GetProperty("type").GetString() == "session.output_transcript.preview")
+                .Select(evt => evt.GetProperty("delta").GetString()!).ToArray();
+            Assert.Empty(Previews());
+            var frame = new short[PlaybackBuffer.FrameSamples];
+            Assert.True(peer.TakeFrame(frame));
+            Assert.True(await UntilAsync(() => Previews().Length == 1));
+            Assert.Equal("H", Assert.Single(Previews()));
+            while (peer.TakeFrame(frame)) { }
+            Assert.True(await UntilAsync(() => Previews().Length > 1));
+            var inProgress = Previews();
+            Assert.All(inProgress, preview => Assert.StartsWith(preview, direct));
+            Assert.True(inProgress[^1].Length < direct.Length);
+            Assert.Empty(log.Of("session.output_transcript.preview"));
             Assert.Empty(log.Of("session.output_transcript.delta"));
             Assert.Empty(log.Of("session.delegation.created"));
 
@@ -219,7 +232,7 @@ public sealed class VoicePipelineConversationTests
     {
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            const int prefixBytes = 4_096;
+            const int prefixBytes = 16_000;
             if (Position >= prefixBytes)
             {
                 waiting.TrySetResult();
