@@ -357,8 +357,9 @@ public sealed class VoicePipelineConversationTests
 
     [Theory(Timeout = 30_000)]
     [InlineData("Good timing,", true)]
-    [InlineData("For the regular screenings,", true)]
+    [InlineData("And for that,", true)]
     [InlineData("Tickets cost 20 francs.", false)]
+    [InlineData("Tickets are free.", false)]
     [InlineData(null, false)]
     public async Task Luna_composes_delivery_without_changing_or_duplicating_the_verified_answer(string? framing, bool accepted)
     {

@@ -19,6 +19,15 @@ internal sealed class PipelineConversation : IAsyncDisposable
     private static readonly Regex SensitiveTokens = new(
         @"\p{N}+(?:[.,:/-]\p{N}+)*|\b(?:no|not|never|none|neither|without|only|unless|except|pas|jamais|aucun|sans)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    // These are neutral delivery words. Luna decides whether and how to use them.
+    private static readonly HashSet<string> DeliveryWords = new(StringComparer.Ordinal)
+    {
+        "oh", "ah", "hmm", "right", "okay", "well", "so", "and", "but", "then", "actually", "good", "timing",
+        "great", "nice", "thanks", "that", "this", "it", "helps", "clear", "for", "the",
+        "here", "here's", "here’s", "what", "we", "know", "i", "found", "have", "now",
+        "hum", "alors", "bien", "bon", "voici", "donc", "et", "mais", "oui", "d'accord", "d’accord", "enfin",
+        "嗯", "哦", "啊", "なるほど", "うーん", "아", "음",
+    };
     private static readonly Regex NonSpeechNotation = new(@"[\[\]{}*_<>]|(?:https?://|www\.)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private readonly IVoiceCapabilityCalls _calls;
@@ -173,10 +182,13 @@ internal sealed class PipelineConversation : IAsyncDisposable
             var fact = string.Join(' ', Words.Matches(sentence).Select(match => match.Value.ToLowerInvariant()));
             if (fact.Length == 0) continue;
             var match = Regex.Match(spoken[start..], $@"(?<!\S){Regex.Escape(fact)}(?!\S)");
-            if (!match.Success) return false;
+            if (!match.Success || !IsDeliveryLanguage(spoken.AsSpan(start, match.Index))) return false;
             start += match.Index + match.Length;
         }
-        return true;
+        return IsDeliveryLanguage(spoken.AsSpan(start));
+
+        static bool IsDeliveryLanguage(ReadOnlySpan<char> words)
+            => words.ToString().Split(' ', StringSplitOptions.RemoveEmptyEntries).All(DeliveryWords.Contains);
     }
 
     private static bool SameSensitiveTokens(string speech, string projection)
