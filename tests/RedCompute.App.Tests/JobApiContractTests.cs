@@ -1,12 +1,14 @@
 using System.Diagnostics;
 using System.Net;
-using System.Security.Claims;
+using System.Net.Http.Headers;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
+using RedBamboo.AppHost.Auth;
 using RedBamboo.AppHost.Discovery;
+using RedBamboo.AppHost.Extensions;
 using RedCompute.App.Api.Endpoints;
 using RedCompute.App.Data;
 using RedCompute.App.Services;
@@ -16,11 +18,12 @@ using RedCompute.Core.Configuration;
 using RedCompute.Core.Discovery;
 using RedCompute.Core.Jobs;
 using RedCompute.Core.Providers;
+using RedCompute.Core.Storage;
 using Xunit;
 
 namespace RedCompute.App.Tests;
 
-public sealed class JobApiContractTests : IAsyncLifetime
+public sealed partial class JobApiContractTests : IAsyncLifetime
 {
     private readonly string _directory = Path.Combine(
         Path.GetTempPath(), "redcompute-job-api-tests", Guid.NewGuid().ToString("N"));
@@ -29,17 +32,21 @@ public sealed class JobApiContractTests : IAsyncLifetime
     private HttpClient _client = null!;
     private CapabilityRegistry _registry = null!;
     private EndpointRegistry _endpoints = null!;
+    private readonly JwtOptions _jwtOptions = new() { SigningKey = "synthetic-compute-job-api-test-signing-key" };
+    private JwtService _jwt = null!;
+    private ComputeStorage _storage = null!;
 
     public async Task InitializeAsync()
     {
         Directory.CreateDirectory(_directory);
-        var database = Path.Combine(_directory, "jobs.db");
-        using (var db = new RedComputeDbContext(database))
+        _storage = new ComputeStorage(_directory, Path.Combine(_directory, "suite"), isRelocated: true);
+        using (var db = new RedComputeDbContext(_storage.Database))
         {
             db.Database.EnsureCreated();
             db.MigrateSchema();
         }
-        _jobs = new JobTrackingService(() => new RedComputeDbContext(database));
+        _jobs = new JobTrackingService(() => new RedComputeDbContext(_storage.Database));
+        _jwt = new JwtService(_jwtOptions);
 
         var provider = new FakeProvider();
         _registry = new CapabilityRegistry();
@@ -51,24 +58,37 @@ public sealed class JobApiContractTests : IAsyncLifetime
             [provider.Name] = provider,
         }, provider.Name);
 
+        (_app, _endpoints) = await StartApiAsync(_jobs, _storage);
+        _client = CreateClient(_app, HumanToken("user-1"));
+    }
+
+    private async Task<(WebApplication App, EndpointRegistry Endpoints)> StartApiAsync(
+        JobTrackingService jobs, ComputeStorage storage)
+    {
         var builder = WebApplication.CreateSlimBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
-        _app = builder.Build();
-        _app.Use(async (context, next) =>
-        {
-            if (context.Request.Headers.ContainsKey("X-Test-Trusted"))
-                context.User = new ClaimsPrincipal(new ClaimsIdentity([
-                    new Claim("client_id", "redleaf"),
-                    new Claim("compute_provenance", "true"),
-                ], "test"));
-            await next();
-        });
-        _endpoints = new EndpointRegistry(_app);
-        GenericCapabilityEndpoints.Map(_app, _endpoints, _registry, _jobs, (_, _) => { });
-        GlobalEndpoints.Map(_endpoints, _registry, _jobs, null!);
-        await _app.StartAsync();
-        _client = new HttpClient { BaseAddress = new Uri(_app.Urls.Single()) };
+        builder.Services.AddAppHostAuth(new AuthOptions { Jwt = _jwtOptions, Mode = AuthMode.LocalDefault });
+        var app = builder.Build();
+        app.UseAppHostJwtAuth();
+        var endpoints = new EndpointRegistry(app);
+        GenericCapabilityEndpoints.Map(app, endpoints, _registry, jobs, (_, _) => { });
+        GlobalEndpoints.Map(endpoints, _registry, jobs, null!);
+        BackupEndpoints.Map(endpoints, new JobDatabaseSnapshotService(storage));
+        await app.StartAsync();
+        return (app, endpoints);
     }
+
+    private static HttpClient CreateClient(WebApplication app, string? token = null)
+    {
+        var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+        if (token is not null)
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        return client;
+    }
+
+    private string HumanToken(string userId) => _jwt.GenerateAccessToken(userId, "synthetic@example.test", null, ["admin"]);
+
+    private string KernelToken() => _jwt.GenerateServiceAccessToken("redleaf", computeProvenance: true);
 
     [Fact]
     public async Task Discovery_and_openapi_document_wait_and_agent_response_fields()
@@ -89,6 +109,8 @@ public sealed class JobApiContractTests : IAsyncLifetime
         Assert.Contains("waitSeconds", openApi);
         Assert.Contains("lifecycleEvents", openApi);
         Assert.Contains("executing", openApi);
+        Assert.Contains("includeBodyDigests", openApi);
+        Assert.Contains("bodyDigests", openApi);
     }
 
     public async Task DisposeAsync()
@@ -272,10 +294,11 @@ public sealed class JobApiContractTests : IAsyncLifetime
         var confidential = _jobs.CreateJob(new JobSubmission(
             "image-gen", "fake", "{}", Provenance(), Confidential: true));
 
-        using var denied = await _client.GetAsync($"/image-gen/jobs/{confidential.Id}/progress");
+        using var outsider = CreateClient(_app, HumanToken("user-2"));
+        using var denied = await outsider.GetAsync($"/image-gen/jobs/{confidential.Id}/progress");
         using var trustedRequest = new HttpRequestMessage(HttpMethod.Get,
             $"/image-gen/jobs/{confidential.Id}/progress");
-        trustedRequest.Headers.Add("X-Test-Trusted", "true");
+        trustedRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", KernelToken());
         using var allowed = await _client.SendAsync(trustedRequest);
 
         Assert.Equal(HttpStatusCode.NotFound, denied.StatusCode);
@@ -307,7 +330,7 @@ public sealed class JobApiContractTests : IAsyncLifetime
     public async Task Job_listing_filters_queuedAt_over_a_half_open_range()
     {
         var boundary = new DateTimeOffset(2026, 3, 3, 3, 0, 0, TimeSpan.Zero);
-        var database = Path.Combine(_directory, "jobs.db");
+        var database = _storage.Database;
         JobRecord At(DateTimeOffset queuedAt, string capability = "image-gen", string name = "range") =>
             new JobTrackingService(() => new RedComputeDbContext(database), () => queuedAt)
                 .CreateJob(new JobSubmission(capability, "fake", "{}", Provenance(), Name: name));

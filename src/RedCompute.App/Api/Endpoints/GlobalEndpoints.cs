@@ -214,24 +214,35 @@ public static class GlobalEndpoints
             .WithParam("offset", "integer", description: "Pagination offset", defaultValue: 0, location: ParamLocation.Query);
 
         var jobDetailEndpoint = endpoints.MapGet("/jobs/{id:guid}",
-            "Get job details with terminal, stage, parsed result, service-relative outputs, and navigational links. stage values: admitted, waiting, executing, completed, failed, cancelled, skipped, timed_out.",
-            async (Guid id, HttpContext ctx) =>
+            "Get job details with terminal, stage, parsed result, service-relative outputs, and navigational links. Opt in to digests of the original stored input and result strings. Stage values: admitted, waiting, executing, completed, failed, cancelled, skipped, timed_out.",
+            async (Guid id, HttpContext ctx, bool? includeBodyDigests) =>
         {
+            var includeDigests = includeBodyDigests == true;
+            if (includeDigests) ctx.Response.Headers.CacheControl = "private, no-store";
             var job = jobTracker.GetJob(id);
-            if (job == null) return Results.NotFound(new { error = "not_found", message = $"Job {id} not found" });
-            if (!ComputeResourceAccess.CanReadJob(ctx, job)) return ComputeResourceAccess.JobDenied();
+            if (job == null) return NotFound();
+            if (!CanRead(job)) return ComputeResourceAccess.JobDenied();
             if (!JobLongPoll.TryParse(ctx, out var waitSeconds, out var waitError)) return waitError!;
 
             if (!JobTrackingService.IsTerminal(job.Status))
                 await JobLongPoll.WaitAsync(jobTracker, id, waitSeconds, ctx.RequestAborted);
 
             job = jobTracker.GetJob(id);
-            if (job == null) return Results.NotFound(new { error = "not_found", message = $"Job {id} not found" });
-            if (!ComputeResourceAccess.CanReadJob(ctx, job)) return ComputeResourceAccess.JobDenied();
-            return Results.Ok(JobApiResponse.Details(job, nodes: nodes));
+            if (job == null) return NotFound();
+            if (!CanRead(job)) return ComputeResourceAccess.JobDenied();
+            return Results.Ok(JobApiResponse.Details(job, nodes: nodes, includeBodyDigests: includeDigests));
+
+            bool CanRead(JobRecord record) => includeDigests
+                ? ComputeResourceAccess.CanReadExactJobBodies(ctx, record)
+                : ComputeResourceAccess.CanReadJob(ctx, record);
+
+            IResult NotFound() => includeDigests
+                ? ComputeResourceAccess.JobDenied()
+                : Results.NotFound(new { error = "not_found", message = $"Job {id} not found" });
         });
         jobDetailEndpoint
             .WithParam("waitSeconds", "integer", description: "Server-side terminal long-poll duration. Returns immediately when terminal; otherwise waits until terminal or timeout. Clamped to 0..60; non-numeric values return 400.", defaultValue: 0, location: ParamLocation.Query)
+            .WithParam("includeBodyDigests", "boolean", description: "Include SHA-256 digests of the original UTF-8 input and result strings from this job snapshot. Requires the job owner's scope or trusted kernel access.", defaultValue: false, location: ParamLocation.Query)
             .WithResponse(JobApiResponse.DetailSchema);
 
         endpoints.MapGet("/jobs/{id:guid}/lifecycle-events", "Get the immutable invocation and lifecycle audit timeline", (Guid id, HttpContext ctx) =>

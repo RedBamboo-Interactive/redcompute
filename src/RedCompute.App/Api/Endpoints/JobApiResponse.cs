@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Http;
@@ -31,7 +33,7 @@ internal static class JobApiResponse
     }
 
     public static Dictionary<string, object?> Details(JobRecord job, string? outputDirectory = null,
-        INodeRegistry? nodes = null)
+        INodeRegistry? nodes = null, bool includeBodyDigests = false)
     {
         var response = Common(job, outputDirectory, nodes);
         response["id"] = job.Id;
@@ -50,6 +52,12 @@ internal static class JobApiResponse
         response["outputSizeBytes"] = job.OutputSizeBytes;
         response["outputContentType"] = job.OutputContentType;
         response["resultJson"] = job.ResultJson;
+        if (includeBodyDigests)
+            response["bodyDigests"] = new
+            {
+                inputSha256 = BodySha256(job.InputJson),
+                resultSha256 = BodySha256(job.ResultJson),
+            };
         response["errorMessage"] = job.ErrorMessage;
         response["errorDetails"] = job.ErrorDetails;
         response["name"] = job.Name;
@@ -70,6 +78,10 @@ internal static class JobApiResponse
         response["auditComplete"] = JobTrackingService.IsAuditComplete(job.CreationProvenance);
         return response;
     }
+
+    private static string? BodySha256(string? body) => body is null
+        ? null
+        : Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(body)));
 
     /// <summary>The node that executes the job: a row older than node ids reads as the legacy node.</summary>
     internal static string? NodeId(JobRecord job, INodeRegistry? nodes)
@@ -196,6 +208,17 @@ internal static class JobApiResponse
         };
         if (includeDetails)
         {
+            properties["input"] = Field("string", "Original stored InputJson string.");
+            properties["bodyDigests"] = new
+            {
+                type = "object",
+                description = "Present with includeBodyDigests=true. Lowercase SHA-256 of the decoded UTF-8 input and result strings.",
+                properties = new
+                {
+                    inputSha256 = Field("string", "SHA-256 of input."),
+                    resultSha256 = new { type = new[] { "string", "null" }, description = "SHA-256 of resultJson. Null for an absent result." },
+                },
+            };
             properties["capability"] = Field("string", "Capability slug.");
             properties["providerName"] = Field("string", "Provider name.");
             properties["queuedAt"] = Field("string", "Admission timestamp.");

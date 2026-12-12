@@ -42,7 +42,7 @@ public static class UserInfoHelper
         return ctx.User?.FindFirst("sub")?.Value;
     }
 
-    private static bool CanDelegateUser(HttpContext ctx)
+    internal static bool CanDelegateUser(HttpContext ctx)
         => string.Equals(ctx.User?.FindFirst("client_id")?.Value, "redleaf", StringComparison.OrdinalIgnoreCase) &&
            string.Equals(ctx.User?.FindFirst("compute_delegate_user")?.Value, "true", StringComparison.OrdinalIgnoreCase);
 }

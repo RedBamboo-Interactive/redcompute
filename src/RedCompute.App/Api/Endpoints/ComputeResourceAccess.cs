@@ -67,6 +67,32 @@ internal static class ComputeResourceAccess
             TrustedOwnerAppId(job)));
     }
 
+    public static bool CanReadExactJobBodies(HttpContext context, JobRecord job)
+    {
+        if (IsTrustedInfrastructure(context)) return true;
+        if (job.Confidential) return CanReadJob(context, job);
+
+        var owner = job.UserId;
+        if (string.IsNullOrWhiteSpace(owner)
+            && job.CreationProvenance?.OnBehalfOf is { } beneficiary
+            && beneficiary.Kind.Equals("user", StringComparison.OrdinalIgnoreCase))
+            owner = beneficiary.Id;
+
+        if (IsAnonymous(context) || string.IsNullOrWhiteSpace(owner)
+            || owner.Equals(LocalUserSubject, StringComparison.OrdinalIgnoreCase)
+            || owner.Equals("system", StringComparison.OrdinalIgnoreCase)
+            || owner.StartsWith("service:", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (ConfidentialResourcePolicy.ExecutionIdentity(context) is { } execution)
+            return execution.Beneficiary.Kind.Equals("user", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(execution.Beneficiary.Id, owner, StringComparison.OrdinalIgnoreCase);
+
+        return ConfidentialResourcePolicy.IsExplicitHuman(context.User)
+            && (context.User.FindFirst("client_id") is null || UserInfoHelper.CanDelegateUser(context))
+            && string.Equals(UserInfoHelper.ResolveUserId(context), owner, StringComparison.OrdinalIgnoreCase);
+    }
+
     public static IResult SessionDenied(UnifiedSessionInfo session)
         => session.Confidential
             ? Results.NotFound(new { error = "not_found", message = "Session not found" })
