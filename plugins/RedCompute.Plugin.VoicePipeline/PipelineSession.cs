@@ -47,6 +47,10 @@ internal sealed class PipelineSession
         public bool IsAnswer { get; init; }
         public SentenceAudio? Prepared { get; set; }
         public long PlayedAtStart { get; set; }
+        /// <summary>The newest detected user turn when this item was created. A newer turn can take its floor.</summary>
+        public long AfterTurn { get; init; }
+        /// <summary>The words of the current sentence that already reached playback.</summary>
+        public string? HeardPartial { get; set; }
     }
 
     private sealed record PendingAnswer(
@@ -58,6 +62,7 @@ internal sealed class PipelineSession
         public required string UtteranceId { get; init; }
         public required CancellationTokenSource Cts { get; init; }
         public required CallSpeech Settings { get; init; }
+        public long Turn { get; init; }
         public volatile bool Answered;
         public bool ProgressRequested;
         public CancellationTokenSource? ProgressRouting { get; set; }
@@ -115,12 +120,23 @@ internal sealed class PipelineSession
     private readonly HashSet<string> _seenBackendUpdates = new(StringComparer.Ordinal);
     private int _seq, _captionSeq, _delegationSeq, _epoch, _busy, _queuedItems, _turnBusy, _closeStarted;
     private int _sttFailStreak, _ttsFailStreak;
+    // Hybrid calls: recognition runs per turn, and Luna decides from the floor of committed turns.
+    private sealed record CommittedTurn(TurnJob Job, string Text);
+    private enum DirectOutcome { Handled, Requeue, Delegate }
+    private static readonly TimeSpan NewerTurnWait = TimeSpan.FromMilliseconds(1_500);
+    private const long ActivityQuietMs = 1_200, ReactionSpacingMs = 6_000;
+    private readonly List<CommittedTurn> _floor = new();
+    // Detected turns whose final recognition is running: turn sequence -> detection time. Under _state.
+    private readonly SortedDictionary<long, long> _unsettled = new();
+    private readonly SemaphoreSlim _floorSignal = new(0, int.MaxValue);
+    private long _turnSeq, _lastActivityMs = -1_000_000, _lastReactionMs = -1_000_000;
     private long _audioFrames, _lastVoicedMs, _lastRateLimitedMs = -1_000_000;
     private DateTimeOffset _lastVoiced;
     private int _delegations, _interrupts, _stale, _sentences, _speechFailures, _sttFailures, _rateLimited;
 
     private sealed record TurnJob(string UtteranceId, DetectedTurn Turn, long StartMs, long EndMs,
-        DateTimeOffset LastVoicedAt, SttPrefix? Prefix, int PreviewedSamples, string? PreviewText, CallSpeech Speech);
+        DateTimeOffset LastVoicedAt, SttPrefix? Prefix, int PreviewedSamples, string? PreviewText, CallSpeech Speech,
+        long Seq = 0);
 
     private sealed record OutgoingEvent(VoiceProviderEvent Event, string? CaptionId, bool CaptionFinal, string? Reason);
 
@@ -199,6 +215,7 @@ internal sealed class PipelineSession
         _pump = Run("events", PumpAsync);
         _tasks.Add(Run("rx", RxLoopAsync));
         _tasks.Add(Run("turns", TurnLoopAsync));
+        if (_conversation is not null) _tasks.Add(Run("dialogue", DialogueLoopAsync));
         _tasks.Add(Run("speech", SpeechLoopAsync));
         _tasks.Add(Run("updates", UpdateLoopAsync));
         _tasks.Add(Run("backend", BackendLoopAsync));
@@ -479,7 +496,7 @@ internal sealed class PipelineSession
                 long committedAtMs = _clock.ElapsedMilliseconds;
                 Mark("last_voiced_frame", utteranceId, atMs: _lastVoicedMs);
                 _turns.Writer.TryWrite(new TurnJob(utteranceId, turn, startMs, startMs + turn.DurationMs,
-                    _lastVoiced, prefix, previewedSamples, previewText, speech));
+                    _lastVoiced, prefix, previewedSamples, previewText, speech, Interlocked.Increment(ref _turnSeq)));
                 Mark("turn_detected", utteranceId, atMs: committedAtMs);
                 EndUtterance(discard: false);
             }
@@ -512,6 +529,10 @@ internal sealed class PipelineSession
             current = _current;
             foreach (var item in _pendingCaptions)
             {
+                // Hybrid calls only: Sol and Luna need to know exactly where Nova was cut off.
+                if (_conversation is not null && reason == "barge_in" && ReferenceEquals(item, current)
+                    && item.HeardPartial is { } heard && heard.Trim().Contains(' '))
+                    EmitHeardPartial(item, heard);
                 if (_conversation is not null && reason == "barge_in" && item.IsAnswer && item.Epoch == _epoch - 1
                     && item.DelegationId is { } id && _hybridDelegations.TryGetValue(id, out var owner)
                     && (!ReferenceEquals(current, item) || _peer.Playback.TryDiscardUnstarted(item.PlayedAtStart)))
@@ -527,6 +548,20 @@ internal sealed class PipelineSession
             if (current is not null) CancelQuietly(current.Cts);
         }
         Mark(reason);
+    }
+
+    // Called under _state. The sentence was cut: what reached playback is the last thing said.
+    private void EmitHeardPartial(SpeechItem item, string heard)
+    {
+        item.HeardPartial = null;
+        var spoken = heard.TrimEnd().TrimEnd(',', ';', ':') + "… ";
+        _conversation?.Remember("assistant", $"{spoken}(cut off here: the rest was not heard)");
+        long now = _clock.ElapsedMilliseconds;
+        bool cue = item.Kind is ItemKind.Acknowledgment or ItemKind.Progress;
+        Emit("session.output_transcript.delta", delta: spoken, startMs: now, endMs: now,
+            delegationId: item.DelegationId, captionId: item.CaptionId, captionReason: cue ? PlaybackStage(item.Kind) : null,
+            utteranceId: item.UtteranceId, speechId: item.CaptionId, updateId: item.UpdateId);
+        Mark("speech_cut_heard", item.UtteranceId, speechId: item.CaptionId, delegationId: item.DelegationId);
     }
 
     // Called under _state so a cancellation cannot overtake creation of this delegation.
@@ -564,6 +599,13 @@ internal sealed class PipelineSession
     {
         await foreach (var job in _turns.Reader.ReadAllAsync(_life.Token))
         {
+            if (_conversation is not null)
+            {
+                // Recognition of one turn never holds the next: each one lands on the floor when it is ready.
+                lock (_state) _unsettled[job.Seq] = _clock.ElapsedMilliseconds;
+                _ = Run("recognition", () => RecognizeAsync(job));
+                continue;
+            }
             Interlocked.Increment(ref _turnBusy);
             try { await HandleTurnAsync(job).ConfigureAwait(false); }
             finally { Interlocked.Decrement(ref _turnBusy); }
@@ -577,15 +619,9 @@ internal sealed class PipelineSession
         return _delegationTimes.Count < _settings.MaxDelegationsPerMinute;
     }
 
-    private async Task HandleTurnAsync(TurnJob job)
+    /// <summary>Final recognition of one turn. Null when nothing usable was heard.</summary>
+    private async Task<string?> TranscribeTurnAsync(TurnJob job)
     {
-        if (_conversation is null && !DelegationAllowed())
-        {
-            EndPreview(job.UtteranceId);
-            RateLimit();
-            return;
-        }
-
         Mark("stt_start", job.UtteranceId);
         string? preview = job.PreviewText;
         var stt = await _speech.TranscribeAsync(job.Turn.Pcm, job.Prefix, _life.Token, (samples, text) =>
@@ -593,44 +629,134 @@ internal sealed class PipelineSession
             if (_detector.InSpeech || samples <= job.PreviewedSamples || text.Length == 0 || text == preview) return;
             preview = text;
             EmitPreview(job.UtteranceId, text);
-        }, job.Speech.Settings.SttLanguage).ConfigureAwait(false);
+        }, job.Speech.Settings.SttLanguage, stage => Mark(stage, job.UtteranceId)).ConfigureAwait(false);
         Mark("stt_done", job.UtteranceId);
         if (!stt.Ok)
         {
             EndPreview(job.UtteranceId);
             await NoteFailureAsync("stt", stt.ErrorCode!).ConfigureAwait(false);
-            return;
+            return null;
         }
         _sttFailStreak = 0;
         var (text, _) = GhostFilter.Filter(stt.Segments!);
         if (text.Length == 0)
         {
             EndPreview(job.UtteranceId);
-            return;
+            return null;
         }
         Emit("session.input_transcript.committed", delta: text, startMs: job.StartMs, endMs: job.EndMs,
             captionFinal: true, utteranceId: job.UtteranceId);
         _trace?.Invoke(_id, "voice_end", job.LastVoicedAt);
-        IReadOnlyList<string>? acknowledgment = null;
-        VoiceEmotion replyEmotion = VoiceEmotion.Neutral;
-        if (_conversation is not null)
-        {
-            bool handled;
-            (handled, acknowledgment, replyEmotion) = await TryDirectAsync(job, text).ConfigureAwait(false);
-            if (handled) return;
-        }
+        return text;
+    }
+
+    /// <summary>A call without a conversation: every turn is delegated, one after the other.</summary>
+    private async Task HandleTurnAsync(TurnJob job)
+    {
         if (!DelegationAllowed())
         {
-            if (_conversation is not null) EmitUser(job, text, reason: "rate_limited");
+            EndPreview(job.UtteranceId);
             RateLimit();
             return;
         }
+        if (await TranscribeTurnAsync(job).ConfigureAwait(false) is not { } text) return;
+        if (!DelegationAllowed())
+        {
+            RateLimit();
+            return;
+        }
+        StartDelegation(job, text, [], null, VoiceEmotion.Neutral);
+    }
 
+    private async Task RecognizeAsync(TurnJob job)
+    {
+        string? text = null;
+        try { text = await TranscribeTurnAsync(job).ConfigureAwait(false); }
+        finally
+        {
+            lock (_state)
+            {
+                _unsettled.Remove(job.Seq);
+                if (text is not null && !IsClosing) _floor.Add(new(job, text));
+            }
+            _floorSignal.Release();
+        }
+    }
+
+    /// <summary>
+    /// Luna's side of a hybrid call. Committed turns wait on the floor while the person is still speaking, or
+    /// briefly for a newer turn that is being recognized, then Luna decides once for all of them with the newest
+    /// first. An older turn that is still being recognized never holds a newer one.
+    /// </summary>
+    private async Task DialogueLoopAsync()
+    {
+        while (true)
+        {
+            await _floorSignal.WaitAsync(_life.Token).ConfigureAwait(false);
+            while (true)
+            {
+                CommittedTurn[]? batch = null;
+                bool earlierStillRecognizing = false;
+                lock (_state)
+                {
+                    if (IsClosing || _floor.Count == 0) break;
+                    long newest = _floor.Max(turn => turn.Job.Seq);
+                    if (!_detector.InSpeech && _turns.Reader.Count == 0 && !NewerRecognitionHolds(newest))
+                    {
+                        batch = [.. _floor.OrderBy(turn => turn.Job.Seq)];
+                        _floor.Clear();
+                        earlierStillRecognizing = _unsettled.Count > 0 && _unsettled.Keys.Min() < newest;
+                        Interlocked.Increment(ref _turnBusy); // taken with the floor: no quiet gap before the decision
+                    }
+                }
+                if (batch is null)
+                {
+                    await Task.Delay(20, _life.Token).ConfigureAwait(false);
+                    continue;
+                }
+                try { await HandleCommittedAsync(batch, earlierStillRecognizing).ConfigureAwait(false); }
+                finally { Interlocked.Decrement(ref _turnBusy); }
+            }
+        }
+    }
+
+    private async Task HandleCommittedAsync(CommittedTurn[] batch, bool earlierStillRecognizing)
+    {
+        var newest = batch[^1];
+        var (outcome, acknowledgment, emotion) = await TryDirectAsync(batch, earlierStillRecognizing).ConfigureAwait(false);
+        switch (outcome)
+        {
+            case DirectOutcome.Handled:
+                return;
+            case DirectOutcome.Requeue:
+                lock (_state)
+                {
+                    if (IsClosing) return;
+                    _floor.AddRange(batch);
+                }
+                Mark("turn_requeued", newest.Job.UtteranceId);
+                _floorSignal.Release();
+                return;
+        }
+        if (!DelegationAllowed())
+        {
+            lock (_state)
+                foreach (var turn in batch) EmitUser(turn.Job, turn.Text, reason: "rate_limited");
+            RateLimit();
+            return;
+        }
+        StartDelegation(newest.Job, newest.Text, batch[..^1], acknowledgment, emotion);
+    }
+
+    private void StartDelegation(TurnJob job, string text, CommittedTurn[] earlier,
+        IReadOnlyList<string>? acknowledgment, VoiceEmotion replyEmotion)
+    {
         var delegation = new Delegation
         {
             Id = $"deleg_{Interlocked.Increment(ref _delegationSeq)}_{Guid.NewGuid():N}"[..24],
             UtteranceId = job.UtteranceId,
             Settings = job.Speech,
+            Turn = job.Seq,
             Cts = CancellationTokenSource.CreateLinkedTokenSource(_life.Token),
         };
         lock (_state)
@@ -646,6 +772,8 @@ internal sealed class PipelineSession
             _active = delegation;
             _delegationTimes.Enqueue(_clock.ElapsedMilliseconds);
             Interlocked.Exchange(ref _bargeInLatch, 0);
+            // Earlier turns Luna decided together with this one stay in the transcript, in order, as what was heard.
+            foreach (var turn in earlier) EmitUser(turn.Job, turn.Text);
             // The coordinator needs the user's transcript before the delegation that carries it.
             EmitUser(job, text, delegation);
             Emit("session.delegation.created", delegationId: delegation.Id, offsetMs: job.EndMs,
@@ -654,13 +782,27 @@ internal sealed class PipelineSession
             // The backend already has its work event. Audio starts on the separate playback queue.
             Mark(acknowledgment is null ? "acknowledgment_unavailable" : "acknowledgment_usable",
                 job.UtteranceId, delegationId: delegation.Id);
-            if (acknowledgment is null || _detector.InSpeech || _turns.Reader.Count != 0)
+            if (acknowledgment is null || _detector.InSpeech || NewerInputWaiting(job.Seq))
                 Mark("acknowledgment_queue_skipped", job.UtteranceId, delegationId: delegation.Id);
             else
-                EnqueueSpeech(ItemKind.Acknowledgment, acknowledgment, delta: true, delegation, prepare: true, emotion: replyEmotion);
+                EnqueueSpeech(ItemKind.Acknowledgment, acknowledgment, delta: true, delegation, prepare: true,
+                    emotion: replyEmotion, afterTurn: job.Seq);
         }
         Interlocked.Increment(ref _delegations);
         _ = Run("delegation-timers", () => WatchDelegationAsync(delegation));
+    }
+
+    // Called under _state. A newer turn is waiting to be heard or decided. A newer turn still being recognized
+    // counts only during the grace window: a stalled recognition holds nobody's floor for long.
+    private bool NewerInputWaiting(long turn)
+        => _turns.Reader.Count != 0 || _floor.Any(waiting => waiting.Job.Seq > turn) || NewerRecognitionHolds(turn);
+
+    private bool NewerRecognitionHolds(long turn)
+    {
+        long now = _clock.ElapsedMilliseconds;
+        foreach (var (seq, detected) in _unsettled)
+            if (seq > turn && now - detected < NewerTurnWait.TotalMilliseconds) return true;
+        return false;
     }
 
     private void EmitUser(TurnJob job, string text, Delegation? delegation = null, string? reason = null)
@@ -680,14 +822,18 @@ internal sealed class PipelineSession
         Emit("session.notice", errorCode: "rate_limited", errorMessage: "Too many voice turns. Give it a moment.");
     }
 
-    private async Task<(bool Handled, IReadOnlyList<string>? Acknowledgment, VoiceEmotion Emotion)> TryDirectAsync(TurnJob job, string text)
+    private async Task<(DirectOutcome Outcome, IReadOnlyList<string>? Acknowledgment, VoiceEmotion Emotion)> TryDirectAsync(
+        CommittedTurn[] batch, bool earlierStillRecognizing)
     {
+        var job = batch[^1].Job;
+        var text = batch[^1].Text;
+        var earlier = batch[..^1];
         using var routing = CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
         var speech = job.Speech;
         int pending;
         lock (_state)
         {
-            if (IsClosing) return (true, null, VoiceEmotion.Neutral);
+            if (IsClosing) return (DirectOutcome.Handled, null, VoiceEmotion.Neutral);
             var active = _hybridDelegations.Values.Where(d => !d.Answered || d.PendingAnswer is not null
                 || d.FinalRouting is not null
                 || _pendingCaptions.Any(item => item.IsAnswer && item.DelegationId == d.Id)).ToArray();
@@ -702,16 +848,16 @@ internal sealed class PipelineSession
                 {
                     CancelTaskSpeech(active[0], stop ? "stop" : "superseded");
                 }
-                if (!stop || pending > 1) return default;
+                if (!stop || pending > 1) return (DirectOutcome.Delegate, null, VoiceEmotion.Neutral);
+                foreach (var turn in earlier) EmitUser(turn.Job, turn.Text);
                 EmitUser(job, text, reason: "stop");
-                return (true, null, VoiceEmotion.Neutral);
+                return (DirectOutcome.Handled, null, VoiceEmotion.Neutral);
             }
-            // This utterance has already committed. A newer microphone turn can preempt fast
-            // speech, but the exact deep path still owns any request the fast path hasn't answered.
-            if (_turns.Reader.Count != 0 || _detector.InSpeech)
+            // The person has the floor again. Decide once their newer words are in.
+            if (_detector.InSpeech || NewerInputWaiting(job.Seq))
             {
-                Mark("model_decision_skipped", job.UtteranceId);
-                return default;
+                Mark("model_decision_deferred", job.UtteranceId);
+                return (DirectOutcome.Requeue, null, VoiceEmotion.Neutral);
             }
             if (_routing is { } previous) CancelQuietly(previous);
             _routing = routing;
@@ -720,12 +866,24 @@ internal sealed class PipelineSession
         try
         {
             Mark("model_start", job.UtteranceId);
-            var (sentences, acknowledgment, hasDecision, emotion) = await _conversation!.ChooseAsync(text, pending, routing.Token, speech.Settings)
-                .ConfigureAwait(false);
+            var choice = await _conversation!.ChooseAsync(text, pending, routing.Token, speech.Settings,
+                earlierStillRecognizing, [.. earlier.Select(turn => turn.Text)]).ConfigureAwait(false);
             routing.Token.ThrowIfCancellationRequested();
-            if (!hasDecision) Mark("model_decision_unavailable", job.UtteranceId);
-            Mark(sentences is null ? "model_delegate" : "model_speak", job.UtteranceId);
-            if (sentences is null) return (false, acknowledgment, emotion);
+            if (!choice.HasDecision) Mark("model_decision_unavailable", job.UtteranceId);
+            if (choice.Listen)
+            {
+                lock (_state)
+                {
+                    if (IsClosing) return (DirectOutcome.Handled, null, VoiceEmotion.Neutral);
+                    routing.Token.ThrowIfCancellationRequested();
+                    foreach (var turn in batch) EmitUser(turn.Job, turn.Text);
+                }
+                Mark("model_listen", job.UtteranceId);
+                return (DirectOutcome.Handled, null, VoiceEmotion.Neutral);
+            }
+            Mark(choice.Reply is null ? "model_delegate" : "model_speak", job.UtteranceId);
+            if (choice.Reply is not { } sentences) return (DirectOutcome.Delegate, choice.Acknowledgment, choice.Emotion);
+            var emotion = choice.Emotion;
 
             // Admit a direct reply only after its verified text produces playable audio.
             // The queue takes ownership of the same stream after admission.
@@ -737,29 +895,32 @@ internal sealed class PipelineSession
             if (!await audio.Reader.WaitToReadAsync(budget.Token).ConfigureAwait(false))
             {
                 Mark("direct_audio_fallback", job.UtteranceId);
-                return default;
+                return (DirectOutcome.Delegate, null, VoiceEmotion.Neutral);
             }
             lock (_state)
             {
-                if (IsClosing) return (true, null, VoiceEmotion.Neutral);
+                if (IsClosing) return (DirectOutcome.Handled, null, VoiceEmotion.Neutral);
                 routing.Token.ThrowIfCancellationRequested();
-                if (_turns.Reader.Count != 0 || _detector.InSpeech) return default;
-                EmitUser(job, text);
+                if (_detector.InSpeech || NewerInputWaiting(job.Seq))
+                    return (DirectOutcome.Requeue, null, VoiceEmotion.Neutral);
+                foreach (var turn in batch) EmitUser(turn.Job, turn.Text);
                 EnqueueSpeech(ItemKind.Spoken, sentences, delta: true,
-                    utteranceId: job.UtteranceId, speech: speech, firstSentence: (audio, firstSentenceLife), emotion: emotion);
+                    utteranceId: job.UtteranceId, speech: speech, firstSentence: (audio, firstSentenceLife), emotion: emotion,
+                    afterTurn: job.Seq);
                 firstSentenceLife = null;
             }
-            return (true, null, VoiceEmotion.Neutral);
+            return (DirectOutcome.Handled, null, VoiceEmotion.Neutral);
         }
         catch (Exception) when (!routing.IsCancellationRequested)
         {
             Mark("direct_audio_fallback", job.UtteranceId);
-            return default;
+            return (DirectOutcome.Delegate, null, VoiceEmotion.Neutral);
         }
         catch (Exception) when (routing.IsCancellationRequested)
         {
+            // Fresh speech took the floor. The turn is decided again together with what comes next.
             Mark("model_decision_cancelled", job.UtteranceId);
-            return (IsClosing, null, VoiceEmotion.Neutral);
+            return (IsClosing ? DirectOutcome.Handled : DirectOutcome.Requeue, null, VoiceEmotion.Neutral);
         }
         finally
         {
@@ -809,6 +970,14 @@ internal sealed class PipelineSession
         lock (_state)
         {
             if (!_seenBackendUpdates.Add(update.UpdateId)) return true;
+            if (update.Mode == VoiceBackendUpdateModes.Activity)
+            {
+                // What Sol is doing now: Luna's view changes at once, and a quiet moment may let her react.
+                _conversation?.NoteActivity(update.Content);
+                _lastActivityMs = _clock.ElapsedMilliseconds;
+                Mark("sol_activity");
+                return true;
+            }
             _conversation?.RememberVerified(update.Content);
             // Said only when nobody is speaking or being listened to. Newer speech can replace pending speech.
             if (update.Mode == VoiceBackendUpdateModes.Speak) _pendingBackendSpeak = update;
@@ -916,8 +1085,11 @@ internal sealed class PipelineSession
     private bool OwnsDelegation(Delegation delegation) => _conversation is null ? ReferenceEquals(_active, delegation)
         : _hybridDelegations.ContainsKey(delegation.Id);
 
+    // Called under _state. A turn being recognized holds the floor only briefly: a stalled recognition must not
+    // hold every answer behind it.
     private bool UserQuiet() => !_detector.InSpeech && Volatile.Read(ref _turnBusy) == 0
-        && _rx.Reader.Count == 0 && _turns.Reader.Count == 0;
+        && _rx.Reader.Count == 0 && _turns.Reader.Count == 0 && _floor.Count == 0
+        && !_unsettled.Values.Any(detected => _clock.ElapsedMilliseconds - detected < NewerTurnWait.TotalMilliseconds);
 
     private void EnqueueAnswer(Delegation delegation, IReadOnlyList<string> sentences, VoiceEmotion emotion = VoiceEmotion.Neutral)
         => EnqueueSpeech(ItemKind.Spoken, sentences, delta: true, delegation,
@@ -946,6 +1118,7 @@ internal sealed class PipelineSession
         while (!_life.IsCancellationRequested)
         {
             await Task.Delay(40, _life.Token).ConfigureAwait(false);
+            if (ReactionDue()) _ = Run("reaction", ReactToActivityAsync);
             using var routing = CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
             Delegation? delegation;
             VoiceBackendUpdate? update = null;
@@ -976,7 +1149,7 @@ internal sealed class PipelineSession
                 }
             }
 
-            var delivered = answer.Sentences;
+            IReadOnlyList<string>? delivered = answer.Sentences;
             var emotion = answer.Emotion;
             var speech = delegation?.Settings ?? Volatile.Read(ref _callSpeech);
             if (answer.VerifiedContent is { } content && _conversation is not null)
@@ -984,7 +1157,8 @@ internal sealed class PipelineSession
                 Mark("final_delivery_start", delegation?.UtteranceId, delegationId: delegation?.Id);
                 try { (delivered, emotion) = await _conversation.DeliverFinalAsync(content, delivered, routing.Token, speech.Settings).ConfigureAwait(false); }
                 catch (OperationCanceledException) when (routing.IsCancellationRequested) { }
-                Mark(ReferenceEquals(delivered, answer.Sentences) ? "final_delivery_plain" : "final_delivery_cued",
+                Mark(delivered is null ? "final_left_in_discussion"
+                    : ReferenceEquals(delivered, answer.Sentences) ? "final_delivery_plain" : "final_delivery_cued",
                     delegation?.UtteranceId, delegationId: delegation?.Id);
             }
 
@@ -998,11 +1172,68 @@ internal sealed class PipelineSession
                     if (!OwnsDelegation(delegation)) continue;
                     if (!UserQuiet() || routing.IsCancellationRequested)
                         delegation.PendingAnswer = answer;
+                    else if (delivered is null)
+                        // Luna judged the conversation has moved on. The written answer is already in the discussion.
+                        Emit("session.notice", delegationId: delegation.Id, errorCode: "answer_in_chat",
+                            errorMessage: "Your answer is in chat.");
                     else EnqueueAnswer(delegation, delivered, emotion);
                 }
-                else if (update is not null && UserQuiet() && !IsSpeaking() && !routing.IsCancellationRequested)
+                else if (update is not null && delivered is not null && UserQuiet() && !IsSpeaking()
+                    && !routing.IsCancellationRequested)
                     EnqueueSpeech(ItemKind.Spoken, delivered, delta: true, updateId: update.UpdateId, emotion: emotion, speech: speech);
             }
+        }
+    }
+
+    // Called by the backend loop. Sol reported new activity, it has settled for a moment, the person is waiting
+    // on a task and nobody is talking: Luna may remark on it, or stay quiet.
+    private bool ReactionDue()
+    {
+        if (_conversation is null || !_conversation.HasUnseenActivity) return false;
+        lock (_state)
+        {
+            long now = _clock.ElapsedMilliseconds;
+            if (IsClosing || _routing is not null || now - _lastActivityMs < ActivityQuietMs
+                || now - _lastReactionMs < ReactionSpacingMs || !UserQuiet() || IsSpeaking()
+                || !_hybridDelegations.Values.Any(d => !d.Answered)) return false;
+            _lastReactionMs = now;
+            return true;
+        }
+    }
+
+    private async Task ReactToActivityAsync()
+    {
+        using var routing = CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
+        Delegation? delegation;
+        int epoch;
+        lock (_state)
+        {
+            if (IsClosing || _routing is not null || !UserQuiet() || IsSpeaking()) return;
+            delegation = _hybridDelegations.Values.Where(d => !d.Answered).MaxBy(d => d.Turn);
+            if (delegation is null) return;
+            _routing = routing; // fresh speech cancels it, and Luna's interactive slot preempts it
+            epoch = _epoch;
+        }
+        try
+        {
+            Mark("reaction_start", delegation.UtteranceId, delegationId: delegation.Id);
+            var (sentences, emotion) = await _conversation!.ReactToActivityAsync(routing.Token, delegation.Settings.Settings).ConfigureAwait(false);
+            lock (_state)
+            {
+                if (sentences is null || routing.IsCancellationRequested || epoch != _epoch || IsClosing
+                    || !OwnsDelegation(delegation) || delegation.Answered || !UserQuiet() || IsSpeaking())
+                {
+                    Mark("reaction_quiet", delegation.UtteranceId, delegationId: delegation.Id);
+                    return;
+                }
+                EnqueueSpeech(ItemKind.Progress, sentences, delta: true, delegation, emotion: emotion);
+            }
+        }
+        catch (OperationCanceledException) when (routing.IsCancellationRequested) { }
+        finally
+        {
+            lock (_state)
+                if (ReferenceEquals(_routing, routing)) _routing = null;
         }
     }
 
@@ -1011,7 +1242,8 @@ internal sealed class PipelineSession
     private void EnqueueSpeech(ItemKind kind, IReadOnlyList<string> sentences, bool delta,
         Delegation? delegation = null, bool prepare = false, string? utteranceId = null, string? updateId = null,
         bool isAnswer = false, CallSpeech? speech = null,
-        (SentenceAudio Audio, CancellationTokenSource Life)? firstSentence = null, VoiceEmotion emotion = VoiceEmotion.Neutral)
+        (SentenceAudio Audio, CancellationTokenSource Life)? firstSentence = null, VoiceEmotion emotion = VoiceEmotion.Neutral,
+        long? afterTurn = null)
     {
         lock (_state)
         {
@@ -1040,6 +1272,7 @@ internal sealed class PipelineSession
                 Epoch = _epoch, Cts = firstSentence?.Life ?? CancellationTokenSource.CreateLinkedTokenSource(_life.Token),
                 Prepared = firstSentence?.Audio,
                 Emotion = emotion,
+                AfterTurn = afterTurn ?? delegation?.Turn ?? Interlocked.Read(ref _turnSeq),
             };
             if (prepare) item.Prepared = PrepareFirstSentence(item);
             if (kind != ItemKind.Spoken) _cues.Add(item);
@@ -1138,7 +1371,7 @@ internal sealed class PipelineSession
     {
         if (_conversation is null || (item.IsAnswer
                 ? UserQuiet()
-                : !_detector.InSpeech && _turns.Reader.Count == 0)) return false;
+                : !_detector.InSpeech && !NewerInputWaiting(item.AfterTurn))) return false;
         if (item.IsAnswer && item.DelegationId is { } id && _hybridDelegations.TryGetValue(id, out var delegation))
             delegation.PendingAnswer ??= new(item.Sentences, null, item.Emotion);
         if (_pendingCaptions.Remove(item))
@@ -1186,6 +1419,7 @@ internal sealed class PipelineSession
                     if (count <= shown) return;
                     shown = count;
                     var preview = text[..glyphs[count]];
+                    item.HeardPartial = preview;
                     Emit("session.output_transcript.preview", delta: preview, delegationId: item.DelegationId,
                         captionId: item.CaptionId, captionReason: spokenCue ? stage : null,
                         utteranceId: item.UtteranceId, speechId: item.CaptionId, updateId: item.UpdateId);
@@ -1235,6 +1469,7 @@ internal sealed class PipelineSession
                         if (final) Mark($"{stage}_playback_complete", item.UtteranceId,
                             speechId: item.CaptionId, delegationId: item.DelegationId);
                         if (!item.Delta || !_pendingCaptions.Contains(item)) return;
+                        item.HeardPartial = null;
                         if (final) _pendingCaptions.Remove(item);
 
                         _conversation?.Remember("assistant", spokenCue || (item.DelegationId is null && item.UpdateId is null)

@@ -562,34 +562,40 @@ public sealed class VoicePipelineConversationTests
     [Theory(Timeout = 30_000)]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task A_following_small_talk_turn_cannot_discard_an_already_committed_task(bool cancelInFlightRoute)
+    public async Task A_following_turn_never_waits_behind_or_discards_an_earlier_request(bool cancelInFlightRoute)
     {
         const string task = "Book the appointment for Tuesday.";
         const string greeting = "Hello again.";
         const string direct = "Hello, it is good to hear you.";
+        const string acknowledgment = "I'll book Tuesday.";
         var firstSttStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseStt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var firstDecisionStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var greetingCommitted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var order = new System.Collections.Concurrent.ConcurrentDictionary<EphemeralInvocation, int>();
+        int sttStarts = 0;
         var calls = new FakeCalls();
-        calls.SttText = _ => calls.SttCalls.Count == 1 ? task : greeting;
-        calls.BeforeStt = async (_, ct) =>
+        calls.SttText = invocation => order[invocation] == 1 ? task : greeting;
+        calls.BeforeStt = async (invocation, ct) =>
         {
-            if (calls.SttCalls.Count != 1) return;
+            if (order.GetOrAdd(invocation, _ => Interlocked.Increment(ref sttStarts)) != 1) return;
             firstSttStarted.TrySetResult();
             if (!cancelInFlightRoute) await releaseStt.Task.WaitAsync(ct);
         };
         calls.Decide = (history, ct) =>
         {
-            if (history[^1].Content == greeting)
+            var last = history[^1].Content;
+            if (last == greeting && history.Any(m => m.Role == "user" && m.Content == task))
+                return Task.FromResult<VoiceConversationDecision?>(new(null) { Acknowledgment = acknowledgment });
+            if (last == greeting) return Task.FromResult<VoiceConversationDecision?>(new(direct));
+            if (last == task && cancelInFlightRoute && !firstDecisionStarted.Task.IsCompleted)
             {
-                Assert.Contains(history, m => m.Role == "user" && m.Content == task);
-                return Task.FromResult<VoiceConversationDecision?>(new(direct));
+                firstDecisionStarted.TrySetResult();
+                var obsolete = new TaskCompletionSource<VoiceConversationDecision?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                ct.Register(() => obsolete.TrySetCanceled(ct));
+                return obsolete.Task;
             }
-            firstDecisionStarted.TrySetResult();
-            var obsolete = new TaskCompletionSource<VoiceConversationDecision?>(TaskCreationOptions.RunContinuationsAsynchronously);
-            ct.Register(() => obsolete.TrySetCanceled(ct));
-            return obsolete.Task;
+            return Task.FromResult<VoiceConversationDecision?>(new(null) { Acknowledgment = acknowledgment });
         };
 
         var log = new EventLog();
@@ -616,20 +622,313 @@ public sealed class VoicePipelineConversationTests
             if (cancelInFlightRoute) await firstDecisionStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
             peer.Say();
             await greetingCommitted.Task.WaitAsync(TimeSpan.FromSeconds(3));
-            releaseStt.TrySetResult();
 
-            var caption = await log.WaitForType("session.output_transcript.delta");
-            var inputs = log.Of("session.input_transcript.delta");
-            Assert.Equal([task, greeting], inputs.Select(e => e.Delta));
-            var delegation = Assert.Single(log.Of("session.delegation.created"));
-            Assert.Equal(inputs[0].UtteranceId, delegation.UtteranceId);
-            Assert.Equal(inputs[0].DelegationId, delegation.DelegationId);
-            Assert.Null(inputs[1].DelegationId);
-            Assert.Equal(inputs[1].UtteranceId, caption.UtteranceId);
-            Assert.Equal(direct + " ", caption.Delta);
+            if (cancelInFlightRoute)
+            {
+                // The request's decision was cut by fresh speech: Luna decides once for both, the newest first.
+                var delegation = await log.WaitForType("session.delegation.created");
+                var inputs = log.Of("session.input_transcript.delta");
+                Assert.Equal([task, greeting], inputs.Select(e => e.Delta));
+                Assert.Null(inputs[0].DelegationId);
+                Assert.Equal(inputs[1].UtteranceId, delegation.UtteranceId);
+                Assert.Equal(inputs[1].DelegationId, delegation.DelegationId);
+                Assert.Contains(calls.SystemPrompts, system => system.Contains("several things since you last spoke"));
+            }
+            else
+            {
+                // The greeting is answered while the request is still being recognized, and the request still reaches Sol.
+                var caption = await log.WaitForType("session.output_transcript.delta");
+                Assert.Equal(direct + " ", caption.Delta);
+                Assert.Empty(log.Of("session.delegation.created"));
+                Assert.Contains(calls.SystemPrompts, system => system.Contains("still being recognized"));
+                releaseStt.TrySetResult();
+                var delegation = await log.WaitForType("session.delegation.created");
+                var inputs = log.Of("session.input_transcript.delta");
+                Assert.Equal([greeting, task], inputs.Select(e => e.Delta));
+                Assert.Equal(inputs[0].UtteranceId, caption.UtteranceId);
+                Assert.Null(inputs[0].DelegationId);
+                Assert.Equal(inputs[1].UtteranceId, delegation.UtteranceId);
+                Assert.Equal(inputs[1].DelegationId, delegation.DelegationId);
+            }
+            Assert.Single(log.Of("session.delegation.created"));
             Assert.Empty(log.Of("session.delegation.cancelled"));
         }
         finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    /// <summary>
+    /// The 12 December call: a long question stalls final recognition, then "Did you hear me or not?", an aside and
+    /// a correction about who was being addressed. The short check gets a prompt reply while the long one is still
+    /// decoding, the aside's stale answer never takes the floor, and the long question still reaches Sol once.
+    /// </summary>
+    [Fact(Timeout = 30_000)]
+    public async Task Replay_of_the_stalled_call_keeps_the_newest_exchange_responsive()
+    {
+        const string longQuestion = "Why was the avatar setting fixed, and which controls should change live during a call?";
+        const string check = "Did you hear me or not?";
+        const string aside = "It's a bad idea, it's a bad idea.";
+        const string correction = "Oh sorry, I wasn't talking to you Nova, I was talking to Tinder.";
+        const string heard = "Yes, I heard you. Your longer question is still coming through.";
+        const string staleAnswer = "The settings question was about live controls.";
+        string[] script = [longQuestion, check, aside, correction];
+        var order = new System.Collections.Concurrent.ConcurrentDictionary<EphemeralInvocation, int>();
+        int sttStarts = 0;
+        var releaseLong = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var deliveries = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var calls = new FakeCalls { TtsDurationMs = 120 };
+        calls.BeforeStt = async (invocation, ct) =>
+        {
+            // The first final recognition stalls, like the 29.39 s pass on the real call.
+            if (order.GetOrAdd(invocation, _ => Interlocked.Increment(ref sttStarts)) == 1)
+                await releaseLong.Task.WaitAsync(ct);
+        };
+        calls.SttText = invocation => script[order[invocation] - 1];
+        calls.Decide = (history, ct) =>
+        {
+            var last = history[^1].Content;
+            if (last.StartsWith("Speech projection:", StringComparison.Ordinal))
+            {
+                deliveries.Enqueue(last);
+                return Task.FromResult<VoiceConversationDecision?>(
+                    history.Any(m => m.Content == correction) ? new(null) { Listen = true } : new(staleAnswer));
+            }
+            return Task.FromResult<VoiceConversationDecision?>(last switch
+            {
+                check => new(heard),
+                aside => new(null) { Acknowledgment = "Let me look at that." },
+                correction => new(null) { Listen = true },
+                _ => new(null) { Acknowledgment = "Let me check why." },
+            });
+        };
+        var stages = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var peer = new FakePeer();
+        var log = new EventLog();
+        var provider = NewProvider(Config(options =>
+        {
+            Enable(options);
+            options["conversationTimeoutMs"] = 3_000;
+        }), stages.Enqueue, calls, _ => peer);
+        await provider.StartAsync();
+        var created = await provider.CreateVoiceSessionAsync(Request(), log.Sink, default);
+        string id = created.ProviderSessionId;
+        try
+        {
+            await log.WaitForType("session.started");
+            peer.Say(voiceMs: 900);
+            Assert.True(await UntilAsync(() => Volatile.Read(ref sttStarts) == 1));
+
+            var asked = Environment.TickCount64;
+            peer.Say();
+            // The reply is two sentences: the first one heard is the reaction.
+            var reply = await log.WaitAsync(e => e.Type == "session.output_transcript.delta" && heard.StartsWith(e.Delta!.Trim()));
+            Assert.True(Environment.TickCount64 - asked < 3_000, "the short check waited behind the stalled recognition");
+            Assert.False(releaseLong.Task.IsCompleted);
+            Assert.Contains(calls.SystemPrompts, system => system.Contains("still being recognized"));
+
+            peer.Say(voiceMs: 500);
+            var asideTask = await log.WaitAsync(e => e.Type == "session.delegation.created");
+            peer.Say(voiceMs: 600);
+            await log.WaitAsync(e => e.Type == "session.input_transcript.delta" && e.Delta == correction);
+            Assert.True(await UntilAsync(() => stages.Any(line => line.Contains("stage=model_listen "))));
+
+            // Sol answers the aside after the correction: Luna leaves it in the discussion.
+            await provider.SendDelegationUpdateAsync(id, asideTask.DelegationId!, Update("aside-result", "commentary", staleAnswer), default);
+            var notice = await log.WaitAsync(e => e.Type == "session.notice" && e.DelegationId == asideTask.DelegationId);
+            Assert.Equal("answer_in_chat", notice.ErrorCode);
+            Assert.DoesNotContain(staleAnswer, calls.SpokenTexts);
+            Assert.Single(deliveries);
+
+            releaseLong.TrySetResult();
+            var longTask = await log.WaitAsync(e => e.Type == "session.delegation.created" && e.DelegationId != asideTask.DelegationId);
+            var inputs = log.Of("session.input_transcript.delta");
+            Assert.Equal([check, aside, correction, longQuestion], inputs.Select(e => e.Delta));
+            Assert.Equal(inputs[3].UtteranceId, longTask.UtteranceId);
+            Assert.Null(inputs[2].DelegationId);
+            Assert.Equal(2, log.Of("session.delegation.created").Length);
+            Assert.Equal(reply.UtteranceId, inputs[0].UtteranceId);
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task A_delivery_that_holds_the_model_never_turns_fresh_speech_into_a_handoff()
+    {
+        const string answer = "Your calendar is clear on Friday.";
+        const string direct = "Sure, go ahead.";
+        var deliveryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var holdDelivery = new TaskCompletionSource<VoiceConversationDecision?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new FakeCalls { SttDefaultText = "Check Friday." };
+        calls.Decide = (history, _) =>
+        {
+            var last = history[^1].Content;
+            if (last.StartsWith("Speech projection:", StringComparison.Ordinal))
+            {
+                deliveryStarted.TrySetResult();
+                return holdDelivery.Task; // a provider that does not release its slot on cancellation
+            }
+            return Task.FromResult<VoiceConversationDecision?>(last == "Check Friday."
+                ? new(null) { Acknowledgment = "I'll check Friday." } : new(direct));
+        };
+        var peer = new FakePeer();
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, options =>
+        {
+            Enable(options);
+            options["conversationTimeoutMs"] = 3_000;
+        });
+        try
+        {
+            peer.Say();
+            var task = await log.WaitForType("session.delegation.created");
+            await provider.SendDelegationUpdateAsync(id, task.DelegationId!, Update("result", "commentary", answer), default);
+            await deliveryStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            calls.SttDefaultText = "One more thing.";
+            peer.Say();
+            await log.WaitAsync(e => e.Type == "session.output_transcript.delta" && e.Delta == direct + " ");
+            Assert.Single(log.Of("session.delegation.created"));
+            holdDelivery.TrySetResult(null);
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task Luna_can_react_to_Sol_activity_while_the_person_waits_and_otherwise_stays_quiet()
+    {
+        const string remark = "He's pulling up your calendar now.";
+        var reactions = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        bool speak = true;
+        var calls = new FakeCalls { SttDefaultText = "What's on Friday?" };
+        calls.Decide = (history, _) =>
+        {
+            var last = history[^1].Content;
+            if (last.StartsWith("Sol's latest work steps", StringComparison.Ordinal))
+            {
+                reactions.Enqueue(last);
+                Assert.DoesNotContain(history, m => m.Content.Contains("Reading calendar", StringComparison.Ordinal)
+                    && !m.Content.StartsWith("Sol's latest work steps", StringComparison.Ordinal));
+                return Task.FromResult<VoiceConversationDecision?>(Volatile.Read(ref speak)
+                    ? new(remark) : new(null) { Listen = true });
+            }
+            return Task.FromResult<VoiceConversationDecision?>(new(null));
+        };
+        var peer = new FakePeer();
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, options =>
+        {
+            Enable(options);
+            options["conversationTimeoutMs"] = 3_000;
+        });
+        try
+        {
+            peer.Say();
+            var task = await log.WaitForType("session.delegation.created");
+            await provider.SendBackendUpdateAsync(id,
+                new("a1", "activity-1", VoiceBackendUpdateModes.Activity, "Reading calendar for Friday."), default);
+            var cue = await log.WaitAsync(e => e.Type == "session.output_transcript.delta" && e.Delta == remark + " ");
+            Assert.Equal(task.DelegationId, cue.DelegationId);
+            Assert.Equal("progress", cue.TranscriptReason);
+
+            Volatile.Write(ref speak, false);
+            await provider.SendBackendUpdateAsync(id,
+                new("a2", "activity-2", VoiceBackendUpdateModes.Activity, "Listing events."), default);
+            Assert.True(await UntilAsync(() => reactions.Count == 2, 10_000));
+            await Task.Delay(300);
+            Assert.Single(log.Of("session.output_transcript.delta"));
+            Assert.Contains("Listing events.", reactions.Last());
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task An_interrupted_reply_reports_exactly_the_words_that_reached_playback()
+    {
+        const string sentence = "This is a fairly long reply that the person will cut off halfway through.";
+        IReadOnlyList<VoiceHistoryMessage>? next = null;
+        var calls = new FakeCalls { TtsDurationMs = 2_000 };
+        calls.Decide = (history, _) =>
+        {
+            if (history[^1].Content == "Wait.") next = history;
+            return Task.FromResult<VoiceConversationDecision?>(history[^1].Content == "Wait." ? new(null) { Listen = true } : new(sentence));
+        };
+        var peer = new FakePeer(manualPlayback: true);
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, Enable);
+        try
+        {
+            peer.Say();
+            Assert.True(await UntilAsync(() => peer.Playback.QueuedSamples > 0));
+            var frame = new short[PlaybackBuffer.FrameSamples];
+            for (int i = 0; i < 50; i++) peer.TakeFrame(frame); // one second of a two-second sentence
+            Assert.True(await UntilAsync(() => peer.Sent.Any(json => json.Contains("output_transcript.preview"))));
+            calls.SttDefaultText = "Wait.";
+            peer.Voice(400);
+            var cut = await log.WaitAsync(e => e.Type == "session.output_transcript.delta");
+            var ended = await log.WaitForType("session.output_transcript.ended");
+            Assert.EndsWith("… ", cut.Delta);
+            var spoken = cut.Delta![..^2];
+            Assert.StartsWith(spoken, sentence);
+            Assert.True(spoken.Length is > 10 and < 70, spoken);
+            Assert.Equal("barge_in", ended.TranscriptReason);
+            Assert.Equal(cut.SpeechId, ended.SpeechId);
+            peer.Silence(400);
+            Assert.True(await UntilAsync(() => next is not null));
+            Assert.Contains(next!, m => m.Role == "assistant" && m.Content.Contains("cut off here", StringComparison.Ordinal)
+                && m.Content.StartsWith(spoken, StringComparison.Ordinal));
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    [Theory]
+    [InlineData("Good: the Zürich preview of Dune: Part Three is on December 16, and the regular release starts December 17 at Arena Sihlcity.", true)]
+    [InlineData("So for Dune: Part Three in Zürich, the preview is December 16 and the release December 17 at Arena Sihlcity.", true)]
+    [InlineData("So for Dune in Zürich, the preview is December 16 and the release December 17.", false)]
+    [InlineData("The Zürich preview of Dune: Part Three is on December 18.", false)]
+    [InlineData("The Zürich preview of Dune: Part Three is not on December 16, the release is December 17.", false)]
+    [InlineData("Dune: Part Three has a Zürich preview on December 17 and the release on December 16.", false)]
+    [InlineData("Dune: Part Three previews December 16 and tickets are cheap, release December 17.", false)]
+    public void Luna_may_paraphrase_a_verified_result_but_not_change_its_facts(string speech, bool accepted)
+    {
+        const string projection = "Dune: Part Three has a Zürich preview on December 16. The regular release starts at Arena Sihlcity on December 17.";
+        Assert.Equal(accepted, RedCompute.Plugin.VoicePipeline.PipelineConversation.FaithfulParaphrase(speech, projection, projection));
+    }
+
+    [Theory]
+    [InlineData("The nightly build failed.", "The nightly build did pass.")]
+    [InlineData("The deploy didn't finish.", "The deploy did finish.")]
+    [InlineData("The deploy did not finish.", "The deploy finished.")]
+    [InlineData("Build 42 failed with 3 errors.", "Build 3 failed with 42 errors.")]
+    [InlineData("A is not ready, B is not tested.", "A is not ready, B is tested.")]
+    [InlineData("Three tests failed.", "Five tests failed.")]
+    public void A_paraphrase_cannot_reverse_or_reorder_a_fact(string result, string speech)
+        => Assert.False(RedCompute.Plugin.VoicePipeline.PipelineConversation.FaithfulParaphrase(speech, result, result));
+
+    [Fact(Timeout = 30_000)]
+    public async Task Luna_prompt_fits_the_model_boundary_with_a_full_persona_and_live_view()
+    {
+        var calls = new FakeCalls
+        {
+            SttDefaultText = "What is Sol doing?",
+            Decide = (_, _) => Task.FromResult<VoiceConversationDecision?>(new("He is still on it.")),
+        };
+        var peer = new FakePeer();
+        var log = new EventLog();
+        var provider = NewProvider(Config(Enable), _ => { }, calls, _ => peer);
+        await provider.StartAsync();
+        var request = Request() with { Instructions = string.Concat(Enumerable.Repeat("Nova is sharp and warm. ", 200)) };
+        var created = await provider.CreateVoiceSessionAsync(request, log.Sink, default);
+        try
+        {
+            await log.WaitForType("session.started");
+            for (int i = 0; i < 6; i++)
+                await provider.SendBackendUpdateAsync(created.ProviderSessionId,
+                    new($"a{i}", $"activity-{i}", VoiceBackendUpdateModes.Activity, new string('s', 400)), default);
+            peer.Say();
+            await log.WaitForType("session.output_transcript.delta");
+            Assert.NotEmpty(calls.SystemPrompts);
+            Assert.All(calls.SystemPrompts, system =>
+                Assert.True(system.Length <= RedCompute.App.Services.CapabilityInvoker.MaxVoiceSystemChars, $"{system.Length}"));
+        }
+        finally { await provider.CloseVoiceSessionAsync(created.ProviderSessionId, default); }
     }
 
     [Fact(Timeout = 30_000)]

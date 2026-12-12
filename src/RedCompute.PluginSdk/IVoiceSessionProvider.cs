@@ -58,7 +58,9 @@ public sealed record VoiceDelegationUpdate(
 /// <summary>
 /// Unsolicited backend content for an open voice session, not tied to a delegation.
 /// <see cref="VoiceBackendUpdateModes.Speak"/> asks the voice model to convey it aloud;
-/// <see cref="VoiceBackendUpdateModes.Context"/> only adds it to the conversation.
+/// <see cref="VoiceBackendUpdateModes.Context"/> only adds it to the conversation;
+/// <see cref="VoiceBackendUpdateModes.Activity"/> reports what the backend is doing now, which is neither a
+/// verified fact nor something to read aloud.
 /// </summary>
 public sealed record VoiceBackendUpdate(
     string EventId,
@@ -70,8 +72,9 @@ public static class VoiceBackendUpdateModes
 {
     public const string Speak = "speak";
     public const string Context = "context";
+    public const string Activity = "activity";
 
-    public static bool IsKnown(string? mode) => mode is Speak or Context;
+    public static bool IsKnown(string? mode) => mode is Speak or Context or Activity;
 }
 
 /// <summary>

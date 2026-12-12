@@ -8,6 +8,7 @@ namespace RedCompute.App.Services;
 public sealed partial class CapabilityInvoker
 {
     private const string VoiceHandoff = "__LEAF_DELEGATE__";
+    private const string VoiceListen = "__LEAF_LISTEN__";
     private const string VoiceEmotionPrefix = "__LEAF_EMOTION__:";
     private static readonly string[] VoiceEmotions = Enum.GetNames<VoiceEmotion>().Select(name => name.ToLowerInvariant()).ToArray();
     private const string CodexEmotionOutput = """
@@ -16,6 +17,8 @@ public sealed partial class CapabilityInvoker
         delivery for the words you wrote. This line is metadata and is never read aloud.
         """;
     private const int MaxDeliveryChars = 640;
+    // Luna's prompt carries the persona (up to 3,000 characters), her role, and the live view of the call.
+    internal const int MaxVoiceSystemChars = 8_000;
     private static readonly ResponseSchema VoiceDecisionSchema = CreateVoiceDecisionSchema(240);
     private static readonly ResponseSchema VoiceDeliverySchema = CreateVoiceDecisionSchema(MaxDeliveryChars);
 
@@ -28,6 +31,12 @@ public sealed partial class CapabilityInvoker
         acknowledgment on the second line. Make it specific to the request. The deep session handles the work
         while the acknowledgment is spoken. Acknowledge the intent without stating a result, inventing progress,
         or making an external commitment. Never read the handoff marker aloud.
+        If the words were addressed to someone else, are an unfinished thought, or need no reply at all,
+        write exactly __LEAF_LISTEN__ and nothing else. You keep listening and nobody hears anything.
+        """;
+    private const string CodexDeliveryListen = """
+        If the conversation has moved on so that saying this result now would interrupt or confuse it,
+        write exactly __LEAF_LISTEN__ instead. The written result stays in the discussion.
         """;
     internal Func<string, string, IReadOnlyList<(string Role, string Content)>, CancellationToken, Task<string?>>
         OllamaVoiceCompletion { get; init; } =
@@ -37,7 +46,7 @@ public sealed partial class CapabilityInvoker
     {
         using var json = JsonDocument.Parse($$$"""
             {"type":"object","additionalProperties":false,"required":["route","text"],"properties":{
-              "route":{"type":"string","enum":["speak","delegate"]},
+              "route":{"type":"string","enum":["speak","delegate","listen"]},
               "text":{"type":"string","maxLength":{{{maxLength}}}},
               "emotion":{"type":"string","enum":{{{JsonSerializer.Serialize(VoiceEmotions)}}}}
             }}
@@ -92,7 +101,7 @@ public sealed partial class CapabilityInvoker
     }
 
     private static bool ValidVoicePrompt(string system, IReadOnlyList<VoiceHistoryMessage> messages, bool delivery)
-        => system.Length <= 5_000 && messages.Count is >= 1 and <= 16 && messages[^1].Role == "user"
+        => system.Length <= MaxVoiceSystemChars && messages.Count is >= 1 and <= 16 && messages[^1].Role == "user"
             && messages.Take(messages.Count - 1).All(message => message.Role is ("user" or "assistant") && message.Content is { Length: <= 1_500 })
             && messages[^1].Content.Length <= (delivery ? 4_700 : 1_500);
 
@@ -102,7 +111,7 @@ public sealed partial class CapabilityInvoker
         bool plainSpeech = target.Provider == "codex";
         var schema = plainSpeech ? null : delivery ? VoiceDeliverySchema : VoiceDecisionSchema;
         var outputInstructions = schema?.PromptInstruction() ?? (delivery
-            ? $"Write the complete spoken reply in one paragraph, up to {MaxDeliveryChars} characters. Use no handoff marker."
+            ? $"Write the complete spoken reply in one paragraph, up to {MaxDeliveryChars} characters. Use no handoff marker.\n{CodexDeliveryListen}"
             : CodexVoiceOutput);
         if (plainSpeech) outputInstructions += "\n\n" + CodexEmotionOutput;
         return new(target.Model, system + "\n\n" + outputInstructions,
@@ -161,6 +170,7 @@ public sealed partial class CapabilityInvoker
     internal static VoiceConversationDecision? ReadCodexVoiceDecision(string? raw)
     {
         var (text, emotion) = ReadCodexEmotion(raw);
+        if (text == VoiceListen) return new(null) { Listen = true, Emotion = emotion };
         if (text == VoiceHandoff) return new(null) { Emotion = emotion };
         if (text is null) return null;
 
@@ -191,6 +201,7 @@ public sealed partial class CapabilityInvoker
     private static bool IsPlainVoiceText(string text, int maximumLength)
         => text.Length > 0 && text.Length <= maximumLength && text[0] is not ('{' or '[')
             && !text.Contains(VoiceHandoff, StringComparison.OrdinalIgnoreCase)
+            && !text.Contains(VoiceListen, StringComparison.OrdinalIgnoreCase)
             && !text.Contains(VoiceEmotionPrefix, StringComparison.OrdinalIgnoreCase) && !text.Any(char.IsControl)
             && !text.Contains('`') && !text.Contains("://", StringComparison.Ordinal);
 
@@ -200,6 +211,7 @@ public sealed partial class CapabilityInvoker
         {
             if (!delivery) return ReadCodexVoiceDecision(raw);
             var (spoken, emotion) = ReadCodexEmotion(raw);
+            if (spoken == VoiceListen) return new(null) { Listen = true, Emotion = emotion };
             return spoken is not null && IsPlainVoiceText(spoken, MaxDeliveryChars)
                 ? new(spoken) { Emotion = emotion } : null;
         }
@@ -216,6 +228,7 @@ public sealed partial class CapabilityInvoker
         {
             "speak" when text.Length > 0 => new(text) { Emotion = tone },
             "delegate" when text.Length == 0 => new(null) { Emotion = tone },
+            "listen" when text.Length == 0 => new(null) { Listen = true, Emotion = tone },
             _ => null,
         };
     }

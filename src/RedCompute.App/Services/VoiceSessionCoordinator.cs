@@ -371,7 +371,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         CancellationToken ct)
     {
         if (!VoiceBackendUpdateModes.IsKnown(mode))
-            throw new ArgumentException("mode must be speak or context", nameof(mode));
+            throw new ArgumentException("mode must be speak, context or activity", nameof(mode));
         if (!_sessions.TryGetValue(id, out var state) || !CanAccess(state, userId, trustedInfrastructure))
             return VoiceBackendUpdateOutcome.NotFound;
         if (!state.Provider.SupportsBackendUpdates) return VoiceBackendUpdateOutcome.Unsupported;
@@ -385,7 +385,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
 
             var update = new QueuedBackendUpdate(updateId, mode, content);
             if (state.QueuedBackendUpdates.Count == 0
-                && (mode == VoiceBackendUpdateModes.Context || !IsSpeechBusy(state, _utcNow())))
+                && (mode != VoiceBackendUpdateModes.Speak || !IsSpeechBusy(state, _utcNow())))
             {
                 try { await SendBackendUpdateAsync(state, update, ct); }
                 catch

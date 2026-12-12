@@ -28,12 +28,19 @@ internal sealed class SpeechCapabilities
     private readonly VoiceCallAuthorization _authorization;
     private readonly VoicePipelineSettings _settings;
     private readonly string _ttsProvider;
+    // Optional previews and quiet prefixes share one lane and never wait. Final recognition has its own lane, so a
+    // slow final decode of one turn does not queue the next turn's final behind it inside the pipeline.
     private readonly SemaphoreSlim _recognizer = new(1);
+    private readonly SemaphoreSlim _finals = new(FinalLanes);
+    private const int FinalLanes = 2;
+    private int _finalsRunning;
+    private readonly bool _parallelFinals;
     public string InitialVoice { get; }
 
     public SpeechCapabilities(IVoiceCapabilityCalls calls, VoiceCallAuthorization authorization,
-        VoicePipelineSettings settings, string ttsProvider, string voice)
+        VoicePipelineSettings settings, string ttsProvider, string voice, bool parallelFinals = false)
     {
+        _parallelFinals = parallelFinals;
         _calls = calls;
         _authorization = authorization;
         _settings = settings;
@@ -50,7 +57,7 @@ internal sealed class SpeechCapabilities
         int minimum = Math.Max(300, _settings.MinSpeechMs) * TurnDetector.SampleRate / 1000;
         if (end - start < minimum || (previous is not null &&
             (!previous.Recognition.IsCompletedSuccessfully || !HasSpeech(previous.Recognition.Result)))) return null;
-        if (!_recognizer.Wait(0)) return null;
+        if (Volatile.Read(ref _finalsRunning) != 0 || !_recognizer.Wait(0)) return null;
 
         var pcm = detector.CopySpeechSlice(start, end);
         var work = Task.Run(() => TranscribeAcquiredAsync(pcm, Math.Min(2500, _settings.SttTimeoutMs), ct, language));
@@ -64,7 +71,7 @@ internal sealed class SpeechCapabilities
         if (prefix is not null &&
             (!prefix.Recognition.IsCompletedSuccessfully || !HasSpeech(prefix.Recognition.Result))) prefix = null;
         int start = prefix?.EndSample ?? 0;
-        if (end <= start || !_recognizer.Wait(0)) return null;
+        if (end <= start || Volatile.Read(ref _finalsRunning) != 0 || !_recognizer.Wait(0)) return null;
         var pcm = detector.CopySpeechSlice(start, end);
         var recognition = Task.Run(() => TranscribeAcquiredAsync(pcm, Math.Min(2000, _settings.SttTimeoutMs), ct, language));
         return new(end, prefix, recognition);
@@ -86,7 +93,7 @@ internal sealed class SpeechCapabilities
     }
 
     public async Task<SttOutcome> TranscribeAsync(short[] pcm16k, SttPrefix? prefix, CancellationToken ct,
-        Action<int, string>? onPrefix = null, string? language = null)
+        Action<int, string>? onPrefix = null, string? language = null, Action<string>? onStage = null)
     {
         if (prefix is not null && prefix.EndSample <= pcm16k.Length)
         {
@@ -96,6 +103,7 @@ internal sealed class SpeechCapabilities
             bool usable = true;
             foreach (var item in ordered)
             {
+                if (!item.Recognition.IsCompleted) onStage?.Invoke("stt_prefix_wait");
                 var result = await item.Recognition.WaitAsync(ct).ConfigureAwait(false);
                 if (!HasSpeech(result))
                 {
@@ -109,7 +117,8 @@ internal sealed class SpeechCapabilities
             if (usable && prefix.EndSample == pcm16k.Length) return new(segments, null);
             if (usable)
             {
-                var tail = await TranscribeWholeAsync(pcm16k[prefix.EndSample..], ct, language).ConfigureAwait(false);
+                onStage?.Invoke("stt_tail_start");
+                var tail = await TranscribeWholeAsync(pcm16k[prefix.EndSample..], ct, language, onStage).ConfigureAwait(false);
                 if (HasSpeech(tail))
                 {
                     segments.AddRange(tail.Segments!);
@@ -117,16 +126,38 @@ internal sealed class SpeechCapabilities
                 }
             }
         }
-        return await TranscribeWholeAsync(pcm16k, ct, language).ConfigureAwait(false);
+        onStage?.Invoke("stt_whole_start");
+        return await TranscribeWholeAsync(pcm16k, ct, language, onStage).ConfigureAwait(false);
     }
 
     private static bool HasSpeech(SttOutcome outcome)
         => outcome is { Ok: true, Segments: { } segments } && GhostFilter.Filter(segments).Text.Length != 0;
 
-    private async Task<SttOutcome> TranscribeWholeAsync(short[] pcm16k, CancellationToken ct, string? language)
+    private async Task<SttOutcome> TranscribeWholeAsync(short[] pcm16k, CancellationToken ct, string? language,
+        Action<string>? onStage)
     {
-        await _recognizer.WaitAsync(ct).ConfigureAwait(false);
-        return await TranscribeAcquiredAsync(pcm16k, _settings.SttTimeoutMs, ct, language).ConfigureAwait(false);
+        if (!_parallelFinals)
+        {
+            // Calls without a conversation keep a single recognition lane shared with previews and prefixes.
+            await _recognizer.WaitAsync(ct).ConfigureAwait(false);
+            return await TranscribeAcquiredAsync(pcm16k, _settings.SttTimeoutMs, ct, language).ConfigureAwait(false);
+        }
+        if (!_finals.Wait(0))
+        {
+            onStage?.Invoke("stt_final_queued");
+            await _finals.WaitAsync(ct).ConfigureAwait(false);
+        }
+        Interlocked.Increment(ref _finalsRunning);
+        try
+        {
+            onStage?.Invoke("stt_decode_start");
+            return await InvokeTranscriptionAsync(pcm16k, _settings.SttTimeoutMs, ct, language).ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _finalsRunning);
+            _finals.Release();
+        }
     }
 
     private async Task<SttOutcome> TranscribeAcquiredAsync(short[] pcm16k, int timeoutMs, CancellationToken ct, string? language)

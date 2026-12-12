@@ -63,6 +63,12 @@ public sealed record VoiceConversationDecision(string? Speech)
     /// <summary>Optional speech for the call while the canonical discussion works on the delegation.</summary>
     public string? Acknowledgment { get; init; }
     public VoiceEmotion Emotion { get; init; }
+
+    /// <summary>
+    /// The voice keeps listening: no speech and no delegation. For a turn it marks an aside, an unfinished
+    /// thought or words addressed to someone else; for a delivery it leaves the written result in the discussion.
+    /// </summary>
+    public bool Listen { get; init; }
 }
 
 /// <summary>

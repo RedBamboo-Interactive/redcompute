@@ -180,10 +180,11 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
         try
         {
             peer = _peerFactory(settings);
-            var speech = new SpeechCapabilities(_calls, request.CallAuthorization, settings, ttsProvider, voice);
             var providerSessionId = $"vp_{Guid.NewGuid():N}"[..19];
             var conversation = request.AcceptsExactTurnResults && settings.InferenceTarget is not null
                 ? new PipelineConversation(_calls, request, settings) : null;
+            var speech = new SpeechCapabilities(_calls, request.CallAuthorization, settings, ttsProvider, voice,
+                parallelFinals: conversation is not null);
             session = new PipelineSession(providerSessionId, settings, peer, speech, onEvent, _log, Trace, conversation);
             var answer = await peer.NegotiateAsync(request.OfferSdp, ct).ConfigureAwait(false);
             if (!_sessions.TryAdd(providerSessionId, session)) throw new InvalidOperationException("duplicate session id");
