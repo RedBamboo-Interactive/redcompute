@@ -1,5 +1,8 @@
 using System.Collections.Concurrent;
 using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Builder;
@@ -38,6 +41,10 @@ namespace RedCompute.App.Api;
 
 public class RelayServer
 {
+    internal static readonly StreamDefinition ApiTelemetryStream = new(
+        "api-telemetry", "API Telemetry",
+        "HTTP request/response stats from Red Suite apps", RetentionDays: 7);
+
     private WebApplication? _app;
     private RemoteSessionRuntimeHost? _remoteSessionRuntime;
     private readonly RedComputeConfig _config;
@@ -209,9 +216,8 @@ public class RelayServer
         _streamClient.DefineStream(new StreamDefinition(
             "compute-logs", "Compute Logs",
             "Structured RedCompute job and app logs", RetentionDays: 30, ParentType: "compute-job"));
-        _streamClient.DefineStream(new StreamDefinition(
-            "api-telemetry", "API Telemetry",
-            "HTTP request/response stats from Red Suite apps", RetentionDays: 30));
+        _streamClient.DefineStream(ApiTelemetryStream);
+        _ = DetachedWork.Start(() => UpgradeApiTelemetryRetentionWithRetryAsync(jwt, ct));
 
         _logForwarder = entry => _streamClient.Enqueue("compute-logs", new
         {
@@ -226,7 +232,7 @@ public class RelayServer
         RedComputeHost.LogService.OnLogEntry += _logForwarder;
 
         var telemetry = _app.Services.GetRequiredService<TelemetryService>();
-        _telemetryForwarder = e => _streamClient.Enqueue("api-telemetry", new
+        _telemetryForwarder = e => _streamClient.Enqueue(ApiTelemetryStream.Slug, new
         {
             app = "redcompute",
             method = e.Method,
@@ -889,6 +895,57 @@ public class RelayServer
         else
             broadcaster.Broadcast(eventType, job);
     }
+
+    private async Task UpgradeApiTelemetryRetentionWithRetryAsync(JwtService jwt, CancellationToken ct)
+    {
+        using var http = new HttpClient(new BadgeBearerHandler(
+            () => jwt.GenerateServiceAccessToken("redcompute", roles: ["service", "admin"])))
+        {
+            BaseAddress = new Uri(_config.RedLeafUrl.TrimEnd('/') + "/"),
+            Timeout = TimeSpan.FromSeconds(15),
+        };
+        using var retry = new PeriodicTimer(TimeSpan.FromMinutes(1));
+        try
+        {
+            do
+            {
+                try
+                {
+                    await UpgradeApiTelemetryRetentionAsync(http, ct);
+                    return;
+                }
+                catch (Exception error) when (!ct.IsCancellationRequested
+                    && error is HttpRequestException or JsonException or TaskCanceledException)
+                {
+                    _log($"[Relay] API telemetry retention upgrade will retry: {error.Message}", null);
+                }
+            } while (await retry.WaitForNextTickAsync(ct));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
+
+    internal static async Task UpgradeApiTelemetryRetentionAsync(HttpClient http, CancellationToken ct)
+    {
+        // DefineStream registers only on first append and preserves existing definitions.
+        // Update the old default in place so the retention sweep sees it even before an append.
+        using var existing = await http.GetAsync($"api/entities/{ApiTelemetryStream.Slug}", ct);
+        if (existing.StatusCode == HttpStatusCode.NotFound) return;
+        existing.EnsureSuccessStatusCode();
+
+        var stream = await existing.Content.ReadFromJsonAsync<StreamRegistration>(ct)
+            ?? throw new JsonException("RedLeaf returned no API telemetry stream entity.");
+        if (stream.TypeSlug != "stream") return;
+        using var data = JsonDocument.Parse(stream.Data);
+        if (!data.RootElement.TryGetProperty("retention_days", out var days)
+            || days.ValueKind != JsonValueKind.Number || !days.TryGetInt32(out var value) || value != 30)
+            return;
+
+        using var response = await http.PatchAsJsonAsync($"api/entities/{stream.Id:D}/data",
+            new { retention_days = ApiTelemetryStream.RetentionDays }, ct);
+        response.EnsureSuccessStatusCode();
+    }
+
+    private sealed record StreamRegistration(Guid Id, string TypeSlug, string Data);
 
     private async Task RunAttachmentCleanupAsync(CancellationToken ct)
     {
