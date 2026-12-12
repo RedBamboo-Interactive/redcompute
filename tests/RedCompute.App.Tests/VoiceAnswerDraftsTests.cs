@@ -1,11 +1,23 @@
 using RedCompute.App.Services;
 using RedCompute.Core.Sessions;
+using RedCompute.Plugin.VoicePipeline;
+using RedCompute.PluginSdk;
+using System.Text.Json;
 using Xunit;
 
 namespace RedCompute.App.Tests;
 
 public sealed class VoiceAnswerDraftsTests
 {
+    [Fact]
+    public void Voice_caption_wire_timestamp_uses_server_occurrence()
+    {
+        var occurred = new DateTimeOffset(2026, 12, 12, 18, 25, 54, TimeSpan.Zero);
+        var caption = new VoiceProviderEvent("session.output_transcript.preview", "frame", "The journal");
+        using var json = JsonDocument.Parse(PipelineSession.Serialize(caption, occurredAt: occurred));
+        Assert.Equal(occurred, json.RootElement.GetProperty("occurred_at").GetDateTimeOffset());
+    }
+
     [Fact]
     public void Only_complete_paragraphs_of_the_bound_final_item_are_visible()
     {

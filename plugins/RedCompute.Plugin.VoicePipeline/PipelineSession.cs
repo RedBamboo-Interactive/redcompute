@@ -144,7 +144,8 @@ internal sealed class PipelineSession
         DateTimeOffset LastVoicedAt, SttPrefix? Prefix, int PreviewedSamples, string? PreviewText, CallSpeech Speech,
         long Seq = 0);
 
-    private sealed record OutgoingEvent(VoiceProviderEvent Event, string? CaptionId, bool CaptionFinal, string? Reason);
+    private sealed record OutgoingEvent(VoiceProviderEvent Event, string? CaptionId, bool CaptionFinal, string? Reason,
+        DateTimeOffset OccurredAt);
 
     public PipelineSession(string id, VoicePipelineSettings settings, IVoicePeer peer, SpeechCapabilities speech,
         Func<VoiceProviderEvent, Task> onEvent, Action<string> log, Action<string, string, DateTimeOffset>? trace = null,
@@ -276,7 +277,7 @@ internal sealed class PipelineSession
             TranscriptReason = captionReason,
             Emotion = emotion,
         };
-        _events.Writer.TryWrite(new OutgoingEvent(evt, captionId, captionFinal, captionReason));
+        _events.Writer.TryWrite(new OutgoingEvent(evt, captionId, captionFinal, captionReason, DateTimeOffset.UtcNow));
     }
 
     private async Task PumpAsync()
@@ -284,7 +285,8 @@ internal sealed class PipelineSession
         await foreach (var outgoing in _events.Reader.ReadAllAsync())
         {
             var evt = outgoing.Event;
-            Safe.Run(() => _peer.SendText(Serialize(evt, outgoing.CaptionId, outgoing.CaptionFinal, outgoing.Reason)), _log);
+            Safe.Run(() => _peer.SendText(Serialize(evt, outgoing.CaptionId, outgoing.CaptionFinal, outgoing.Reason,
+                outgoing.OccurredAt)), _log);
             if (evt.Type is "session.input_transcript.preview" or "session.input_transcript.preview_ended"
                 or "session.input_transcript.committed" or "session.output_transcript.preview" or "session.avatar.cue") continue;
             try { await _onEvent(evt).ConfigureAwait(false); }
@@ -293,9 +295,11 @@ internal sealed class PipelineSession
     }
 
     /// <summary>The event as the browser reads it on the data channel: the GPT-Live shapes.</summary>
-    internal static string Serialize(VoiceProviderEvent evt, string? captionId = null, bool captionFinal = false, string? reason = null)
+    internal static string Serialize(VoiceProviderEvent evt, string? captionId = null, bool captionFinal = false,
+        string? reason = null, DateTimeOffset? occurredAt = null)
     {
         var fields = new Dictionary<string, object?> { ["type"] = evt.Type, ["event_id"] = evt.EventId };
+        if (occurredAt is { } timestamp) fields["occurred_at"] = timestamp;
         switch (evt.Type)
         {
             case "session.input_transcript.preview":
