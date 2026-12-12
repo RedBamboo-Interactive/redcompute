@@ -20,6 +20,7 @@ public sealed record VoiceSessionCreateRequest(
     public VoiceCallAuthorization? CallAuthorization { get; init; }
     public string? ListeningLanguage { get; init; }
     public string? ReplyLanguage { get; init; }
+    public string? AvatarMode { get; init; }
     public bool AcceptsExactTurnResults { get; init; }
     public VoiceIceServer? RelayIceServer { get; init; }
 }

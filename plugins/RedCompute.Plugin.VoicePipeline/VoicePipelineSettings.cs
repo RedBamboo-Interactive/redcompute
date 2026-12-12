@@ -23,6 +23,7 @@ internal sealed record VoicePipelineSettings
     public string Language { get; init; } = "fr";
     public string? ListeningLanguage { get; init; }
     public string? ReplyLanguage { get; init; }
+    public string? AvatarMode { get; init; }
     public VoiceInferenceTarget? InferenceTarget { get; init; }
     public int ConversationTimeoutMs { get; init; } = 900;
     public bool TurnEnabled { get; init; }

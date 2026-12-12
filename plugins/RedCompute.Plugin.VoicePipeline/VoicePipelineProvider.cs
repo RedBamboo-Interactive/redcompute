@@ -79,6 +79,14 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
             throw new KeyNotFoundException("Voice session is not connected");
         return Task.CompletedTask;
     }
+    public Task SetCallSettingsAsync(string providerSessionId, VoiceCallSettingsUpdate update, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!_sessions.TryGetValue(providerSessionId, out var session) || !session.TrySetCallSettings(update))
+            throw new KeyNotFoundException("The voice session is closed");
+        return Task.CompletedTask;
+    }
+
     public string CapabilitySlug { get; private set; } = "voice-session";
     public Dictionary<string, ParameterSchema> InputParameters => new();
     public ReturnSchema OutputSchema => new() { ContentType = "application/json" };
@@ -159,6 +167,7 @@ public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvid
         {
             ListeningLanguage = request.ListeningLanguage,
             ReplyLanguage = request.ReplyLanguage,
+            AvatarMode = request.AvatarMode,
             RelayIceServer = request.RelayIceServer,
         };
         if (settings.Problem() is { } problem) throw new InvalidOperationException($"voice pipeline: {problem}");

@@ -43,6 +43,7 @@ public sealed record VoiceSessionStart(
     bool AcceptsExactTurnResults = false)
 {
     internal VoiceIceServer? RelayIceServer { get; init; }
+    internal string? AvatarMode { get; init; }
     internal VoiceInferenceTarget? TalkInferenceTarget { get; init; }
 }
 
@@ -235,6 +236,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                     CallAuthorization = state.CallAuthorization,
                     ListeningLanguage = request.ListeningLanguage,
                     ReplyLanguage = request.ReplyLanguage,
+                    AvatarMode = request.AvatarMode,
                     AcceptsExactTurnResults = exactResults,
                     RelayIceServer = request.RelayIceServer,
                 },
@@ -329,6 +331,29 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
             catch (KeyNotFoundException) { return VoiceBackendUpdateOutcome.Closed; }
             var slash = state.Voice.IndexOf('/');
             state.Voice = slash > 0 ? state.Voice[..(slash + 1)] + voice : voice;
+            return VoiceBackendUpdateOutcome.Sent;
+        }
+        finally { state.Gate.Release(); }
+    }
+
+    public async Task<VoiceBackendUpdateOutcome> SetCallSettingsAsync(string id, VoiceCallSettingsUpdate update,
+        string? userId, bool trustedInfrastructure, CancellationToken ct)
+    {
+        if (!_sessions.TryGetValue(id, out var state) || !CanAccess(state, userId, trustedInfrastructure))
+            return VoiceBackendUpdateOutcome.NotFound;
+        if (state.Provider is not IVoicePipelineOptions pipeline) return VoiceBackendUpdateOutcome.Unsupported;
+        await state.Gate.WaitAsync(ct);
+        try
+        {
+            if (state.Status is "closing" or "closed" or "error") return VoiceBackendUpdateOutcome.Closed;
+            try { await pipeline.SetCallSettingsAsync(state.ProviderSessionId, update, ct); }
+            catch (KeyNotFoundException) { return VoiceBackendUpdateOutcome.Closed; }
+            catch (NotSupportedException) { return VoiceBackendUpdateOutcome.Unsupported; }
+            if (update.Voice is { } voice)
+            {
+                var slash = state.Voice.IndexOf('/');
+                state.Voice = slash > 0 ? state.Voice[..(slash + 1)] + voice : voice;
+            }
             return VoiceBackendUpdateOutcome.Sent;
         }
         finally { state.Gate.Release(); }

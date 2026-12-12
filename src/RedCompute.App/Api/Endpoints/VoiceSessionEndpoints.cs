@@ -63,6 +63,9 @@ public static partial class VoiceSessionEndpoints
                 return Error(503, "provider_not_configured", "No voice-session provider is configured");
             var listeningLanguage = String(body, "listeningLanguage");
             var replyLanguage = String(body, "replyLanguage");
+            var avatarMode = String(body, "avatarMode");
+            if (avatarMode is not null && !VoiceCallSettingsUpdate.IsAvatarMode(avatarMode))
+                return Error(422, "invalid_avatar_mode", "Select a supported avatar mode");
             if ((listeningLanguage is not null && (provider is not IVoicePipelineOptions
                     || !VoiceSessionLanguages.CanListen(listeningLanguage)))
                 || (replyLanguage is not null && VoiceSessionLanguages.ReplyName(replyLanguage) is null))
@@ -121,7 +124,7 @@ public static partial class VoiceSessionEndpoints
                     History(body), callbackAccessToken, listeningLanguage, replyLanguage,
                     body.TryGetProperty("acceptsExactTurnResults", out var acceptsExact)
                         && acceptsExact.ValueKind == JsonValueKind.True)
-                    { RelayIceServer = relay, TalkInferenceTarget = talkTarget },
+                    { RelayIceServer = relay, TalkInferenceTarget = talkTarget, AvatarMode = avatarMode },
                     ctx.RequestAborted, supportsExactResults);
                 return Results.Json(new
                 {
@@ -271,6 +274,25 @@ public static partial class VoiceSessionEndpoints
                 VoiceBackendUpdateOutcome.Unsupported => Error(409, "reconnect_required", "Reconnect to change this provider's voice"),
                 VoiceBackendUpdateOutcome.Closed => Error(409, "voice_session_closed", "The voice session is closed"),
                 _ => Results.Ok(new { voice, effective = "next_reply" }),
+            };
+        });
+
+        endpoints.MapPost("/voice-session/sessions/{id}/settings", "Update speech and avatar settings during one pipeline call", async (HttpContext ctx, string id) =>
+        {
+            NoStore(ctx);
+            VoiceCallSettingsUpdate? update;
+            try { update = await ctx.Request.ReadFromJsonAsync<VoiceCallSettingsUpdate>(ctx.RequestAborted); }
+            catch (JsonException) { return Error(400, "invalid_body", "Request body must be valid JSON"); }
+            if (update is not { IsValid: true })
+                return Error(422, "invalid_voice_settings", "Select supported call settings");
+            var result = await coordinator.SetCallSettingsAsync(id, update, UserInfoHelper.ResolveUserId(ctx),
+                IsTrustedInfrastructure(ctx), ctx.RequestAborted);
+            return result switch
+            {
+                VoiceBackendUpdateOutcome.NotFound => Results.NotFound(new { error = "not_found" }),
+                VoiceBackendUpdateOutcome.Unsupported => Error(409, "reconnect_required", "This call provider applies speech settings on a new call"),
+                VoiceBackendUpdateOutcome.Closed => Error(409, "voice_session_closed", "The voice session is closed"),
+                _ => Results.Ok(new { effective = "next_turn" }),
             };
         });
 

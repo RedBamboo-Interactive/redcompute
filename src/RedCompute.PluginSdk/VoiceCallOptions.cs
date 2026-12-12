@@ -14,6 +14,20 @@ public interface IVoicePipelineOptions
     string? DefaultListeningLanguage => null;
     bool AllowsSpeechProvider(string provider);
     Task SetNextVoiceAsync(string providerSessionId, string voice, CancellationToken ct);
+    Task SetCallSettingsAsync(string providerSessionId, VoiceCallSettingsUpdate update, CancellationToken ct)
+        => throw new NotSupportedException();
+}
+
+/// <summary>Null leaves a field unchanged. An empty language restores the provider default.</summary>
+public sealed record VoiceCallSettingsUpdate(string? Voice, string? ListeningLanguage, string? ReplyLanguage, string? AvatarMode)
+{
+    public bool IsValid =>
+        (Voice is null || VoiceId.IsValid(Voice))
+        && (ListeningLanguage is null or "" || VoiceSessionLanguages.CanListen(ListeningLanguage))
+        && (ReplyLanguage is null or "" || VoiceSessionLanguages.ReplyName(ReplyLanguage) is not null)
+        && (AvatarMode is null || IsAvatarMode(AvatarMode));
+
+    public static bool IsAvatarMode(string? value) => value is "portrait" or "liveportrait" or "locavatar";
 }
 
 public static class VoiceId

@@ -57,6 +57,36 @@ public sealed class VoicePipelineProviderTests
     }
 
     [Fact(Timeout = 30_000)]
+    public async Task Same_call_settings_keep_the_in_flight_turn_and_change_the_next_one()
+    {
+        var calls = new FakeCalls();
+        var peer = new FakePeer();
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log);
+        try
+        {
+            peer.Say();
+            var first = (await log.WaitForType("session.delegation.created")).DelegationId!;
+            await provider.SetCallSettingsAsync(id, new("Dylan", "auto", "en", "liveportrait"), default);
+            await provider.SendDelegationUpdateAsync(id, first, Update("first", "commentary", "Je vous entends."), default);
+            await log.WaitAsync(evt => evt.Type == "session.output_transcript.delta" && evt.Delta == "Je vous entends. ");
+
+            peer.Say();
+            var second = (await log.WaitAsync(evt => evt.Type == "session.delegation.created"
+                && evt.DelegationId != first)).DelegationId!;
+            await provider.SendDelegationUpdateAsync(id, second, Update("second", "commentary", "I hear you."), default);
+            await log.WaitAsync(evt => evt.Type == "session.output_transcript.delta" && evt.Delta == "I hear you. ");
+
+            Assert.Equal(["fr", "auto"], calls.SttCalls.Select(call => call.Parameters["language"]));
+            Assert.Equal(["French", "English"], calls.TtsCalls.Select(call => call.Parameters["language"]));
+            Assert.Equal(["Serena", "Dylan"], calls.TtsCalls.Select(call => call.Parameters["voice"]));
+            Assert.Single(log.Of("session.started"));
+            Assert.Empty(log.Of("session.closed"));
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    [Fact(Timeout = 30_000)]
     public async Task A_turn_gives_started_then_the_user_transcript_then_the_delegation_with_unique_event_ids()
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();

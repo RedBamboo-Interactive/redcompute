@@ -41,7 +41,7 @@ internal sealed class SpeechCapabilities
         InitialVoice = voice;
     }
 
-    public SttPrefix? StartQuietPrefix(TurnDetector detector, SttPrefix? previous, CancellationToken ct)
+    public SttPrefix? StartQuietPrefix(TurnDetector detector, SttPrefix? previous, CancellationToken ct, string? language = null)
     {
         // Only the configured local faster-whisper gets partial microphone turns.
         if (_settings.SttProvider != "stt-local" || ct.IsCancellationRequested) return null;
@@ -53,11 +53,11 @@ internal sealed class SpeechCapabilities
         if (!_recognizer.Wait(0)) return null;
 
         var pcm = detector.CopySpeechSlice(start, end);
-        var work = Task.Run(() => TranscribeAcquiredAsync(pcm, Math.Min(2500, _settings.SttTimeoutMs), ct));
+        var work = Task.Run(() => TranscribeAcquiredAsync(pcm, Math.Min(2500, _settings.SttTimeoutMs), ct, language));
         return new(end, work, previous);
     }
 
-    public SttPreview? StartPreview(TurnDetector detector, SttPrefix? prefix, CancellationToken ct)
+    public SttPreview? StartPreview(TurnDetector detector, SttPrefix? prefix, CancellationToken ct, string? language = null)
     {
         if (_settings.SttProvider != "stt-local" || ct.IsCancellationRequested) return null;
         int end = detector.CapturedSamples;
@@ -66,7 +66,7 @@ internal sealed class SpeechCapabilities
         int start = prefix?.EndSample ?? 0;
         if (end <= start || !_recognizer.Wait(0)) return null;
         var pcm = detector.CopySpeechSlice(start, end);
-        var recognition = Task.Run(() => TranscribeAcquiredAsync(pcm, Math.Min(2000, _settings.SttTimeoutMs), ct));
+        var recognition = Task.Run(() => TranscribeAcquiredAsync(pcm, Math.Min(2000, _settings.SttTimeoutMs), ct, language));
         return new(end, prefix, recognition);
     }
 
@@ -86,7 +86,7 @@ internal sealed class SpeechCapabilities
     }
 
     public async Task<SttOutcome> TranscribeAsync(short[] pcm16k, SttPrefix? prefix, CancellationToken ct,
-        Action<int, string>? onPrefix = null)
+        Action<int, string>? onPrefix = null, string? language = null)
     {
         if (prefix is not null && prefix.EndSample <= pcm16k.Length)
         {
@@ -109,7 +109,7 @@ internal sealed class SpeechCapabilities
             if (usable && prefix.EndSample == pcm16k.Length) return new(segments, null);
             if (usable)
             {
-                var tail = await TranscribeWholeAsync(pcm16k[prefix.EndSample..], ct).ConfigureAwait(false);
+                var tail = await TranscribeWholeAsync(pcm16k[prefix.EndSample..], ct, language).ConfigureAwait(false);
                 if (HasSpeech(tail))
                 {
                     segments.AddRange(tail.Segments!);
@@ -117,25 +117,25 @@ internal sealed class SpeechCapabilities
                 }
             }
         }
-        return await TranscribeWholeAsync(pcm16k, ct).ConfigureAwait(false);
+        return await TranscribeWholeAsync(pcm16k, ct, language).ConfigureAwait(false);
     }
 
     private static bool HasSpeech(SttOutcome outcome)
         => outcome is { Ok: true, Segments: { } segments } && GhostFilter.Filter(segments).Text.Length != 0;
 
-    private async Task<SttOutcome> TranscribeWholeAsync(short[] pcm16k, CancellationToken ct)
+    private async Task<SttOutcome> TranscribeWholeAsync(short[] pcm16k, CancellationToken ct, string? language)
     {
         await _recognizer.WaitAsync(ct).ConfigureAwait(false);
-        return await TranscribeAcquiredAsync(pcm16k, _settings.SttTimeoutMs, ct).ConfigureAwait(false);
+        return await TranscribeAcquiredAsync(pcm16k, _settings.SttTimeoutMs, ct, language).ConfigureAwait(false);
     }
 
-    private async Task<SttOutcome> TranscribeAcquiredAsync(short[] pcm16k, int timeoutMs, CancellationToken ct)
+    private async Task<SttOutcome> TranscribeAcquiredAsync(short[] pcm16k, int timeoutMs, CancellationToken ct, string? language)
     {
-        try { return await InvokeTranscriptionAsync(pcm16k, timeoutMs, ct).ConfigureAwait(false); }
+        try { return await InvokeTranscriptionAsync(pcm16k, timeoutMs, ct, language).ConfigureAwait(false); }
         finally { _recognizer.Release(); }
     }
 
-    private async Task<SttOutcome> InvokeTranscriptionAsync(short[] pcm16k, int timeoutMs, CancellationToken ct)
+    private async Task<SttOutcome> InvokeTranscriptionAsync(short[] pcm16k, int timeoutMs, CancellationToken ct, string? language)
     {
         var wav = Wav.Encode(pcm16k, TurnDetector.SampleRate);
         var invocation = new EphemeralInvocation
@@ -146,7 +146,7 @@ internal sealed class SpeechCapabilities
             Parameters = new Dictionary<string, object?>
             {
                 ["audio_base64"] = Convert.ToBase64String(wav),
-                ["language"] = _settings.SttLanguage,
+                ["language"] = language ?? _settings.SttLanguage,
                 ["vad_filter"] = true,
             },
         };
@@ -178,13 +178,13 @@ internal sealed class SpeechCapabilities
 
     /// <summary>Opens the streamed synthesis of one sentence. The caller reads and disposes the stream (disposing cuts the call).</summary>
     public async Task<EphemeralStream> OpenSpeechAsync(string text, string voice, CancellationToken ct,
-        VoiceEmotion emotion = VoiceEmotion.Neutral)
+        VoiceEmotion emotion = VoiceEmotion.Neutral, string? language = null)
     {
         var parameters = new Dictionary<string, object?>
         {
             ["text"] = text,
             ["voice"] = voice,
-            ["language"] = _settings.TtsLanguage,
+            ["language"] = language ?? _settings.TtsLanguage,
             ["stream"] = true,
         };
         if ((_ttsProvider is "tts-local" or "local-wsl" or "elevenlabs") && emotion != VoiceEmotion.Neutral)
