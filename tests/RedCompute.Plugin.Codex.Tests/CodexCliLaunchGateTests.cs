@@ -646,6 +646,26 @@ public sealed class CodexCliLaunchGateTests : IDisposable
     }
 
     [WindowsFact("the fake codex app-server is a .cmd shim around a PowerShell script")]
+    public async Task Workspace_save_steer_refuses_a_stale_native_turn_and_delivers_to_the_exact_turn()
+    {
+        await using var fixture = await CreateSteeringFixtureAsync("item");
+        var target = Assert.IsType<string>(fixture.Service.GetExactSteeringTurn(fixture.Session.Id));
+
+        var refused = await fixture.Service.TrySteerInputAsync(fixture.Session.Id,
+            [SessionInputPart.TextPart("stale save warning")], messageUid: "stale-workspace-warning",
+            expectedTurn: target + "-previous");
+        Assert.Equal(SessionInputDeliveryStatus.NotSteerable, refused.Status);
+        Assert.Equal("turn_changed", refused.ErrorCode);
+        Assert.DoesNotContain(fixture.Store.Messages, message => message.MessageUid == "stale-workspace-warning");
+
+        var accepted = await fixture.Service.TrySteerInputAsync(fixture.Session.Id,
+            [SessionInputPart.TextPart("current save warning")], messageUid: "current-workspace-warning",
+            expectedTurn: target).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(SessionInputDeliveryStatus.Accepted, accepted.Status);
+        await WaitUntilAsync(() => fixture.Store.Messages.Any(message => message.MessageUid == "current-workspace-warning"));
+    }
+
+    [WindowsFact("the fake codex app-server is a .cmd shim around a PowerShell script")]
     public async Task MatchingSteerResponseCommitsBeforeUserItemAndItemPersistsInEventOrder()
     {
         await using var fixture = await CreateSteeringFixtureAsync("item");
