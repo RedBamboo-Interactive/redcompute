@@ -2,18 +2,19 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using RedCompute.Core.Storage;
 using RedCompute.Node.Assets;
+using RedCompute.NodeLink.Workspaces;
 
 namespace RedCompute.Node.Workspaces;
 
-internal sealed record WorkspaceRecoveryScope(Guid AgentId, Guid WorkspaceId, string SessionId, long Generation, string OwnerId);
+internal sealed record WorkspaceRecoveryScope(Guid AgentId, Guid WorkspaceId, string SessionId, long Generation, string OwnerId, string RuntimeId);
 
 internal sealed record WorkspaceWriteDraft(Guid OperationId, WorkspaceRecoveryScope Scope, string RelativePath,
-    uint? BaseRevision, byte[] Content);
+    uint BaseRevision, byte[] Content, Guid PageId);
 
 /// <summary>Owner-private candidate bytes for one pairing, independent of both scratch and session retention.</summary>
 internal sealed class WorkspaceWriteRecoveryStore
 {
-    internal const int MaxContentBytes = 8 * 1024 * 1024;
+    internal const int MaxContentBytes = WorkspaceProjectionProtocol.MaxBodyBytes;
     private const int MaxEnvelopeBytes = 12 * 1024 * 1024;
     private const int MaxEntries = 128;
     private const long MaxStoredBytes = 64L * 1024 * 1024;
@@ -49,7 +50,7 @@ internal sealed class WorkspaceWriteRecoveryStore
             if (ReadFile(path, draft.OperationId) is { } existing)
             {
                 if (existing.Scope == draft.Scope && existing.RelativePath == draft.RelativePath
-                    && existing.BaseRevision == draft.BaseRevision
+                    && existing.BaseRevision == draft.BaseRevision && existing.PageId == draft.PageId
                     && existing.Content.AsSpan().SequenceEqual(draft.Content))
                     return;
                 throw new InvalidOperationException("This workspace operation already has a different candidate.");
@@ -176,8 +177,7 @@ internal sealed class WorkspaceWriteRecoveryStore
         => draft.OperationId != Guid.Empty && draft.Scope is { Generation: >= 0 } scope
             && scope.AgentId != Guid.Empty && scope.WorkspaceId != Guid.Empty
             && !string.IsNullOrWhiteSpace(scope.SessionId) && !string.IsNullOrWhiteSpace(scope.OwnerId)
+            && !string.IsNullOrWhiteSpace(scope.RuntimeId) && draft.PageId != Guid.Empty
             && draft.Content is { Length: <= MaxContentBytes }
-            && draft.RelativePath is { Length: > 0 and <= 2048 }
-            && !draft.RelativePath.Any(c => char.IsControl(c) || c is '\\' or ':')
-            && draft.RelativePath.Split('/').All(part => part is not ("" or "." or ".."));
+            && WorkspaceProjectionProtocol.ValidPath(draft.RelativePath, allowRoot: false);
 }

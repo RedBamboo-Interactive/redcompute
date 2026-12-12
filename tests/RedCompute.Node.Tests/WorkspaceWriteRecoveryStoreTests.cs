@@ -11,8 +11,8 @@ public sealed class WorkspaceWriteRecoveryStoreTests
     {
         using var fixture = new ScratchFixture();
         var installation = Guid.NewGuid();
-        var binding = new WorkspaceRecoveryScope(Guid.NewGuid(), Guid.NewGuid(), "session", 1, "owner");
-        var draft = new WorkspaceWriteDraft(Guid.NewGuid(), binding, "memory/note.md", 42, "pending text"u8.ToArray());
+        var binding = new WorkspaceRecoveryScope(Guid.NewGuid(), Guid.NewGuid(), "session", 1, "owner", "runtime");
+        var draft = new WorkspaceWriteDraft(Guid.NewGuid(), binding, "memory/note.md", 42, "pending text"u8.ToArray(), Guid.NewGuid());
         var store = new WorkspaceWriteRecoveryStore(fixture.Paths, installation, "node_test");
         store.Stage(draft);
         store.Stage(draft with { Content = (byte[])draft.Content.Clone() });
@@ -39,8 +39,8 @@ public sealed class WorkspaceWriteRecoveryStoreTests
     {
         using var fixture = new ScratchFixture();
         var store = new WorkspaceWriteRecoveryStore(fixture.Paths, Guid.NewGuid(), "node_test");
-        var scope = new WorkspaceRecoveryScope(Guid.NewGuid(), Guid.NewGuid(), "session", 1, "owner");
-        var draft = new WorkspaceWriteDraft(Guid.NewGuid(), scope, "../invalid.md", 1, []);
+        var scope = new WorkspaceRecoveryScope(Guid.NewGuid(), Guid.NewGuid(), "session", 1, "owner", "runtime");
+        var draft = new WorkspaceWriteDraft(Guid.NewGuid(), scope, "../invalid.md", 1, [], Guid.NewGuid());
 
         Assert.Throws<ArgumentException>(() => store.Stage(draft));
         Assert.Throws<ArgumentException>(() => store.Stage(draft with
