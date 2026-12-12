@@ -54,6 +54,55 @@ public sealed class CodexGenerateIsolationTests : IDisposable
         Assert.False(Directory.Exists(captured.WorkingDirectory));
     }
 
+    [Fact]
+    public void Disposing_a_removed_working_directory_is_safe()
+    {
+        using var directory = IsolatedWorkingDirectory.Create("redcompute-codex-generate-test");
+        Directory.Delete(directory.Path);
+        directory.Dispose();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_locked_working_directory_preserves_the_generation_outcome(bool success)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Directory.CreateDirectory(_root);
+        var codexPath = Path.Combine(_root, "codex.exe");
+        File.WriteAllText(codexPath, "fixture");
+        var log = new List<string>();
+        var service = new CodexSessionService(
+            new CodexConfig { CodexPath = codexPath },
+            DispatchProxy.Create<IJobTracker, NullJobTracker>(), new EmptyStore(), (message, _) => log.Add(message));
+        FileStream? gate = null;
+        string? workingDirectory = null;
+        service.LaunchExecProcess = HostSeams.From(requested =>
+        {
+            workingDirectory = requested.WorkingDirectory;
+            gate = File.Open(Path.Combine(workingDirectory, "locked.txt"), FileMode.CreateNew,
+                FileAccess.ReadWrite, FileShare.None);
+            return StartOutputProcess(success
+                ? "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}\n"
+                : "{\"type\":\"turn.failed\",\"error\":{\"message\":\"model quota exceeded\"}}\n");
+        });
+
+        try
+        {
+            var result = await service.ExecuteGenerateAsync("hello", null, 10, CancellationToken.None);
+            Assert.Equal(success, result.Success);
+            Assert.Equal(success ? null : "model quota exceeded", result.Error);
+            Assert.Equal(success ? "ok" : null, result.Text);
+            Assert.True(Directory.Exists(workingDirectory));
+            Assert.Contains(log, line => line.Contains("Could not remove temporary directory", StringComparison.Ordinal));
+        }
+        finally
+        {
+            gate?.Dispose();
+            if (workingDirectory != null) Directory.Delete(workingDirectory, recursive: true);
+        }
+    }
+
     internal static Process StartOutputProcess(string output)
     {
         var fake = TestProcesses.WriteToStdout("RED_COMPUTE_TEST_OUTPUT", output);

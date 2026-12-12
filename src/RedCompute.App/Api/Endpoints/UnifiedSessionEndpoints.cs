@@ -3102,7 +3102,7 @@ public static partial class UnifiedSessionEndpoints
                 return Error(422, "validation_failed",
                     "mode must be 'oneshot'; create persistent sessions through POST /ai-session/sessions with projectPath and repositoryId");
 
-            return await HandleGenerateOneshot(ctx, body, provider!, jobTracker, q);
+            return await HandleGenerateOneshot(ctx, body, provider!, jobTracker, q, log);
         })
             .WithParam("mode", "string", description: "Stateless completion mode",
                 defaultValue: "oneshot", enumValues: ["oneshot"], location: ParamLocation.Body)
@@ -3189,7 +3189,8 @@ public static partial class UnifiedSessionEndpoints
     }
 
     private static async Task<IResult> HandleGenerateOneshot(
-        HttpContext ctx, JsonElement body, ISessionProvider provider, IJobTracker jobTracker, QualityResolution q)
+        HttpContext ctx, JsonElement body, ISessionProvider provider, IJobTracker jobTracker, QualityResolution q,
+        Action<string, Guid?> log)
     {
         if (!provider.Capabilities.HasFlag(SessionCapabilities.Generate))
             return NotSupported(provider.ProviderId, "LLM completion");
@@ -3276,6 +3277,7 @@ public static partial class UnifiedSessionEndpoints
         jobTracker.StartInvocation(job.Id, provenance);
         ctx.Response.Headers["X-Job-Id"] = job.Id.ToString();
 
+        log($"[JOB] Stateless generation started with {provider.ProviderDisplayName}.", job.Id);
         try
         {
             var result = await provider.GenerateAsync(new SessionGenerateRequest(
@@ -3283,8 +3285,10 @@ public static partial class UnifiedSessionEndpoints
                 toolFreeRequired, responseSchema, images.Count > 0 ? images : null), ctx.RequestAborted);
             if (!result.Success)
             {
-                jobTracker.MarkFailed(job.Id, result.Error ?? "Unknown error");
-                return Error(502, "execution_failed", result.Error ?? "Unknown error");
+                var message = result.Error ?? "Unknown error";
+                log($"[ERROR] Stateless generation failed: {message}", job.Id);
+                jobTracker.MarkFailed(job.Id, message);
+                return Error(502, "execution_failed", message);
             }
 
             var isolation = result.Isolation ?? SessionIsolation.Unverified;
@@ -3293,6 +3297,7 @@ public static partial class UnifiedSessionEndpoints
                 // The capability check admitted the call; this is the per-call proof. Without it
                 // the model text is withheld, never returned with a weaker label.
                 var message = $"Provider '{provider.ProviderId}' did not verify tool-free isolation for this call (reported '{isolation}')";
+                log($"[ERROR] Stateless generation failed: {message}", job.Id);
                 jobTracker.MarkFailed(job.Id, message);
                 return Error(502, "tool_free_unverified", message);
             }
@@ -3304,11 +3309,13 @@ public static partial class UnifiedSessionEndpoints
         }
         catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
         {
+            log("[JOB] Stateless generation cancelled by the caller.", job.Id);
             jobTracker.MarkCancelled(job.Id);
             return Results.Empty;
         }
         catch (Exception ex)
         {
+            log($"[ERROR] Stateless generation failed ({ex.GetType().Name}): {ex.Message}", job.Id);
             jobTracker.MarkFailed(job.Id, ex.Message);
             return Error(500, "execution_failed", ex.Message);
         }

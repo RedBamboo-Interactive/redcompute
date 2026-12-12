@@ -657,6 +657,7 @@ internal sealed class ContainedProcessTree : IContainedTree
     private readonly Dictionary<int, Tracked> _tracked = new();
     private readonly Dictionary<int, long> _escapees = new();
     private readonly string? _keepLedger;
+    private readonly TaskCompletionSource<bool> _exitConfirmed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private long _lastActivity = DateTime.UtcNow.Ticks;
     private long _lastExitUtcTicks;
     private string _persisted = "";
@@ -859,7 +860,9 @@ internal sealed class ContainedProcessTree : IContainedTree
         lock (_gate)
         {
             if (_reaped) return;
-            var exitedBeforeSnapshot = _tracked.Where(pair => SessionProcessContainment.Native.HasExited(pair.Value.Handle))
+            // Keep the handle through teardown so a later reap can confirm that a tracked
+            // escapee has really left and released its operating system resources.
+            var exitedBeforeSnapshot = _tracked.Where(pair => SessionProcessContainment.Native.IsSignaled(pair.Value.Handle))
                 .Select(pair => pair.Key).ToHashSet();
             // A fresh snapshot after the exit check, so an exited parent's children are all in it.
             if (exitedBeforeSnapshot.Count > 0) snapshot = SessionProcessContainment.Native.Snapshot();
@@ -906,47 +909,11 @@ internal sealed class ContainedProcessTree : IContainedTree
     {
         if (!OperatingSystem.IsWindows() || IsKept) return false;
         ct.ThrowIfCancellationRequested();
-        Scan(SessionProcessContainment.Native.Snapshot());
-        SafeFileHandle? job = null;
-        var processes = new List<SafeFileHandle>();
-        try
-        {
-            lock (_gate)
-            {
-                if (_reaped || _job.IsClosed) return false;
-                job = SessionProcessContainment.Native.Duplicate(_job.DangerousGetHandle());
-                if (job is null) return false;
-                foreach (var tracked in _tracked.Values)
-                {
-                    var process = SessionProcessContainment.Native.Duplicate(tracked.Handle);
-                    if (process is null) return false;
-                    processes.Add(process);
-                }
-            }
-
-            // Reap can release the original handles via the normal exit callback. Retain copies
-            // for proof: a successful terminate request or its exit code alone is insufficient.
-            Reap();
-            while (true)
-            {
-                ct.ThrowIfCancellationRequested();
-                if (SessionProcessContainment.Native.JobIsEmpty(job)
-                    && processes.All(p => SessionProcessContainment.Native.IsSignaled(p.DangerousGetHandle())))
-                    return true;
-                await Task.Delay(TimeSpan.FromMilliseconds(50), ct);
-            }
-        }
-        finally
-        {
-            foreach (var process in processes) process.Dispose();
-            job?.Dispose();
-        }
+        if (!IsReaped) Reap();
+        return await _exitConfirmed.Task.WaitAsync(ct);
     }
 
-    /// <summary>
-    /// Kill every member and every tracked escapee, leaving registered long-lived processes.
-    /// Idempotent; runs on the root's exit.
-    /// </summary>
+    /// <summary>Kill every member and every tracked escapee, leaving registered long-lived processes.</summary>
     [SupportedOSPlatform("windows")]
     public void Reap()
     {
@@ -954,6 +921,8 @@ internal sealed class ContainedProcessTree : IContainedTree
         (int Pid, long Created)[] escapees;
         (int Pid, long Created)[] unjoined;
         int members;
+        SafeFileHandle? exitJob = null;
+        List<SafeFileHandle?> processes = [];
         lock (_gate)
         {
             if (_reaped) return;
@@ -964,25 +933,65 @@ internal sealed class ContainedProcessTree : IContainedTree
             // A kept process whose assignment the OS refused is a "member" outside the job.
             unjoined = _tracked.Where(pair => pair.Value.Member && !SessionProcessContainment.Native.InJob(pair.Value.Handle, _job))
                 .Select(pair => (pair.Key, pair.Value.Created)).ToArray();
+            if (!IsKept)
+            {
+                // The root's automatic reap and an explicit wait share the same exit proof.
+                // Hold independent handles across the active-process-zero notification.
+                exitJob = SessionProcessContainment.Native.Duplicate(_job.DangerousGetHandle());
+                // Job accounting may reach zero before a member's process handle signals.
+                foreach (var tracked in _tracked.Values)
+                    processes.Add(SessionProcessContainment.Native.Duplicate(tracked.Handle));
+            }
         }
 
-        SessionProcessContainment.Native.TerminateJobObject(_job, 1);
-        var killed = escapees.Count(escapee =>
-            SessionProcessContainment.KillIdentity(escapee.Pid, escapee.Created, $"{Owner} root {RootPid}", ignoreProtection: IsKept));
-        foreach (var (pid, created) in unjoined)
-            SessionProcessContainment.KillIdentity(pid, created, $"{Owner} root {RootPid}", ignoreProtection: IsKept);
-        // After any persist that was already writing: _reaped stops the next ones, this removes what the last wrote.
-        lock (_persistGate)
+        try
         {
-            try { File.Delete(LedgerPath); } catch { }
-        }
-        ReleaseHandles();
+            SessionProcessContainment.Native.TerminateJobObject(exitJob ?? _job, 1);
+            var killed = escapees.Count(escapee =>
+                SessionProcessContainment.KillIdentity(escapee.Pid, escapee.Created, $"{Owner} root {RootPid}", ignoreProtection: IsKept));
+            foreach (var (pid, created) in unjoined)
+                SessionProcessContainment.KillIdentity(pid, created, $"{Owner} root {RootPid}", ignoreProtection: IsKept);
+            // After any persist that was already writing: _reaped stops the next ones, this removes what the last wrote.
+            lock (_persistGate)
+            {
+                try { File.Delete(LedgerPath); } catch { }
+            }
+            ReleaseHandles();
 
-        if (members > 0 || escapees.Length > 0)
-            SessionProcessContainment.Log?.Invoke(
-                $"[Containment] {Owner} root {RootPid} ended: reaped {members} job member(s) and {killed} of {escapees.Length} escaped process(es)");
-        Reaped?.Invoke(this);
-        _reapedAsHostTree?.Invoke(this);
+            if (members > 0 || escapees.Length > 0)
+                SessionProcessContainment.Log?.Invoke(
+                    $"[Containment] {Owner} root {RootPid} ended: reaped {members} job member(s) and {killed} of {escapees.Length} escaped process(es)");
+            Reaped?.Invoke(this);
+            _reapedAsHostTree?.Invoke(this);
+        }
+        finally
+        {
+            // Reaped also releases the working-directory Scratch lease. Wait for that callback
+            // as well as the processes before a caller may delete the directory.
+            if (!IsKept) _ = ConfirmExitAsync(exitJob, processes);
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private async Task ConfirmExitAsync(SafeFileHandle? job, List<SafeFileHandle?> processes)
+    {
+        var confirmed = false;
+        try
+        {
+            if (job is null || processes.Any(process => process is null)) return;
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (!SessionProcessContainment.Native.JobIsEmpty(job)
+                || processes.Any(process => !SessionProcessContainment.Native.IsSignaled(process!.DangerousGetHandle())))
+                await Task.Delay(25, deadline.Token);
+            confirmed = true;
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            foreach (var process in processes) process?.Dispose();
+            job?.Dispose();
+            _exitConfirmed.TrySetResult(confirmed);
+        }
     }
 
     /// <summary>Release everything once the job is empty, or when containment never took.</summary>

@@ -122,7 +122,8 @@ public class CodexSessionService
         bool networkAccess = false,
         string? effort = null,
         IReadOnlyList<string>? extraArgs = null,
-        bool retryTransientLocks = true)
+        bool retryTransientLocks = true,
+        bool waitForTreeExit = false)
     {
         ExecuteResult? last = null;
         for (var attempt = 1; attempt <= 3; attempt++)
@@ -130,7 +131,7 @@ public class CodexSessionService
             // Each attempt is its own spawn, so each one passes the gate.
             last = await LaunchGate.RunWhenInstallIdleAsync(
                 spawned => ExecuteExecOnceAsync(prompt, container, workingDir, model, sandbox,
-                    timeout, ct, streamKey, env, networkAccess, effort, extraArgs, spawned),
+                    timeout, ct, streamKey, env, networkAccess, effort, extraArgs, spawned, waitForTreeExit),
                 ct);
             if (last.Success || !retryTransientLocks || !IsTransientWorkspaceLock(last) || attempt == 3)
                 return last;
@@ -155,14 +156,14 @@ public class CodexSessionService
         ResponseSchema? responseSchema = null, IReadOnlyList<GenerateImage>? images = null)
         => WithSchemaFallbackAsync(responseSchema, async strictSchema =>
         {
-            using var workingDirectory = IsolatedWorkingDirectory.Create(_host, "redcompute-codex-generate");
-            using var schema = OutputSchemaFile.Create(_host, strictSchema);
-            using var imageFiles = ImageFiles.Create(_host, images);
+            using var workingDirectory = IsolatedWorkingDirectory.Create(_host, "redcompute-codex-generate", WarnCleanup);
+            using var schema = OutputSchemaFile.Create(_host, strictSchema, WarnCleanup);
+            using var imageFiles = ImageFiles.Create(_host, images, WarnCleanup);
             var args = new List<string>();
             if (schema != null) args.AddRange(schema.Args);
             if (imageFiles != null) args.AddRange(imageFiles.Args);
             var result = await ExecuteExecAsync(prompt, null, workingDirectory.Path, model, "read-only",
-                timeout, ct, effort: effort, extraArgs: args);
+                timeout, ct, effort: effort, extraArgs: args, waitForTreeExit: true);
             return result with
             {
                 Isolation = SessionIsolation.SandboxedBestEffort,
@@ -195,8 +196,8 @@ public class CodexSessionService
         string prompt, string? model, int timeout, CancellationToken ct, string? effort,
         string? strictSchema, Action<ToolFreeEvidence>? evidence, IReadOnlyList<GenerateImage>? images)
     {
-        using var workingDirectory = IsolatedWorkingDirectory.Create(_host, "redcompute-codex-generate");
-        using var schema = OutputSchemaFile.Create(_host, strictSchema);
+        using var workingDirectory = IsolatedWorkingDirectory.Create(_host, "redcompute-codex-generate", WarnCleanup);
+        using var schema = OutputSchemaFile.Create(_host, strictSchema, WarnCleanup);
         using var lease = await ToolFreeRelay.OpenAsync(ct, images, callerManagedDeadline: timeout == Timeout.Infinite);
         // The relay listens on RedCompute's loopback; the CLI reaches it through its host's forward
         // (locally the very same URL).
@@ -206,7 +207,7 @@ public class CodexSessionService
         if (schema != null) args.AddRange(schema.Args);
 
         var result = await ExecuteExecAsync(prompt, null, workingDirectory.Path, model, "read-only",
-            timeout, ct, effort: effort, extraArgs: args, retryTransientLocks: false);
+            timeout, ct, effort: effort, extraArgs: args, retryTransientLocks: false, waitForTreeExit: true);
         evidence?.Invoke(lease.Evidence);
 
         var toolItems = ExecToolItemTypes(result.StreamOutput);
@@ -380,6 +381,12 @@ public class CodexSessionService
         return found;
     }
 
+    private void WarnCleanup(string message)
+    {
+        try { _log($"[WARN] Codex: {message}", null); }
+        catch (Exception) { }
+    }
+
     /// <summary>
     /// Validated images for the non-tool-free path's --image flag, written to a private directory
     /// outside the empty working directory and deleted with the call.
@@ -388,9 +395,11 @@ public class CodexSessionService
     {
         private readonly IsolatedWorkingDirectory _directory;
 
-        private ImageFiles(IExecutionHost host, IReadOnlyList<GenerateImage> images)
+        private ImageFiles(IExecutionHost host, IReadOnlyList<GenerateImage> images, Action<string>? warn)
         {
-            _directory = IsolatedWorkingDirectory.Create(host, "redcompute-codex-images");
+            _directory = warn is null
+                ? IsolatedWorkingDirectory.Create(host, "redcompute-codex-images")
+                : IsolatedWorkingDirectory.Create(host, "redcompute-codex-images", warn);
             try
             {
                 var args = new List<string>();
@@ -424,8 +433,8 @@ public class CodexSessionService
         internal static Action<IExecutionHost, string, byte[]> WriteFile { get; set; } =
             (host, path, bytes) => host.Files.WriteAllBytes(host.Path(path), bytes);
 
-        public static ImageFiles? Create(IExecutionHost host, IReadOnlyList<GenerateImage>? images)
-            => images is { Count: > 0 } ? new ImageFiles(host, images) : null;
+        public static ImageFiles? Create(IExecutionHost host, IReadOnlyList<GenerateImage>? images, Action<string>? warn = null)
+            => images is { Count: > 0 } ? new ImageFiles(host, images, warn) : null;
 
         public void Dispose() => _directory.Dispose();
     }
@@ -435,18 +444,26 @@ public class CodexSessionService
     {
         private readonly IsolatedWorkingDirectory _directory;
 
-        private OutputSchemaFile(IExecutionHost host, string json)
+        private OutputSchemaFile(IExecutionHost host, string json, Action<string> warn)
         {
-            _directory = IsolatedWorkingDirectory.Create(host, "redcompute-codex-schema");
-            var path = host.PathRules.Combine(_directory.Path, "output-schema.json");
-            host.Files.WriteAllText(host.Path(path), json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-            Args = ["--output-schema", path];
+            _directory = IsolatedWorkingDirectory.Create(host, "redcompute-codex-schema", warn);
+            try
+            {
+                var path = host.PathRules.Combine(_directory.Path, "output-schema.json");
+                host.Files.WriteAllText(host.Path(path), json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                Args = ["--output-schema", path];
+            }
+            catch
+            {
+                _directory.Dispose();
+                throw;
+            }
         }
 
         public IReadOnlyList<string> Args { get; }
 
-        public static OutputSchemaFile? Create(IExecutionHost host, string? json)
-            => string.IsNullOrWhiteSpace(json) ? null : new OutputSchemaFile(host, json);
+        public static OutputSchemaFile? Create(IExecutionHost host, string? json, Action<string> warn)
+            => string.IsNullOrWhiteSpace(json) ? null : new OutputSchemaFile(host, json, warn);
 
         public void Dispose() => _directory.Dispose();
     }
@@ -466,7 +483,7 @@ public class CodexSessionService
         bool networkAccess,
         string? effort,
         IReadOnlyList<string>? extraArgs,
-        Action spawned)
+        Action spawned, bool waitForTreeExit)
     {
         var useDocker = !string.IsNullOrWhiteSpace(container);
 
@@ -507,8 +524,7 @@ public class CodexSessionService
             return new ExecuteResult(false, null, null, null, 0, 0, null, "Failed to start codex process");
         if (streamKey != null)
             _runningProcesses[streamKey] = process;
-        spawned();
-        _log($"[Codex] Process started in {sw.ElapsedMilliseconds}ms", null);
+        var tree = waitForTreeExit ? _host.Containment.FindByRoot(process.Id) : null;
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         if (timeout != Timeout.Infinite)
@@ -516,6 +532,8 @@ public class CodexSessionService
 
         try
         {
+            spawned();
+            _log($"[Codex] Process started in {sw.ElapsedMilliseconds}ms (PID {process.Id})", null);
             var stderrTask = process.StandardError.ReadToEndAsync(timeoutCts.Token);
 
             var stdinTask = Task.Run(async () =>
@@ -553,29 +571,56 @@ public class CodexSessionService
 
             if (process.ExitCode != 0 && string.IsNullOrWhiteSpace(stdout))
             {
-                if (streamKey != null) _runningProcesses.TryRemove(streamKey, out _);
-                var errMsg = stderr.Length > 500 ? stderr[..500] : stderr;
-                _log($"[Codex] Execute exited {process.ExitCode}: {errMsg}", null);
                 return new ExecuteResult(false, null, null, null, 0, 0, null,
-                    $"codex exited with code {process.ExitCode}: {errMsg}");
+                    ExitError(process.ExitCode, stderr));
             }
 
-            if (streamKey != null) _runningProcesses.TryRemove(streamKey, out _);
-            return ParseExecOutput(stdout, model);
+            var result = ParseExecOutput(stdout, model);
+            if (!result.Success && result.Error == NoExecOutput && process.ExitCode != 0)
+                result = result with { Error = ExitError(process.ExitCode, stderr) };
+            return result;
         }
         catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !ct.IsCancellationRequested)
         {
-            if (streamKey != null) _runningProcesses.TryRemove(streamKey, out _);
-            try { process.Kill(entireProcessTree: true); } catch { }
+            if (!waitForTreeExit)
+                try { process.Kill(entireProcessTree: true); } catch { }
             return new ExecuteResult(false, null, null, null, 0, 0, null,
                 $"Execution timed out after {timeout}s");
         }
         catch (OperationCanceledException)
         {
-            if (streamKey != null) _runningProcesses.TryRemove(streamKey, out _);
-            try { process.Kill(entireProcessTree: true); } catch { }
+            if (!waitForTreeExit)
+                try { process.Kill(entireProcessTree: true); } catch { }
             throw;
         }
+        finally
+        {
+            if (streamKey != null) _runningProcesses.TryRemove(streamKey, out _);
+            if (waitForTreeExit) await RetireExecAsync(process, tree);
+        }
+    }
+
+    private async Task RetireExecAsync(IHostProcess process, IContainedTree? tree)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        try
+        {
+            if (tree is not null && await tree.TryReapAndConfirmExitAsync(deadline.Token)) return;
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync(deadline.Token);
+            if (tree is not null) WarnCleanup($"Could not confirm exit of the exec tree for PID {process.Id}.");
+        }
+        catch (Exception ex)
+        {
+            WarnCleanup($"Could not finish retiring exec PID {process.Id}: {ex.Message}");
+        }
+    }
+
+    private string ExitError(int exitCode, string stderr)
+    {
+        var detail = stderr.Length > 500 ? stderr[..500] : stderr;
+        _log($"[Codex] Execute exited {exitCode}: {detail}", null);
+        return $"codex exited with code {exitCode}: {detail}";
     }
 
     public void CancelExecution(string key)
@@ -803,6 +848,8 @@ public class CodexSessionService
         return phase is "commentary" or "final_answer" ? phase : null;
     }
 
+    private const string NoExecOutput = "No output in stream";
+
     private ExecuteResult ParseExecOutput(string stdout, string? requestedModel)
     {
         var lastText = "";
@@ -812,6 +859,7 @@ public class CodexSessionService
         var cachedInputTokens = 0;
         double? costUsd = null;
         string? actualModel = requestedModel;
+        string? failure = null;
 
         foreach (var line in stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
@@ -820,6 +868,14 @@ public class CodexSessionService
                 using var doc = JsonDocument.Parse(line);
                 var root = doc.RootElement;
                 var evtType = root.TryGetProperty("type", out var t) ? t.GetString() : null;
+
+                if (evtType == "turn.failed")
+                {
+                    failure = root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object
+                        && error.TryGetProperty("message", out var message) && message.ValueKind == JsonValueKind.String
+                            ? message.GetString() : null;
+                    failure = string.IsNullOrWhiteSpace(failure) ? "Codex reported that the turn failed." : failure;
+                }
 
                 if (evtType == "turn.completed")
                 {
@@ -861,13 +917,13 @@ public class CodexSessionService
             catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException) { }
         }
 
-        var success = !string.IsNullOrEmpty(lastText) || hadToolUse;
+        var success = failure == null && (!string.IsNullOrEmpty(lastText) || hadToolUse);
         return new ExecuteResult(
             success,
-            string.IsNullOrEmpty(lastText) && !hadToolUse ? "No response generated" : lastText,
+            failure != null ? null : string.IsNullOrEmpty(lastText) && !hadToolUse ? "No response generated" : lastText,
             stdout,
             actualModel, inputTokens, outputTokens, costUsd,
-            success ? null : "No output in stream");
+            success ? null : failure ?? NoExecOutput);
     }
 
     public List<CodexSessionInfo> GetSessions(int limit = 20, bool includeDismissed = false)
@@ -944,7 +1000,7 @@ public class CodexSessionService
 
     internal async Task<IReusableToolFreeCompletion?> OpenWarmToolFreeCompletionAsync(string model, CancellationToken ct)
     {
-        var workspace = IsolatedWorkingDirectory.Create(_host, "redcompute-codex-voice");
+        var workspace = IsolatedWorkingDirectory.Create(_host, "redcompute-codex-voice", WarnCleanup);
         CodexToolFreeRelay.Lease? lease = null;
         IHostPortForward? forward = null;
         CodexAppServerConnection? connection = null;

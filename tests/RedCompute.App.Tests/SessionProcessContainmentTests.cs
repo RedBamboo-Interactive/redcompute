@@ -77,8 +77,10 @@ public sealed class SessionProcessContainmentTests : IDisposable
         await AssertGoneAsync(orphan);
     }
 
-    [WindowsFact("Requires a Windows Job Object and process handles")]
-    public async Task Verified_session_retirement_waits_for_the_root_and_an_orphaned_member_to_exit()
+    [WindowsTheory("Requires a Windows Job Object and process handles")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Verified_session_retirement_waits_for_the_root_and_an_orphaned_member_to_exit(bool rootExitsFirst)
     {
         using var root = StartCmdScript("orphan-root.cmd");
         var tree = Assert.IsType<ContainedProcessTree>(SessionProcessContainment.Contain(root, "revoked"));
@@ -89,7 +91,26 @@ public sealed class SessionProcessContainmentTests : IDisposable
             "the orphaned helper inside the old job", () => ChainState([root.Id]));
         Track(orphan);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
-        Assert.True(await tree.TryReapAndConfirmExitAsync(deadline.Token));
+        if (rootExitsFirst)
+        {
+            var reaped = WaitForReap(tree, root);
+            var resumeCleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            tree.Reaped += _ => resumeCleanup.Task.Wait(TimeSpan.FromSeconds(5));
+            root.Kill();
+            try
+            {
+                await reaped.WaitAsync(deadline.Token);
+                var confirmed = tree.TryReapAndConfirmExitAsync(deadline.Token);
+                Assert.False(confirmed.IsCompleted);
+                resumeCleanup.TrySetResult();
+                Assert.True(await confirmed);
+            }
+            finally { resumeCleanup.TrySetResult(); }
+        }
+        else
+        {
+            Assert.True(await tree.TryReapAndConfirmExitAsync(deadline.Token));
+        }
         Assert.True(root.WaitForExit(0));
         Assert.False(IsAlive(orphan));
     }

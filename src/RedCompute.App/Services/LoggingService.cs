@@ -21,9 +21,11 @@ public class LoggingService : IDisposable
         var parsed = LogEntryParser.Parse(rawMessage);
         parsed.JobId = jobId;
 
-        var level = parsed.IsError
-            ? RedBamboo.AppHost.Logging.LogLevel.Error
-            : RedBamboo.AppHost.Logging.LogLevel.Info;
+        var level = parsed.Tag.Equals("WARN", StringComparison.OrdinalIgnoreCase)
+            ? RedBamboo.AppHost.Logging.LogLevel.Warn
+            : parsed.IsError
+                ? RedBamboo.AppHost.Logging.LogLevel.Error
+                : RedBamboo.AppHost.Logging.LogLevel.Info;
 
         if (RedComputeLoggingPolicy.IsEnabled(_configuredMinimum(), level))
             ManagedProcessLogProtocol.Write(new ManagedProcessLogRecord(
