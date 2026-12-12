@@ -576,6 +576,20 @@ public static partial class UnifiedSessionEndpoints
 
             var (q, qualityError) = ResolveQuality(ctx, body);
             if (qualityError != null) return qualityError;
+            if (_nodes is NodeRegistry nodeRegistry && body.TryGetProperty("placement", out var rawPlacement)
+                && rawPlacement.ValueKind == JsonValueKind.Object && rawPlacement.TryGetProperty("nodeId", out var rawNode)
+                && rawNode.ValueKind == JsonValueKind.String && rawNode.GetString() is { } selectedNode
+                && nodeRegistry.Find(selectedNode) is { Kind: NodeKind.Remote })
+            {
+                if (!PlacementParser.TryParse(body, PlacementRoute.Session, false, out var requestedPlacement, out var parseError))
+                    return parseError!.ToResult();
+                if (PlacementParser.ResolveNode(requestedPlacement!, nodeRegistry, ctx.User, out var remoteNode) is { } nodeError)
+                    return nodeError.ToResult();
+                if (remote is null || _authority is null)
+                    return Error(503, "remote_session_unavailable", "This server cannot resolve a remote session.");
+                return await remote.StartPlacedAsync(ctx, body, requestedPlacement!, remoteNode!, nodeRegistry, _authority, q,
+                    (preview, provenance, ct) => AuthorizeRemoteStart(ctx, preview, provenance, ct));
+            }
             var (provider, error) = ResolveProviderFromBody(ctx, registry, body, q.ProviderName, q.BackendName);
             if (error != null) return error;
 
@@ -3607,7 +3621,7 @@ public static partial class UnifiedSessionEndpoints
     /// The model/effort/provider a request resolves to once a quality tier is applied.
     /// An explicit model always wins; otherwise a qualityTier resolves all three suite-wide.
     /// </summary>
-    private record QualityResolution(string? Model, string? Effort, string? ProviderName,
+    internal sealed record QualityResolution(string? Model, string? Effort, string? ProviderName,
         string? BackendName = null, string? EndpointUrl = null, string? ApiKey = null,
         int? ThinkingBudget = null, string? QualityTier = null, string? ApiKeyDestination = null);
 

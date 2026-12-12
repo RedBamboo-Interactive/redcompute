@@ -8,6 +8,9 @@ using RedBamboo.AppHost.Auth;
 using RedBamboo.AppHost.Discovery;
 using RedCompute.App.Api.Endpoints;
 using RedCompute.App.Services.Nodes;
+using RedCompute.App.Services.Placement;
+using RedCompute.Core.Providers;
+using RedCompute.PluginSdk.Hosting;
 using RedCompute.Core.Nodes;
 using RedCompute.NodeLink;
 using Xunit;
@@ -33,6 +36,27 @@ public sealed class RemoteSessionEndpointsTests
         var controller = new ControllerRemoteSessions(fixture.Store, (_, scope, operation, _, bytes, _) =>
         {
             Assert.Equal("owner", scope.OwnerId);
+            var request = JsonSerializer.Deserialize<RemoteSessionLifecycleRequest>(bytes, json)!;
+            if (request.LaunchTarget is { } launch)
+            {
+                Assert.Equal(new RemoteSessionLaunchTarget(null, null), launch);
+                Assert.Equal("scratch", scope.AccessScope);
+                Assert.Equal(0, scope.Generation);
+                return operation switch
+                {
+                    SessionRuntimeOperation.Inspect => Reply(HttpStatusCode.OK, preview with
+                    {
+                        Workspace = "scratch", Revision = request.Revision, ProviderInstanceId = "codex",
+                    }),
+                    SessionRuntimeOperation.Start => Reply(HttpStatusCode.Created, StartTyped()),
+                    _ => throw new InvalidOperationException(),
+                };
+                RemoteSessionLifecycleThread StartTyped()
+                {
+                    starts++;
+                    return thread with { Revision = request.Revision, ProviderInstanceId = "codex", LaunchTarget = launch };
+                }
+            }
             switch (operation)
             {
                 case SessionRuntimeOperation.Inspect: return Reply(HttpStatusCode.OK, preview);
@@ -53,7 +77,8 @@ public sealed class RemoteSessionEndpointsTests
         var remote = new UnifiedSessionEndpoints.RemoteSessions(controller, reader, leaf.StreamClient, jobs, queue);
         await using var app = WebApplication.CreateSlimBuilder().Build();
         UnifiedSessionEndpoints.Map(new EndpointRegistry(app), fixture.Registry, jobs, (_, _) => { }, fixture.Config,
-            redLeafReader: reader, attachmentStore: fixture.Attachments, inputQueue: queue, nodes: nodes, remote: remote);
+            redLeafReader: reader, attachmentStore: fixture.Attachments, inputQueue: queue, nodes: nodes, remote: remote,
+            placementAuthority: new(new(nodes, null, null, null), null, (_, _) => { }));
 
         var denied = await Call("POST", "/ai-session/sessions", Start(false), key: "start", signed: false);
         Assert.Equal(401, denied.Status);
@@ -99,6 +124,24 @@ public sealed class RemoteSessionEndpointsTests
         Assert.Equal("first", receipt.Body.GetProperty("messageUid").GetString());
         Assert.Equal(404, (await Call("GET", "/ai-session/sessions/{id}/input-queue/{itemId}", null, id, itemId,
             owner: "someone-else")).Status);
+
+        nodes.AttachRemoteHosts(_ => nodes.LocalHost);
+        nodes.LinkUp(nodeId, new NodeLinkState("typed-link", NodeTestKit.Now, NodeTestKit.Now, null, null, 1,
+            [LinkFeatures.RuntimeV1, LinkFeatures.ForwardHttpV1], "0.2.0", false, null));
+        nodes.ApplyRuntimes(nodeId, [new HostRuntime("sessions", SessionRuntimeProtocol.Kind, "Session runtime",
+            HostRuntimeManagement.Attach, true, BackendStatus.Running, null, "cpu",
+            [SessionRuntimeProtocol.Kind, SessionRuntimeProtocol.ManagedStartCapability], [40501], null)]);
+
+        var typedBody = new { placement = new { nodeId }, provider = "codex" };
+        var typed = await Call("POST", "/ai-session/sessions", typedBody, key: "typed-start");
+        Assert.Equal(201, typed.Status);
+        Assert.Equal(nodeId, typed.Body.GetProperty("nodeId").GetString());
+        Assert.Equal(nodeId, typed.Body.GetProperty("placement").GetProperty("nodeId").GetString());
+        Assert.Equal(2, starts);
+        var typedRetry = await Call("POST", "/ai-session/sessions", typedBody, key: "typed-start");
+        Assert.Equal(201, typedRetry.Status);
+        Assert.Equal(typed.Body.GetProperty("id").GetString(), typedRetry.Body.GetProperty("id").GetString());
+        Assert.Equal(2, starts);
 
         object Start(bool validateOnly) => new
         {

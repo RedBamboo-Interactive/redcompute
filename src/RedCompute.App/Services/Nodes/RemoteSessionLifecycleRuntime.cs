@@ -1,9 +1,11 @@
 using System.Globalization;
 using System.IO;
 using System.Text.Json;
+using RedCompute.App.Services.Placement;
 using RedCompute.App.Services.SessionBindings;
 using RedCompute.Core.Jobs;
 using RedCompute.Core.Sessions;
+using RedCompute.Core.Storage;
 using RedCompute.NodeLink;
 using RedCompute.PluginSdk;
 using RedCompute.PluginSdk.Hosting;
@@ -20,16 +22,26 @@ internal sealed record RemoteSessionLifecycleRequest(string Revision, string Pro
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     bool MovePreview = false,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
-    bool MoveCatalogue = false);
+    bool MoveCatalogue = false,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    RemoteSessionLaunchTarget? LaunchTarget = null);
 
 internal sealed record RemoteSessionStartFence(string ProviderId, string AccessLevel, string MaxAccessLevel);
 
 internal sealed record RemoteSessionLifecycleThread(string RuntimeSessionId, string NativeThreadId, string ProviderInstanceId,
-    string Revision, string? Model = null, string? Effort = null, DateTimeOffset? StartedAt = null, long NativeHistoryThrough = 0);
+    string Revision, string? Model = null, string? Effort = null, DateTimeOffset? StartedAt = null, long NativeHistoryThrough = 0,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    RemoteSessionLaunchTarget? LaunchTarget = null);
 internal sealed record RemoteSessionRuntimeBinding(SessionRuntimeScope Scope, RemoteSessionLifecycleThread Thread);
 
 internal sealed record RemoteSessionRuntimeWorkspace(string OwnerId, string Reference, string Revision,
     string ProjectPath, string ProviderInstanceId, ISessionProvider Provider, SessionAccessState Access, Guid? RepositoryId = null);
+
+internal interface IRemoteSessionWorkspacePreparer
+{
+    bool IsReady(SessionRuntimeScope scope, WorkspacePlacement workspace, string? currentPath);
+    Task<string?> PrepareAsync(SessionRuntimeScope scope, WorkspacePlacement workspace, CancellationToken ct);
+}
 
 internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueStore queue,
     Func<RemoteSessionRuntimeIdentity?> currentPairing,
@@ -37,7 +49,8 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
     TimeProvider time, Action<string>? signalInput = null,
     Func<SessionRuntimeScope, RemoteSessionLifecycleRequest, RemoteSessionRuntimeWorkspace?>? configuredWorkspace = null,
     IExecutionHost? host = null,
-    Func<string, CancellationToken, Task<IReadOnlyList<RemoteMoveWorkspace>>>? listMoveWorkspaces = null)
+    Func<string, CancellationToken, Task<IReadOnlyList<RemoteMoveWorkspace>>>? listMoveWorkspaces = null,
+    LeafNodeScratch? scratch = null, IRemoteSessionWorkspacePreparer? workspacePreparer = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
@@ -87,6 +100,10 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
         {
             if (!Authorized(operation, grant))
                 return Error(403, "invalid_runtime_grant");
+
+            if (request.LaunchTarget?.Workspace is { } targetWorkspace
+                && (workspacePreparer is null || inspectPlacement && !workspacePreparer.IsReady(grant.Scope, targetWorkspace, null)))
+                return Error(422, "workspace_unavailable");
 
             var isRead = operation is SessionRuntimeOperation.Inspect or SessionRuntimeOperation.ReadEvents
                 or SessionRuntimeOperation.AcknowledgeEvents;
@@ -155,10 +172,13 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
 
         var thread = binding.Thread;
         var request = new RemoteSessionLifecycleRequest(thread.Revision, thread.ProviderInstanceId,
-            RuntimeSessionId: thread.RuntimeSessionId, NativeThreadId: thread.NativeThreadId);
+            RuntimeSessionId: thread.RuntimeSessionId, NativeThreadId: thread.NativeThreadId, LaunchTarget: thread.LaunchTarget);
         var workspace = configuredWorkspace(binding.Scope, request);
         if (workspace is not null && workspace.Provider.GetSessionInfo(runtimeId) is { } info && Matches(info, runtimeId, workspace)
-            && info.ProviderSessionId == thread.NativeThreadId)
+            && info.ProviderSessionId == thread.NativeThreadId
+            && (info.Status != SessionStatus.Stopped || ScratchAvailable(binding.Scope))
+            && (thread.LaunchTarget?.Workspace is not { } target
+                || workspacePreparer?.IsReady(binding.Scope, target, info.ProjectPath) == true))
             return (workspace.Provider, info);
         return (null, null);
     }
@@ -173,6 +193,23 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
         var scope = grant.Scope;
         var binding = JsonSerializer.Serialize(new { scope.NodeId, scope.RuntimeId, scope.LogicalSessionId, scope.Generation }, Json);
         var runtimeId = NativeSessionBindingPreparer.NewRuntimeId(binding, grant.RequestId);
+        string? scratchDirectory;
+        try { scratchDirectory = scratch?.Prepare(scope.NodeId, scope.RuntimeId, scope.LogicalSessionId, scope.Generation); }
+        catch (Exception error) when (ScratchUnavailable(error)) { return Error(503, "node_scratch_unavailable"); }
+
+        if (request.LaunchTarget is { Repository: null, Workspace: null })
+        {
+            if (scratchDirectory is null) return Error(503, "node_scratch_unavailable");
+            workspace = workspace with { ProjectPath = scratchDirectory };
+        }
+        if (request.LaunchTarget?.Workspace is { } targetWorkspace)
+        {
+            var projected = await workspacePreparer!.PrepareAsync(scope, targetWorkspace, CancellationToken.None);
+            if (!SessionScratch.TryResolveDirectory(_host, projected, out var directory))
+                return Error(503, "workspace_unavailable");
+            workspace = workspace with { ProjectPath = directory! };
+        }
+
         var provider = workspace.Provider;
         var session = provider.GetSessionInfo(runtimeId);
         if (session is null)
@@ -180,7 +217,8 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
             using var launch = SessionHandoffScope.Push(new(runtimeId, runtimeId, null));
             using var access = SessionAccessScope.Push(workspace.Access);
             session = await provider.StartSessionAsync(workspace.ProjectPath, request.Model, scope.OwnerId, null, null,
-                request.Effort, null, null, null, null, workspace.ProviderInstanceId, workspace.RepositoryId, Provenance(grant));
+                request.Effort, null, null, null, null, workspace.ProviderInstanceId, workspace.RepositoryId, Provenance(grant),
+                scratchDirectory);
         }
         if (session is null || session.Status == SessionStatus.Starting)
             return Error(503, "remote_start_pending");
@@ -188,7 +226,8 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
             return Error(409, "remote_session_not_resumable");
         return Matches(session, runtimeId, workspace) && session.ProviderSessionId is { Length: > 0 } nativeId
             ? Reply(201, new RemoteSessionLifecycleThread(runtimeId, nativeId, request.ProviderInstanceId, request.Revision,
-                session.Model, session.Effort, session.StartedAt == default ? null : session.StartedAt))
+                session.Model, session.Effort, session.StartedAt == default ? null : session.StartedAt,
+                LaunchTarget: request.LaunchTarget))
             : Error(409, "runtime_identity_mismatch");
     }
 
@@ -215,7 +254,13 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
         }
 
         if (session.Status == SessionStatus.Stopped && SessionStopReasons.IsAutoResumable(session.StopReason))
+        {
+            if (!ScratchAvailable(grant.Scope)) return Error(503, "node_scratch_unavailable");
+            if (request.LaunchTarget?.Workspace is { } targetWorkspace
+                && await workspacePreparer!.PrepareAsync(grant.Scope, targetWorkspace, CancellationToken.None) != workspace.ProjectPath)
+                return Error(503, "workspace_unavailable");
             session = await provider.ResumeSessionAsync(thread.RuntimeSessionId, Provenance(grant));
+        }
         if (session is null || session.Status == SessionStatus.Starting)
             return Error(503, "remote_resume_pending");
         if (session.Status is not (SessionStatus.Idle or SessionStatus.Active))
@@ -224,6 +269,19 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
             ? Reply(200, thread)
             : Error(409, "runtime_identity_mismatch");
     }
+
+    private bool ScratchAvailable(SessionRuntimeScope scope)
+    {
+        try
+        {
+            scratch?.ReadActive(scope.NodeId, scope.RuntimeId, scope.LogicalSessionId, scope.Generation);
+            return true;
+        }
+        catch (Exception error) when (ScratchUnavailable(error)) { return false; }
+    }
+
+    private static bool ScratchUnavailable(Exception error) =>
+        error is IOException or UnauthorizedAccessException or ArgumentException or JsonException;
 
     private static bool Matches(UnifiedSessionInfo session, string runtimeId, RemoteSessionRuntimeWorkspace workspace) =>
         session.Id == runtimeId && session.Provider == workspace.Provider.ProviderId && session.UserId == workspace.OwnerId
@@ -246,7 +304,8 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
         var started = await queue.ReadRemoteLifecycleStartAsync(scope, ct);
         var thread = started is null ? null : JsonSerializer.Deserialize<RemoteSessionLifecycleThread>(started.Body, Json);
         return thread is not null && thread.RuntimeSessionId == request.RuntimeSessionId && thread.NativeThreadId == request.NativeThreadId
-            && thread.ProviderInstanceId == request.ProviderInstanceId && thread.Revision == request.Revision ? thread : null;
+            && thread.ProviderInstanceId == request.ProviderInstanceId && thread.Revision == request.Revision
+            && thread.LaunchTarget == request.LaunchTarget ? thread : null;
     }
 
     private async Task<RemoteLifecycleReceipt> ApplyTurnCommandAsync(SessionRuntimeGrant grant, RemoteSessionLifecycleRequest request,

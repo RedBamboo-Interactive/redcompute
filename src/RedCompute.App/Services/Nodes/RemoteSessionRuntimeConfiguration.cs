@@ -15,7 +15,7 @@ namespace RedCompute.App.Services.Nodes;
 internal sealed record RemoteMoveWorkspace(string Workspace, string Revision, string ProviderId, string ProviderInstanceId,
     string AccessLevel, string MaxAccessLevel);
 
-internal sealed class RemoteSessionRuntimeConfiguration
+internal sealed partial class RemoteSessionRuntimeConfiguration
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly IExecutionHost _host;
@@ -26,7 +26,11 @@ internal sealed class RemoteSessionRuntimeConfiguration
         IExecutionHost? host = null)
     {
         if (!ForwardOpen.IsRuntimeId(config.RuntimeId) || config.Port is < 1 or > 65535
-            || !Path.IsPathFullyQualified(config.PairingStatePath) || config.Workspaces is not { Count: > 0 }
+            || !Path.IsPathFullyQualified(config.PairingStatePath)
+            || config.Workspaces is null || config.ManagedProviderInstances is null || config.ManagedRepositoryRoots is null
+            || config.Workspaces.Count == 0 && config.ManagedProviderInstances.Count == 0
+            || config.ManagedProviderInstances.Any(instance => !ControllerRemoteSessions.Identifier(instance))
+            || config.ManagedRepositoryRoots.Any(root => !Path.IsPathFullyQualified(root))
             || config.Workspaces.Any(workspace => string.IsNullOrWhiteSpace(workspace.Reference)
                 || string.IsNullOrWhiteSpace(workspace.OwnerId) || !Path.IsPathFullyQualified(workspace.ProjectPath)
                 || string.IsNullOrWhiteSpace(workspace.ProviderInstanceId) || !SessionAccessLevels.IsKnown(workspace.AccessLevel))
@@ -58,12 +62,15 @@ internal sealed class RemoteSessionRuntimeConfiguration
         }
     }
 
-    internal bool IsReady() => CurrentPairing() is not null && _config.Workspaces.Any(workspace =>
-        _host.Files.DirectoryExists(_host.Path(workspace.ProjectPath)) && _getProvider(workspace.ProviderInstanceId) is { } provider
-            && NativeSessionBindingPreparer.Supports(provider));
+    internal bool IsReady() => CurrentPairing() is not null && (
+        _config.Workspaces.Any(workspace => _host.Files.DirectoryExists(_host.Path(workspace.ProjectPath))
+            && _getProvider(workspace.ProviderInstanceId) is { } provider && NativeSessionBindingPreparer.Supports(provider))
+        || _config.ManagedProviderInstances.Any(instance => _getProvider(instance) is { } provider
+            && NativeSessionBindingPreparer.Supports(provider)));
 
     internal RemoteSessionRuntimeWorkspace? ResolveConfigured(SessionRuntimeScope scope, RemoteSessionLifecycleRequest request)
     {
+        if (request.LaunchTarget is not null) return ResolveManaged(scope, request);
         var workspace = _config.Workspaces.FirstOrDefault(candidate => candidate.OwnerId == scope.OwnerId
             && candidate.Reference == scope.AccessScope && candidate.ProviderInstanceId == request.ProviderInstanceId);
         if (workspace is null || _getProvider(workspace.ProviderInstanceId) is not { } provider
@@ -81,6 +88,7 @@ internal sealed class RemoteSessionRuntimeConfiguration
         if (workspace is null) return null;
         try
         {
+            if (request.LaunchTarget is not null) return await ResolveManagedAsync(scope, request, ct);
             var head = request.MovePreview ? await HostGit.ReadCleanHeadAsync(_host, workspace.ProjectPath, ct)
                 : (await HostGit.RunAsync(_host, workspace.ProjectPath, ["rev-parse", "--verify", "HEAD"], ct))?.SingleOrDefault();
             if (!string.Equals(head, request.Revision, StringComparison.OrdinalIgnoreCase))

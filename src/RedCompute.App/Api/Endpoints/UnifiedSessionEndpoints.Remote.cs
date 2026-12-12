@@ -8,6 +8,10 @@ using RedBamboo.AppHost.Auth;
 using RedBamboo.AppHost.Streams;
 using RedCompute.App.Services;
 using RedCompute.App.Services.Nodes;
+using RedCompute.App.Services.Placement;
+using RedCompute.Core.Providers;
+using RedCompute.NodeLink;
+using RedCompute.PluginSdk.Hosting;
 using RedCompute.Core.Jobs;
 using RedCompute.Core.Sessions;
 using RedCompute.PluginSdk;
@@ -20,12 +24,13 @@ public static partial class UnifiedSessionEndpoints
         RedLeafStreamClient streams, IJobTracker jobs, SessionInputQueueService queue)
     {
         internal async Task<IResult> StartAsync(HttpContext ctx, JsonElement body,
-            Func<RemoteSessionPlacementPreview, JobProvenance, CancellationToken, Task> authorize)
+            Func<RemoteSessionPlacementPreview, JobProvenance, CancellationToken, Task> authorize,
+            RemoteSessionStartOptions? resolved = null)
         {
             var ct = ctx.RequestAborted;
             try
             {
-                var request = RemoteSessionStartRequest.Parse(body, RequestKey(ctx));
+                var request = resolved ?? RemoteSessionStartRequest.Parse(body, RequestKey(ctx));
                 var provenance = await AuthorizedProvenanceAsync(ctx, "/ai-session/sessions");
                 if (request.ValidateOnly)
                 {
@@ -37,7 +42,7 @@ public static partial class UnifiedSessionEndpoints
                 var started = await controller.StartAsync(ctx.User, request.IdempotencyKey, request.Placement, ct,
                     preview => authorize(preview, provenance, ct));
                 var logicalId = started.Scope.LogicalSessionId;
-                var placement = new
+                var placement = (object?)request.RequestedPlacement?.ToJson() ?? new
                 {
                     nodeId = started.Scope.NodeId,
                     sessionRuntime = new
@@ -70,6 +75,7 @@ public static partial class UnifiedSessionEndpoints
                     Provider = started.Placement.ProviderId,
                     ProviderEntity = started.Placement.ProviderInstanceId,
                     ProviderSessionId = started.Thread.NativeThreadId,
+                    RepositoryId = started.Placement.LaunchTarget?.Repository?.RepositoryId,
                     ProjectName = started.Placement.Workspace,
                     ProjectPath = "",
                     NodeId = started.Scope.NodeId,
@@ -90,6 +96,7 @@ public static partial class UnifiedSessionEndpoints
                     {
                         provider = info.Provider, active_provider = info.Provider, provider_entity = info.ProviderEntity,
                         session_id = info.Id, project_name = info.ProjectName, project_path = info.ProjectPath,
+                        repository = info.RepositoryId,
                         node_id = info.NodeId, placement, job_id = info.JobId, status = info.Status.ToString(),
                         started_at = info.StartedAt.ToString("O"), external_session_id = info.ProviderSessionId,
                         model = info.Model, effort = info.Effort,
@@ -100,6 +107,70 @@ public static partial class UnifiedSessionEndpoints
                 return Results.Json(info, statusCode: StatusCodes.Status201Created);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested && IsExpected(ex)) { return Failure(ex); }
+        }
+
+        internal async Task<IResult> StartPlacedAsync(HttpContext ctx, JsonElement body, PlacementRequest placement,
+            string nodeId, NodeRegistry nodes, PlacementAuthority authority, QualityResolution quality,
+            Func<RemoteSessionPlacementPreview, JobProvenance, CancellationToken, Task> authorize)
+        {
+            var ct = ctx.RequestAborted;
+            try
+            {
+                await AuthorizedProvenanceAsync(ctx, "/ai-session/sessions");
+                if (nodes.Find(nodeId)?.OwnerUserId != NodeAccess.Subject(ctx.User))
+                    return Error(404, "node_not_found", "No owned node matches the requested session placement.");
+
+                ValidatePlacedBody(body);
+                var key = RequestKey(ctx) ?? Guid.NewGuid().ToString("N");
+                if (!ControllerRemoteSessions.Identifier(key))
+                    return Error(422, "invalid_remote_request_key", "Use a valid X-Idempotency-Key.");
+                var runtimes = nodes.RuntimesOf(nodeId)
+                    .Where(runtime => runtime is { Kind: SessionRuntimeProtocol.Kind, Managed: HostRuntimeManagement.Attach,
+                              Enabled: true, Status: BackendStatus.Running, Ports.Count: 1 }
+                        && runtime.Capabilities.Contains(SessionRuntimeProtocol.ManagedStartCapability, StringComparer.Ordinal))
+                    .OrderBy(runtime => runtime.Id, StringComparer.Ordinal).ToArray();
+                if (runtimes.Length == 0)
+                    return Error(422, "provider_unavailable_on_node", "This node has no ready managed AI session runtime.");
+
+                var target = await authority.ResolveRemoteSessionTargetAsync(placement, nodeId, ct);
+                if (!target.Ok) return target.Error!.ToResult();
+                var launch = target.Value!;
+                var instance = quality.ProviderName ?? "codex";
+                var provider = quality.BackendName ?? instance;
+                var validate = body.TryGetProperty("validateOnly", out var dryRun) && dryRun.ValueKind == JsonValueKind.True;
+                ControllerRemoteSessionException? unavailable = null;
+                foreach (var runtime in runtimes)
+                {
+                    var candidate = new RemoteSessionPlacement(nodeId, runtime.Id, launch.Reference,
+                        RemoteSessionRuntimeConfiguration.RemoteSessionLaunchTargetRevision,
+                        provider, instance, quality.Model, quality.Effort, launch);
+                    try { await controller.ValidateAsync(ctx.User, key, candidate, ct); }
+                    catch (ControllerRemoteSessionException error) when (error.Code is "runtime_provider_unavailable" or "remote_placement_mismatch")
+                    {
+                        unavailable = error;
+                        continue;
+                    }
+                    return await StartAsync(ctx, body, authorize, new(candidate, key, validate, placement with { NodeId = nodeId }));
+                }
+                throw unavailable ?? new ControllerRemoteSessionException(422, "provider_unavailable_on_node");
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested && IsExpected(ex)) { return Failure(ex); }
+        }
+
+        private static void ValidatePlacedBody(JsonElement body)
+        {
+            foreach (var option in new[] { "confidential", "unattended", "deliveredAsOneMessage", "keepResident" })
+                if (body.TryGetProperty(option, out var value) && value.ValueKind is not (JsonValueKind.Null or JsonValueKind.False))
+                    throw new ControllerRemoteSessionException(422, "remote_session_option_unsupported");
+            if (body.TryGetProperty("developerInstructions", out var instructions) && instructions.ValueKind != JsonValueKind.Null
+                || body.TryGetProperty("executionProfile", out var profile) && profile.ValueKind != JsonValueKind.Null
+                   && (profile.ValueKind != JsonValueKind.String || profile.GetString() != SessionExecutionProfile.Default)
+                || body.TryGetProperty("accessLevel", out var access) && access.ValueKind != JsonValueKind.Null
+                   && (access.ValueKind != JsonValueKind.String || access.GetString() != SessionAccessLevels.Ask)
+                || body.TryGetProperty("maxAccessLevel", out var cap) && cap.ValueKind != JsonValueKind.Null
+                   && (cap.ValueKind != JsonValueKind.String || cap.GetString() != SessionAccessLevels.Ask)
+                || body.TryGetProperty("validateOnly", out var validate) && validate.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                throw new ControllerRemoteSessionException(422, "remote_session_option_unsupported");
         }
 
         internal async Task<IResult> ResumeAsync(HttpContext ctx, string id)

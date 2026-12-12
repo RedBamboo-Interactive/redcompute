@@ -226,6 +226,64 @@ public static class NodeEndpoints
             })
             .WithResponse(SchemaOf<NodeView>());
 
+        endpoints.MapGet("/nodes/{id}/scratch-location",
+            "Read the effective session scratch root on this paired node over its encrypted link. The node owner only.",
+            (string id, HttpContext context) => ScratchLocationAsync(id, context, update: false));
+        endpoints.MapPut("/nodes/{id}/scratch-location",
+            "Set the local session scratch folder for future allocations on this paired node. Existing sessions retain their allocated folder. The node owner must be present.",
+            (string id, HttpContext context) => ScratchLocationAsync(id, context, update: true))
+            .WithParam("root", "string", description: "Absolute local folder on the selected node.", required: true, location: ParamLocation.Body);
+
+        async Task<IResult> ScratchLocationAsync(string id, HttpContext context, bool update)
+        {
+            var owner = NodeAccess.Subject(context.User);
+            if (owner is null || nodes.Find(id) is not { Kind: NodeKind.Remote } node
+                || !string.Equals(owner, node.OwnerUserId, StringComparison.OrdinalIgnoreCase))
+                return Error(StatusCodes.Status404NotFound, "node_not_found", "No owned remote node matches this request.");
+
+            if (update && !ComputeResourceAccess.IsPersonPresent(context))
+                return Error(StatusCodes.Status403Forbidden, "node_owner_required", "Sign in as the node owner to set its scratch folder.");
+
+            if (hub is null || hub.Server.IsRevoked(node.Id) || nodes.Placement(node) is { Eligible: false }
+                || hub.Server.FindSession(node.Id) is not { IsAttached: true, ControllerKeyId: not null } link)
+                return Error(StatusCodes.Status409Conflict, "node_unavailable", "The node needs an active encrypted connection.");
+
+            if (!link.HasFeature(NodeScratchProtocol.Feature))
+                return Error(StatusCodes.Status422UnprocessableEntity, "feature_not_supported", "Update Leaf Node to manage its scratch folder.");
+
+            JsonObject? payload = null;
+            if (update)
+            {
+                var body = await BodyAsync(context);
+                if (body?["root"] is not JsonValue text || !text.TryGetValue<string>(out var root)
+                    || string.IsNullOrWhiteSpace(root) || root.Length > 1024 || root.Any(char.IsControl))
+                    return Error(StatusCodes.Status400BadRequest, "invalid_scratch_location", "Enter an absolute folder on the node.");
+                payload = new JsonObject { ["root"] = root };
+            }
+
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+            deadline.CancelAfter(TimeSpan.FromSeconds(10));
+            try
+            {
+                var answer = await link.CallAsync(update ? NodeScratchProtocol.Set : NodeScratchProtocol.Read, payload, deadline.Token);
+                if (answer.ValueKind != JsonValueKind.Object || !answer.TryGetProperty("root", out var location)
+                    || location.ValueKind != JsonValueKind.String || location.GetString() is not { Length: > 0 and <= 1024 } folder
+                    || folder.Any(char.IsControl))
+                    return Error(StatusCodes.Status502BadGateway, "invalid_node_reply", "The node did not return a scratch folder.");
+                return Results.Json(new { root = folder });
+            }
+            catch (LinkRpcException error)
+            {
+                var status = error.Code == LinkErrorCodes.InvalidParams ? StatusCodes.Status400BadRequest : StatusCodes.Status409Conflict;
+                return Error(status, error.Code, error.Message);
+            }
+            catch (Exception error) when (!context.RequestAborted.IsCancellationRequested
+                && error is LinkClosedException or OperationCanceledException)
+            {
+                return Error(StatusCodes.Status503ServiceUnavailable, "node_unavailable", "The node did not confirm the scratch folder.");
+            }
+        }
+
         if (history is not null)
         {
             endpoints.MapGet("/nodes/{id}/history",

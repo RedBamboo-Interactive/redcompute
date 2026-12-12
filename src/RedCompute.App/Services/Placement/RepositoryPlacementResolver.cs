@@ -48,18 +48,9 @@ public sealed class RepositoryPlacementResolver
     public async Task<Resolution<RepositoryResolution>> ResolveAsync(RepositoryPlacement placement, string nodeId,
         bool legacyNode, IExecutionHost host, CancellationToken ct = default)
     {
-        var repository = await GetEntityAsync(placement.RepositoryId, ct);
-        if (repository.Error is not null) return new(null, repository.Error);
-        if (repository.Entity is not { } entity)
-            return Fail(404, "repository_not_found", "Repository entity not found");
-        if (!string.Equals(entity.Type, "repository", StringComparison.OrdinalIgnoreCase))
-            return Fail(422, "validation_failed", "placement.repository.repositoryId must reference a Repository entity");
-        if (!string.Equals(entity.Text("status"), "active", StringComparison.OrdinalIgnoreCase))
-            return Fail(409, "repository_inactive", "Repository entity is not active");
-
-        var checkout = await CheckoutAsync(placement, entity, nodeId, legacyNode, ct);
-        if (checkout.Error is not null) return new(null, checkout.Error);
-        var (checkoutId, checkoutPath) = checkout.Value!;
+        var target = await ResolveCheckoutAsync(placement, nodeId, legacyNode, ct);
+        if (!target.Ok) return new(null, target.Error);
+        var (name, checkoutId, checkoutPath, mainOnly) = target.Value!;
         if (!host.PathRules.IsPathFullyQualified(checkoutPath))
             return Fail(409, "project_path_missing", "The checkout's folder is not an absolute path on this node");
         checkoutPath = Trim(host, host.PathRules.GetFullPath(checkoutPath));
@@ -73,7 +64,7 @@ public sealed class RepositoryPlacementResolver
             if (worktree.Error is not null) return new(null, worktree.Error);
             directory = worktree.Value!;
             if (!PathsEqual(host, directory, checkoutPath)
-                && string.Equals(entity.Text("branch_work")?.Trim(), "main-only", StringComparison.OrdinalIgnoreCase))
+                && mainOnly)
                 return Fail(409, "main_only", "Repository is main-only; sessions must use its checkout");
             if (!host.Files.DirectoryExists(host.Path(directory)))
                 return Fail(409, "worktree_not_found", "The branch's worktree folder is missing (prunable)");
@@ -91,8 +82,30 @@ public sealed class RepositoryPlacementResolver
             directory = inner;
         }
 
-        return Resolution<RepositoryResolution>.Of(new(placement.RepositoryId, entity.Name ?? placement.RepositoryId.ToString("D"),
+        return Resolution<RepositoryResolution>.Of(new(placement.RepositoryId, name,
             checkoutId, checkoutPath, directory, placement.Branch));
+    }
+
+    internal sealed record CheckoutTarget(string Name, Guid? Id, string Path, bool MainOnly);
+
+    /// <summary>Resolves the RedLeaf records without opening a path on the controller's host.</summary>
+    internal async Task<Resolution<CheckoutTarget>> ResolveCheckoutAsync(RepositoryPlacement placement, string nodeId,
+        bool legacyNode, CancellationToken ct)
+    {
+        var repository = await GetEntityAsync(placement.RepositoryId, ct);
+        if (repository.Error is not null) return new(null, repository.Error);
+        if (repository.Entity is not { } entity)
+            return Fail<CheckoutTarget>(404, "repository_not_found", "Repository entity not found");
+        if (!string.Equals(entity.Type, "repository", StringComparison.OrdinalIgnoreCase))
+            return Fail<CheckoutTarget>(422, "validation_failed", "placement.repository.repositoryId must reference a Repository entity");
+        if (!string.Equals(entity.Text("status"), "active", StringComparison.OrdinalIgnoreCase))
+            return Fail<CheckoutTarget>(409, "repository_inactive", "Repository entity is not active");
+
+        var checkout = await CheckoutAsync(placement, entity, nodeId, legacyNode, ct);
+        if (checkout.Error is not null) return new(null, checkout.Error);
+        var (id, path) = checkout.Value!;
+        var mainOnly = string.Equals(entity.Text("branch_work")?.Trim(), "main-only", StringComparison.OrdinalIgnoreCase);
+        return Resolution<CheckoutTarget>.Of(new(entity.Name ?? placement.RepositoryId.ToString("D"), id, path, mainOnly));
     }
 
     /// <summary>
@@ -132,6 +145,8 @@ public sealed class RepositoryPlacementResolver
                     "placement.repository.checkoutId must reference a checkout of that Repository");
             if (!OnThisNode(checkout))
                 return Fail<Tuple<Guid?, string>>(409, "checkout_not_on_node", "The checkout is on another node");
+            if (!legacyNode && string.Equals(checkout.Text("status"), "archived", StringComparison.OrdinalIgnoreCase))
+                return Fail<Tuple<Guid?, string>>(409, "checkout_inactive", "The checkout is archived");
             return checkout.Text("path") is { Length: > 0 } path
                 ? Resolution<Tuple<Guid?, string>>.Of(Tuple.Create<Guid?, string>(checkout.Id, path))
                 : Fail<Tuple<Guid?, string>>(409, "project_path_missing", "The checkout has no folder");

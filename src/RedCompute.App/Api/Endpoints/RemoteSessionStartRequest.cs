@@ -1,11 +1,13 @@
 using System.Text.Json;
 using RedCompute.App.Services.Nodes;
+using RedCompute.App.Services.Placement;
 using RedCompute.PluginSdk;
 using RedCompute.NodeLink.Forward;
 
 namespace RedCompute.App.Api.Endpoints;
 
-internal sealed record RemoteSessionStartOptions(RemoteSessionPlacement Placement, string IdempotencyKey, bool ValidateOnly);
+internal sealed record RemoteSessionStartOptions(RemoteSessionPlacement Placement, string IdempotencyKey, bool ValidateOnly,
+    PlacementRequest? RequestedPlacement = null);
 
 internal static class RemoteSessionStartRequest
 {

@@ -36,6 +36,7 @@ public static class RedComputeHost
     private static CancellationTokenSource? _relayCts;
     private static RelayServer? _relayServer;
     private static KernelPlacementClient? _kernelPlacement;
+    private static NodeScratchWriteResolver? _nodeScratchWriteResolver;
 
     public static SqliteLogPersistence LogPersistence { get; } = new();
     public static LogService LogService { get; } = new(new LogServiceOptions
@@ -211,6 +212,11 @@ public static class RedComputeHost
     {
         var config = ConfigManager.Config;
         _kernelPlacement = new KernelPlacementClient(config.RedLeafUrl, BadgeSigning.Shared);
+        var nodeRuntime = config.RemoteSessionRuntime;
+        _nodeScratchWriteResolver = nodeRuntime is { PairingStatePath.Length: > 0 } && Path.IsPathFullyQualified(nodeRuntime.PairingStatePath)
+            ? new NodeScratchWriteResolver(new LeafNodeScratch(Path.GetDirectoryName(nodeRuntime.PairingStatePath)!),
+                nodeRuntime.RuntimeId, _kernelPlacement)
+            : null;
 
         var extraServices = new object?[]
         {
@@ -222,6 +228,7 @@ public static class RedComputeHost
             (Action<string, Guid?>)((msg, jobId) => Log(msg, jobId)),
             (IExecutionHost)Nodes.LocalHost,
             (INodeRegistry)Nodes,
+            _nodeScratchWriteResolver,
             _kernelPlacement,
         };
         _providerServices = extraServices;
@@ -330,6 +337,7 @@ public static class RedComputeHost
                 (Action<string, Guid?>)((message, jobId) => Log(message, jobId)),
                 (IExecutionHost)Nodes.LocalHost,
                 (INodeRegistry)Nodes,
+                _nodeScratchWriteResolver,
                 _kernelPlacement,
             };
             foreach (var (capabilitySlug, providerName) in changed.Distinct())

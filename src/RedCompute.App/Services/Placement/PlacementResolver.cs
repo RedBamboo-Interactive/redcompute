@@ -213,6 +213,26 @@ public sealed class PlacementResolver
             : null;
     }
 
+    /// <summary>Resolves the typed launch target without opening remote paths or allocating controller scratch.</summary>
+    internal async Task<Resolution<RemoteSessionLaunchTarget>> ResolveRemoteSessionTargetAsync(
+        PlacementRequest placement, string nodeId, CancellationToken ct)
+    {
+        if (placement.References is { Count: > 0 } || placement.Repository?.SubPath is not null)
+            return Resolution<RemoteSessionLaunchTarget>.Fail(422, "remote_placement_not_supported",
+                "Remote sessions currently take one workspace or repository checkout.");
+        RemoteRepositoryTarget? target = null;
+        if (placement.Repository is { } repository)
+        {
+            if (_repositories is null) return Unavailable<RemoteSessionLaunchTarget>("repository");
+            var checkout = await _repositories.ResolveCheckoutAsync(repository, nodeId, legacyNode: false, ct);
+            if (!checkout.Ok) return new(null, checkout.Error);
+            if (checkout.Value!.Id is not { } checkoutId)
+                return Resolution<RemoteSessionLaunchTarget>.Fail(409, "checkout_not_on_node", "The repository has no checkout on this node.");
+            target = new(repository.RepositoryId, checkoutId, checkout.Value.Path, repository.Branch, checkout.Value.MainOnly);
+        }
+        return Resolution<RemoteSessionLaunchTarget>.Of(new(placement.Workspace, target));
+    }
+
     private static Resolution<T> Unavailable<T>(string member) where T : class => Resolution<T>.Fail(
         StatusCodes.Status503ServiceUnavailable, "placement_resolution_unavailable",
         $"Placement resolution is unavailable: this RedCompute has no {member} resolver (no RedLeaf URL)");

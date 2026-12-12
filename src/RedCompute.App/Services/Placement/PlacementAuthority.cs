@@ -46,6 +46,10 @@ public sealed class PlacementAuthority
     /// <summary>True while placement decides where a start runs.</summary>
     public bool Active => _active;
 
+    internal Task<Resolution<RedCompute.App.Services.Nodes.RemoteSessionLaunchTarget>> ResolveRemoteSessionTargetAsync(
+        PlacementRequest placement, string nodeId, CancellationToken ct)
+        => _resolver.ResolveRemoteSessionTargetAsync(placement, nodeId, ct);
+
     /// <summary>The features <c>GET /ping</c> lists for this authority.</summary>
     public IReadOnlyList<string> Features => _active ? [Feature] : [];
 

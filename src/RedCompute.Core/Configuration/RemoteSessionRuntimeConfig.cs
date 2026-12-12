@@ -6,7 +6,10 @@ public sealed class RemoteSessionRuntimeConfig
     public int Port { get; set; }
     public string RuntimeId { get; set; } = "";
     public string PairingStatePath { get; set; } = "";
+    public string? WorkspaceControlPipe { get; set; }
     public List<RemoteSessionWorkspaceConfig> Workspaces { get; set; } = [];
+    public List<string> ManagedProviderInstances { get; set; } = [];
+    public List<string> ManagedRepositoryRoots { get; set; } = [];
 }
 
 public sealed record RemoteSessionWorkspaceConfig(string Reference, string OwnerId, string ProjectPath,

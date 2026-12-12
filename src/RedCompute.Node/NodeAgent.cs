@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
+using RedCompute.Core.Storage;
 using RedCompute.Node.Assets;
 using RedCompute.Node.Credentials;
 using RedCompute.Node.Link;
@@ -316,7 +317,7 @@ public sealed class NodeAgent : IAsyncDisposable
 
         var dial = _env.Dial?.Invoke(pairing, OpenKey) ?? new NodeDialer(pairing, OpenKey, _env.Time).DialAsync;
         var handler = new NodeLinkHandler(pairing.NodeId, _reporter, _env.Audit, _env.Log, () => pairing.CredentialStore,
-            (session, clis) => PushAsync(session, new JsonObject { ["clis"] = clis }), _runtimes, _forward, _assets);
+            (session, clis) => PushAsync(session, new JsonObject { ["clis"] = clis }), _runtimes, _forward, _assets, new LeafNodeScratch(_env.Paths.Data));
         var client = new LinkClient(new LinkClientOptions
         {
             NodeId = pairing.NodeId,

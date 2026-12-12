@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using RedCompute.Core.Storage;
 using RedCompute.Node.Assets;
 using RedCompute.Node.Reports;
 using RedCompute.Node.Runtimes;
@@ -17,11 +18,12 @@ namespace RedCompute.Node.Link;
 /// (S8, only while the owner allowed this Leaf's files here), a <c>blob</c> channel reads, writes or deletes one file of
 /// the pairing's private store under a signed grant (<see cref="AssetStoreHost"/>). Everything else is refused with <c>method_not_allowed</c> or
 /// <c>class_not_supported</c>. Every request and channel, answered or refused, gets a line in the local audit log.
-/// There is no general file, process-by-argv, shell or raw-port primitive to reach, and no path comes from the server.
+/// There is no general file, process-by-argv, shell or raw-port primitive to reach.
+/// The scratch settings operation accepts one local folder on the pinned link and never moves existing allocations.
 /// </summary>
 public sealed class NodeLinkHandler(string nodeId, NodeReporter reporter, AuditLog audit, NodeLog log,
     Func<string?> credentialStore, Func<LinkSession, JsonArray, Task>? cliChanged = null, RuntimeManager? runtimes = null,
-    ForwardHost? forward = null, AssetStoreHost? assets = null) : LinkHandler
+    ForwardHost? forward = null, AssetStoreHost? assets = null, LeafNodeScratch? scratch = null) : LinkHandler
 {
     public const string Describe = "node.describe";
     public const string Hardware = "node.hardware";
@@ -92,6 +94,9 @@ public sealed class NodeLinkHandler(string nodeId, NodeReporter reporter, AuditL
                 EchoOpen when session.HasFeature(LinkFeatures.DiagEcho) => EchoOpenAnswer(parameters),
                 _ when runtimes is not null && RuntimeRpc.Handles(method) && session.HasFeature(LinkFeatures.RuntimeV1)
                     => await RuntimeRpc.AnswerAsync(runtimes, method, parameters, ct),
+                NodeScratchProtocol.Read or NodeScratchProtocol.Set when scratch is not null
+                    && session.HasFeature(NodeScratchProtocol.Feature) && session.PeerStaticKey is not null
+                    => ScratchLocation(scratch, method, parameters),
                 _ => null,
             };
         }
@@ -143,6 +148,27 @@ public sealed class NodeLinkHandler(string nodeId, NodeReporter reporter, AuditL
         }
         audit.Record("local", "kill-all", "done", $"{killed} channel(s)");
         return killed;
+    }
+
+    private static JsonNode ScratchLocation(LeafNodeScratch current, string method, JsonElement parameters)
+    {
+        try
+        {
+            if (method == NodeScratchProtocol.Read)
+                return new JsonObject { ["root"] = current.Root };
+            if (parameters.ValueKind != JsonValueKind.Object || !parameters.TryGetProperty("root", out var value)
+                || value.ValueKind != JsonValueKind.String)
+                throw new LinkRpcException(LinkErrorCodes.InvalidParams, "A local scratch folder is required.");
+            return new JsonObject { ["root"] = current.SetRoot(value.GetString()!) };
+        }
+        catch (ArgumentException)
+        {
+            throw new LinkRpcException(LinkErrorCodes.InvalidParams, "Choose an absolute folder inside a local volume.");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            throw new LinkRpcException("node_scratch_unavailable", "The node could not use that scratch folder.");
+        }
     }
 
     private async Task<JsonNode> CliAsync(LinkSession session, JsonElement parameters, CancellationToken ct)

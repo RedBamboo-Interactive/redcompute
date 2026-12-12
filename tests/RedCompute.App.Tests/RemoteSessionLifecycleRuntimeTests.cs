@@ -7,10 +7,13 @@ using System.Text.Json;
 using RedBamboo.AppHost.WebSockets;
 using RedCompute.App.Services;
 using RedCompute.App.Services.SessionBindings;
+using RedCompute.App.Services.Placement;
 using RedCompute.Core.Providers;
 using RedCompute.App.Services.Nodes;
 using RedCompute.Core.Configuration;
+using RedCompute.Core.Jobs;
 using RedCompute.Core.Sessions;
+using RedCompute.Core.Storage;
 using RedCompute.Node;
 using RedCompute.NodeLink;
 using RedCompute.NodeLink.Noise;
@@ -26,6 +29,65 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     [Fact]
+    public async Task A_workspace_free_typed_start_runs_in_its_node_scratch_and_reuses_it_after_reopen()
+    {
+        Directory.CreateDirectory(_root);
+        using var controller = NoiseKeyPair.Generate();
+        var provider = DispatchProxy.Create<IFixtureProvider, Provider>();
+        var probe = (Provider)(object)provider;
+        var target = new RemoteSessionLaunchTarget(null, null);
+        var revision = RemoteSessionRuntimeConfiguration.RemoteSessionLaunchTargetRevision;
+        var scope = new SessionRuntimeScope("node", "sessions", "scratch-only", 0, "owner", target.Reference);
+        var scratch = new LeafNodeScratch(_root);
+        var root = scratch.SetRoot(Path.Combine(_root, "node-scratch"));
+        var options = new RemoteSessionRuntimeConfig
+        {
+            Port = 40501,
+            RuntimeId = "sessions",
+            PairingStatePath = Path.Combine(_root, "node.json"),
+            ManagedProviderInstances = ["probe"],
+        };
+        var configuration = new RemoteSessionRuntimeConfiguration(options, instance => instance == "probe" ? provider : null);
+        var runtime = Open();
+        var start = new RemoteSessionLifecycleRequest(revision, "probe", LaunchTarget: target);
+        var preview = await runtime.ApplyAsync(SessionRuntimeOperation.Inspect, Grant(SessionRuntimeOperation.Inspect, "preview", start));
+        Assert.Equal(200, preview.Status);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(root));
+        var accepted = await runtime.ApplyAsync(SessionRuntimeOperation.Start, Grant(SessionRuntimeOperation.Start, "start", start));
+        Assert.Equal(201, accepted.Status);
+        var thread = JsonSerializer.Deserialize<RemoteSessionLifecycleThread>(accepted.Body, Json)!;
+        Assert.Equal(target, thread.LaunchTarget);
+        var first = Assert.Single(Directory.EnumerateDirectories(root));
+        Assert.Equal(first, probe.ScratchDirectory);
+        Assert.Equal(first, probe.Info!.ProjectPath);
+        using var client = new HttpClient();
+        var writer = new NodeScratchWriteResolver(scratch, "sessions", new KernelPlacementClient(client));
+        var host = RedCompute.PluginSdk.Hosting.Local.LocalExecutionHost.Shared;
+        Assert.Equal(first, await writer.ResolveWritableAsync(host, probe.StartProvenance, first));
+        Assert.Null(await writer.ResolveWritableAsync(host, probe.StartProvenance, root));
+        File.WriteAllText(Path.Combine(first, "marker"), "same scratch");
+        scratch.SetRoot(Path.Combine(_root, "new-root"));
+
+        probe.Info.Status = SessionStatus.Stopped;
+        probe.Info.StopReason = SessionStopReasons.MaintenanceRestart;
+        var resume = start with { RuntimeSessionId = thread.RuntimeSessionId, NativeThreadId = thread.NativeThreadId };
+        var reopened = await Open().ApplyAsync(SessionRuntimeOperation.Resume, Grant(SessionRuntimeOperation.Resume, "resume", resume));
+        Assert.Equal(200, reopened.Status);
+        Assert.Equal(thread, JsonSerializer.Deserialize<RemoteSessionLifecycleThread>(reopened.Body, Json));
+        Assert.Equal(1, probe.Starts);
+        Assert.Equal(1, probe.Resumes);
+        Assert.Equal("same scratch", File.ReadAllText(Path.Combine(first, "marker")));
+
+        RemoteSessionLifecycleRuntime Open() => new(
+            new SessionInputQueueStore(_config, new(_config, Path.Combine(_root, "bytes"), Path.Combine(_root, "input.db"))),
+            () => new("node", "sessions", controller.PublicKey), configuration.ResolveAsync, TimeProvider.System,
+            configuredWorkspace: configuration.ResolveConfigured, scratch: scratch);
+        SessionRuntimeGrant Grant(SessionRuntimeOperation operation, string key, RemoteSessionLifecycleRequest request) =>
+            SessionRuntimeGrant.Issue(controller, scope, operation, key, DateTimeOffset.UtcNow.AddSeconds(30),
+                JsonSerializer.SerializeToUtf8Bytes(request, Json));
+    }
+
+    [Fact]
     public async Task A_signed_start_is_recoverable_and_resume_preserves_its_native_thread()
     {
         using var controller = NoiseKeyPair.Generate();
@@ -35,6 +97,7 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
         var scope = new SessionRuntimeScope("node", "sessions", "logical", 0, "owner", "workspace");
         var start = new RemoteSessionLifecycleRequest("abc123", "probe", "probe-model", "low");
         var paired = true;
+        var scratch = new LeafNodeScratch(_root);
         var runtime = OpenRuntime();
 
         var preview = await runtime.ApplyAsync(SessionRuntimeOperation.Inspect,
@@ -68,6 +131,11 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
         probe.LoseStartReply = true;
         await Assert.ThrowsAsync<IOException>(() => runtime.ApplyAsync(SessionRuntimeOperation.Start, command));
         Assert.Equal(1, probe.Starts);
+        var firstAllocation = probe.ScratchDirectory!;
+        Assert.StartsWith(Path.Combine(_root, "scratch"), firstAllocation);
+        var sentinel = Path.Combine(firstAllocation, "probe.txt");
+        File.WriteAllText(sentinel, "node-local scratch");
+        scratch.SetRoot(Path.Combine(_root, "new-scratch"));
         runtime = OpenRuntime();
         var accepted = await runtime.ApplyAsync(SessionRuntimeOperation.Start, command);
         Assert.Equal(201, accepted.Status);
@@ -103,6 +171,7 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
         Assert.Equal(thread, JsonSerializer.Deserialize<RemoteSessionLifecycleThread>(reopened.Body, Json));
         Assert.Equal(1, probe.Starts);
         Assert.Equal(1, probe.Resumes);
+        Assert.Equal("node-local scratch", File.ReadAllText(sentinel));
 
         var input = TurnCommand(SessionRuntimeOperation.SendInput, "prompt-one", new
         {
@@ -218,7 +287,7 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
             return new(Store(),
                 () => paired ? new("node", "sessions", controller.PublicKey) : null,
                 (_, _, _) => Task.FromResult<RemoteSessionRuntimeWorkspace?>(Workspace()),
-                TimeProvider.System, configuredWorkspace: (_, _) => Workspace());
+                TimeProvider.System, configuredWorkspace: (_, _) => Workspace(), scratch: scratch);
         }
 
         SessionRuntimeGrant TurnCommand(SessionRuntimeOperation operation, string id, object payload) =>
@@ -269,7 +338,7 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
         var destination = new RemoteSessionLifecycleRuntime(queue,
             () => new(nodeId, runtimeId, controller.PublicKey),
             (_, _, _) => Task.FromResult<RemoteSessionRuntimeWorkspace?>(Workspace()), TimeProvider.System,
-            delivery.Signal, (_, _) => Workspace());
+            delivery.Signal, (_, _) => Workspace(), scratch: new LeafNodeScratch(Path.Combine(_root, "node-data")));
         delivery.BindingCommands = new SessionBindingCommands(capabilities, new SessionBindingTranscriptRoutes(queue));
         delivery.RemoteRuntimeLookup = destination.FindLocalSession;
         await using var host = await RemoteSessionRuntimeHost.StartAsync(destination, () => true, 0, CancellationToken.None);
@@ -283,6 +352,7 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
         string logicalId;
         RemoteInputReceipt originalReceipt;
         RemoteSessionEventPage firstPage;
+        string marker;
         await using (var link = Connect())
         {
             await WaitForRouteAsync();
@@ -293,6 +363,10 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
             scope = start.Scope;
             logicalId = scope.LogicalSessionId;
             thread = start.Thread;
+            var allocation = probe.ScratchDirectory!;
+            Assert.StartsWith(Path.Combine(_root, "node-data", "scratch"), allocation);
+            marker = Path.Combine(allocation, "before-link-drop.txt");
+            File.WriteAllText(marker, "node scratch survives");
             Assert.Equal(start, await source.StartAsync(caller, "start", placement, CancellationToken.None));
             Assert.Equal("absent", (await source.InspectInputAsync(caller, logicalId, inputUid, CancellationToken.None)).State);
             originalReceipt = await source.SendInputAsync(caller, logicalId, inputUid, "One prompt", CancellationToken.None);
@@ -346,6 +420,7 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
         Assert.Equal(thread, resume.Thread);
         Assert.Equal(1, probe.Starts);
         Assert.Equal(1, probe.Resumes);
+        Assert.Equal("node scratch survives", File.ReadAllText(marker));
 
         RemoteSessionRuntimeWorkspace Workspace() => new(NodeTestKit.Owner, "workspace", revision, _root, providerInstance,
             provider, new(SessionAccessLevels.Ask, SessionAccessLevels.Ask));
@@ -577,6 +652,28 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
         Assert.Null(await configured.ResolveAsync(scope with { OwnerId = "other" }, request, CancellationToken.None));
         Assert.Null(await configured.ResolveAsync(scope with { AccessScope = "elsewhere" }, request, CancellationToken.None));
 
+        var managed = new RemoteSessionRuntimeConfiguration(new()
+        {
+            Port = 18809,
+            RuntimeId = "sessions",
+            PairingStatePath = state,
+            ManagedProviderInstances = ["probe"],
+            ManagedRepositoryRoots = [_root],
+        }, instance => instance == "probe" ? provider : null);
+        var checkout = new RemoteRepositoryTarget(Guid.NewGuid(), Guid.NewGuid(), workspace, null, false);
+        var launch = new RemoteSessionLaunchTarget(null, checkout);
+        var managedScope = scope with { AccessScope = launch.Reference };
+        var managedRequest = new RemoteSessionLifecycleRequest(
+            RemoteSessionRuntimeConfiguration.RemoteSessionLaunchTargetRevision, "probe", LaunchTarget: launch);
+        var managedWorkspace = await managed.ResolveAsync(managedScope, managedRequest, CancellationToken.None);
+        Assert.Equal(workspace, managedWorkspace?.ProjectPath);
+        Assert.Equal(checkout.RepositoryId, managedWorkspace?.RepositoryId);
+
+        var mismatchedScope = managedScope with { AccessScope = "checkout:wrong" };
+        Assert.Null(await managed.ResolveAsync(mismatchedScope, managedRequest, CancellationToken.None));
+        var parent = launch with { Repository = checkout with { Path = Path.GetDirectoryName(_root)! } };
+        Assert.Null(await managed.ResolveAsync(managedScope, managedRequest with { LaunchTarget = parent }, CancellationToken.None));
+
         await File.WriteAllTextAsync(state, """{"ended":{"reason":"revoked"}}""");
         Assert.Null(configured.CurrentPairing());
         Assert.False(configured.IsReady());
@@ -601,6 +698,8 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
     {
         public UnifiedSessionInfo? Info { get; private set; }
         public int Starts { get; private set; }
+        public string? ScratchDirectory { get; private set; }
+        public JobProvenance? StartProvenance { get; private set; }
         public int Resumes { get; private set; }
         public int Parks { get; private set; }
         public int Inputs { get; private set; }
@@ -640,6 +739,8 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
         private Task<UnifiedSessionInfo?> Start(object?[] args)
         {
             Starts++;
+            ScratchDirectory = (string?)args[13];
+            StartProvenance = (JobProvenance?)args[12];
             Info = new UnifiedSessionInfo
             {
                 Id = SessionHandoffScope.Current!.RuntimeSessionId,

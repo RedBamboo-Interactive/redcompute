@@ -35,11 +35,16 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
           leaf-node runtime add comfyui --attach http://127.0.0.1:8188 [--id <id>] [--label <label>] [--gpu …]
                 --accept-graphs-run-installed-nodes
           leaf-node runtime add ai-session.v1 --attach http://127.0.0.1:<port> [--id <id>] [--label <label>]
+          leaf-node runtime provision ai-session.v1 --port <port> --api-port <port> [--repositories <folder>] [--id <id>]
           leaf-node runtime list | test <id> | enable <id> | disable <id> | remove <id> | start <id> | stop <id>
 
         Files the paired Leaf may keep here (only you turn it on, on this machine; turning it off deletes nothing):
           leaf-node storage enable [--quota 50GB]   (default: a quarter of the disk's free space)
           leaf-node storage disable | status
+
+        Session scratch on this machine:
+          leaf-node scratch location
+          leaf-node scratch location --path <absolute local folder>
         """;
 
     public async Task<int> RunAsync(string[] args, CancellationToken ct)
@@ -50,7 +55,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
             return args.Length == 0 ? NodeExitCodes.Usage : NodeExitCodes.Ok;
         }
         var verb = args[0];
-        var runtimeVerb = verb is "runtime" or "storage";
+        var runtimeVerb = verb is "runtime" or "storage" or "scratch";
         Dictionary<string, string?> options = [];
         try
         {
@@ -70,6 +75,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
                 "kill-all" => await KillAllAsync(ct),
                 "runtime" => await RuntimeAsync(args.Skip(1).ToArray(), ct),
                 "storage" => await StorageAsync(args.Skip(1).ToArray(), ct),
+                "scratch" => ScratchLocation(args.Skip(1).ToArray()),
                 "logs" => await LogsAsync(options, ct),
                 "install" => await InstallAsync(options, ct),
                 "uninstall" => await UninstallAsync(ct),
@@ -354,6 +360,8 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
         var registry = new RuntimeRegistry(env.Host, env.Paths);
         switch (sub)
         {
+            case "provision":
+                return await ProvisionSessionRuntimeAsync(positional, options, registry, ct);
             case "add":
             {
                 var kind = positional ?? throw new NodeCommandException("usage", "Which kind? leaf-node runtime add comfyui …", NodeExitCodes.Usage);

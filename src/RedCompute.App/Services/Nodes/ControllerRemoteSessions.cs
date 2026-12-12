@@ -10,7 +10,9 @@ using RedCompute.NodeLink;
 namespace RedCompute.App.Services.Nodes;
 
 internal sealed record RemoteSessionPlacement(string NodeId, string RuntimeId, string Workspace, string Revision,
-    string ProviderId, string ProviderInstanceId, string? Model, string? Effort);
+    string ProviderId, string ProviderInstanceId, string? Model, string? Effort,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    RemoteSessionLaunchTarget? LaunchTarget = null);
 
 internal sealed record RemoteSessionPlacementPreview(string NodeId, string RuntimeId, string Workspace, string Revision,
     string ProviderId, string ProviderInstanceId, string AccessLevel, string MaxAccessLevel,
@@ -64,11 +66,12 @@ internal sealed partial class ControllerRemoteSessions(SessionInputQueueStore qu
             return MatchStart(existing, scope, placement, preview);
 
         var request = new RemoteSessionLifecycleRequest(placement.Revision, placement.ProviderInstanceId, placement.Model,
-            placement.Effort, Fence: Fence(preview));
+            placement.Effort, Fence: Fence(preview), LaunchTarget: placement.LaunchTarget);
         var thread = await ApplyAsync<RemoteSessionLifecycleThread>(caller, scope, SessionRuntimeOperation.Start, key,
             request, HttpStatusCode.Created, ct);
         if (!Identifier(thread.RuntimeSessionId) || !Identifier(thread.NativeThreadId)
-            || thread.Revision != placement.Revision || thread.ProviderInstanceId != placement.ProviderInstanceId)
+            || thread.Revision != placement.Revision || thread.ProviderInstanceId != placement.ProviderInstanceId
+            || thread.LaunchTarget != placement.LaunchTarget)
             throw new ControllerRemoteSessionException(502, "remote_thread_mismatch");
 
         // A lost reply is retried against the same durable reservation and the same destination command.
@@ -221,7 +224,8 @@ internal sealed partial class ControllerRemoteSessions(SessionInputQueueStore qu
         string key, RemoteSessionPlacement placement, CancellationToken ct, bool movePreview = false)
     {
         var preview = await ApplyAsync<RemoteSessionPlacementPreview>(caller, scope, SessionRuntimeOperation.Inspect, key,
-            new RemoteSessionLifecycleRequest(placement.Revision, placement.ProviderInstanceId, MovePreview: movePreview), HttpStatusCode.OK, ct);
+            new RemoteSessionLifecycleRequest(placement.Revision, placement.ProviderInstanceId, MovePreview: movePreview,
+                LaunchTarget: placement.LaunchTarget), HttpStatusCode.OK, ct);
         if (preview.NodeId != placement.NodeId || preview.RuntimeId != placement.RuntimeId
             || preview.Workspace != placement.Workspace || preview.Revision != placement.Revision
             || preview.ProviderId != placement.ProviderId || preview.ProviderInstanceId != placement.ProviderInstanceId
@@ -273,7 +277,7 @@ internal sealed partial class ControllerRemoteSessions(SessionInputQueueStore qu
 
     private static RemoteSessionLifecycleRequest ThreadRequest(RemoteSessionLifecycleThread thread)
         => new(thread.Revision, thread.ProviderInstanceId, RuntimeSessionId: thread.RuntimeSessionId,
-            NativeThreadId: thread.NativeThreadId);
+            NativeThreadId: thread.NativeThreadId, LaunchTarget: thread.LaunchTarget);
 
     private static RemoteSessionLifecycleRequest InputRequest(ControllerRemoteSession session, string uid, string text)
         => ThreadRequest(session.Thread) with { InputUid = uid, Text = text, Fence = Fence(session.Preview) };

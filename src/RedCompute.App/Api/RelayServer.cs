@@ -620,7 +620,8 @@ public class RelayServer
                     bindingCommands.Providers().FirstOrDefault(candidate => candidate.Instance == instance).Provider, localHost);
                 var runtime = new RemoteSessionLifecycleRuntime(inputQueueStore, configuration.CurrentPairing,
                     configuration.ResolveAsync, TimeProvider.System, inputQueue.Signal, configuration.ResolveConfigured,
-                    localHost, configuration.ListMoveWorkspacesAsync);
+                    localHost, configuration.ListMoveWorkspacesAsync,
+                    new LeafNodeScratch(Path.GetDirectoryName(runtimeConfig.PairingStatePath)!));
                 inputQueue.RemoteRuntimeLookup = runtime.FindLocalSession;
                 _remoteSessionRuntime = await RemoteSessionRuntimeHost.StartAsync(runtime, configuration.IsReady,
                     runtimeConfig.Port, ct);
