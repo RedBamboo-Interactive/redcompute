@@ -43,6 +43,22 @@ public class PingCommitContractTests
         Assert.Equal(["placement.v1"], json.GetProperty("features").EnumerateArray().Select(f => f.GetString()).ToArray());
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Running_compute_advertises_the_downgrade_guard_independently_of_placement(bool? placementActive)
+    {
+        string[]? placementFeatures = placementActive switch { true => ["placement.v1"], false => [], null => null };
+        var ping = PingInfo.Create("RedCompute", "0.2.0", null).WithRuntimeFeatures(placementFeatures);
+        var json = JsonSerializer.SerializeToElement(ping, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        var features = json.GetProperty("features").EnumerateArray().Select(f => f.GetString()).ToArray();
+
+        Assert.Equal(placementActive == true
+            ? ["page-version-codec-guard.v1", "placement.v1"]
+            : new[] { "page-version-codec-guard.v1" }, features);
+    }
+
     [Fact]
     public void Ping_without_a_commit_serializes_commit_as_null()
     {

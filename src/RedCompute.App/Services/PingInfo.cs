@@ -21,6 +21,9 @@ public sealed record PingInfo(bool Ok, string Service, string Version, string? C
         => new(true, service, version, ParseCommit(
             entryAssembly?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion));
 
+    internal PingInfo WithRuntimeFeatures(IReadOnlyList<string>? placementFeatures) =>
+        this with { Features = [AssetHomeDeployGuard.PageVersionGuardFeature, .. (placementFeatures ?? [])] };
+
     /// <summary>The 40-hex commit after '+' (lower-cased), or null when there is none.</summary>
     public static string? ParseCommit(string? informationalVersion)
     {

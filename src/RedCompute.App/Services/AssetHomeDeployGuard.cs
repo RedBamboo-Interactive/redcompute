@@ -53,6 +53,7 @@ public sealed class AssetHomeDeployGuard
     public const string MarkerFileName = "leaf-compat.json";
     public const string NodeHomesCapability = "asset-home-node.v1";
     public const string FenceFileName = "asset-home-fence.json";
+    internal const string PageVersionGuardFeature = "page-version-codec-guard.v1";
     internal const string PageVersionCapability = "page-version-codec.v1";
     internal const string PageVersionFloor = "page-version-codec-floor.json";
     internal const string PageVersionRefusal = "page_version_incompatible_build";

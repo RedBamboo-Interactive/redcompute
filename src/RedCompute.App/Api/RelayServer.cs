@@ -167,9 +167,8 @@ public class RelayServer
             if (HttpMethods.IsGet(ctx.Request.Method) && ctx.Request.Path == "/ping")
             {
                 // placement.v1 only while the kernel's resolve route answers (design 8.3 item 4).
-                await ctx.Response.WriteAsJsonAsync(placementAuthority is { Active: true }
-                    ? ping with { Features = placementAuthority.Features }
-                    : ping);
+                ctx.Response.Headers.CacheControl = "no-store";
+                await ctx.Response.WriteAsJsonAsync(ping.WithRuntimeFeatures(placementAuthority?.Features));
                 return;
             }
             await next();
