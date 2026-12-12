@@ -493,6 +493,51 @@ public sealed class VoicePipelineConversationTests
     }
 
     [Fact(Timeout = 30_000)]
+    public async Task Luna_prepares_complete_draft_paragraphs_before_the_receipt_and_delivers_them_once()
+    {
+        const string first = "The Voice settings and compact call controls are live today.";
+        const string second = "The isolated migration rehearsal passed with all the records preserved.";
+        const string last = "The live migration is still awaiting its production checks.";
+        var prepared = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var calls = new FakeCalls
+        {
+            SttDefaultText = "What did we do today?",
+            Decide = (messages, _) =>
+            {
+                var input = messages[^1].Content;
+                if (input.StartsWith("Speech projection:", StringComparison.Ordinal)) prepared.Enqueue(input);
+                return Task.FromResult<VoiceConversationDecision?>(new(null));
+            },
+        };
+        using var peer = new FakePeer(manualPlayback: true);
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, Enable);
+        try
+        {
+            peer.Say();
+            var delegation = await log.WaitForType("session.delegation.created");
+            var owner = delegation.DelegationId!;
+            await provider.SendDelegationUpdateAsync(id, owner, Update("draft-one", "draft", first), default);
+            Assert.True(await UntilAsync(() => prepared.Count == 1));
+            await provider.SendDelegationUpdateAsync(id, owner, Update("draft-two", "draft", first + "\n\n" + second), default);
+            Assert.True(await UntilAsync(() => prepared.Count == 2));
+            Assert.Empty(calls.SpokenTexts);
+            Assert.Contains(first, prepared.ToArray()[0]);
+            Assert.Contains(second, prepared.ToArray()[1]);
+            Assert.DoesNotContain(first, prepared.ToArray()[1]);
+
+            var final = first + "\n\n" + second + "\n\n" + last;
+            await provider.SendDelegationUpdateAsync(id, owner, Update("final", "commentary", final), default);
+            await DrainItemAsync(peer, log, last);
+            Assert.Equal(new[] { first, second, last }, log.Of("session.output_transcript.delta")
+                .Select(item => item.Delta!.Trim()).ToArray());
+            Assert.Single(log.Of("session.output_transcript.delta"), item => item.TranscriptFinal);
+            Assert.Equal(2, prepared.Count);
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    [Fact(Timeout = 30_000)]
     public async Task Unsupported_full_day_recap_and_its_challenge_are_both_delegated()
     {
         var calls = new FakeCalls

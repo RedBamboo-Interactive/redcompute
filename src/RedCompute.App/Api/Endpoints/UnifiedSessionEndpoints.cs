@@ -118,7 +118,7 @@ public static partial class UnifiedSessionEndpoints
         SessionTitleStore? titles = null, Action<UnifiedSessionInfo>? titleChanged = null,
         INodeRegistry? nodes = null, PlacementShadow? placementShadow = null,
         PlacementAuthority? placementAuthority = null, RemoteSessions? remote = null,
-        Func<UnifiedSessionInfo, CancellationToken, Task>? settleMirror = null)
+        Func<UnifiedSessionInfo, CancellationToken, Task>? settleMirror = null, VoiceAnswerDrafts? voiceDrafts = null)
     {
         // Without a policy source (tests, hosts with no RedLeaf) the contract's no-record defaults
         // apply: auto (ask where the provider has no auto), Full disabled.
@@ -2029,6 +2029,11 @@ public static partial class UnifiedSessionEndpoints
             }
             var response = JsonSerializer.SerializeToNode(receipt, JsonSerializerOptions.Web)!.AsObject();
             response["turnResult"] = JsonSerializer.SerializeToNode(result, JsonSerializerOptions.Web);
+            if (result.State == "pending" && item.State == SessionInputQueueState.Delivered
+                && turn?.TurnId == item.MessageUid
+                && string.Equals(ctx.Request.Query["includeVoiceDraft"], "true", StringComparison.OrdinalIgnoreCase)
+                && voiceDrafts?.Read(id, item.MessageUid) is { } draft)
+                response["voiceDraft"] = draft;
             return Results.Json(response);
         })
             .WithParam("id", "string", required: true, location: ParamLocation.Path, description: "Session id")
@@ -2036,6 +2041,8 @@ public static partial class UnifiedSessionEndpoints
                 description: "Queue id returned by message admission or inference-settings operation.id")
             .WithParam("includeTurnResult", "boolean", defaultValue: false, location: ParamLocation.Query,
                 description: "Include the exact bound turn result. Only a completed result includes canonical text.")
+            .WithParam("includeVoiceDraft", "boolean", defaultValue: false, location: ParamLocation.Query,
+                description: "With includeTurnResult, include complete final text paragraphs from the pending exact Voice turn, when available.")
             .WithResponse(QueueItemResponseSchema);
 
         endpoints.MapDelete("/ai-session/sessions/{id}/input-queue/{itemId}",

@@ -36,6 +36,7 @@ public sealed partial class SessionTranscriptPipeline
     private readonly CompletedTranscriptPublisher _completed;
     private readonly CompactTranscriptLiveProjector? _compactLive;
     internal TranscriptCheckpointCoordinator Checkpoints { get; } = new();
+    internal VoiceAnswerDrafts VoiceDrafts { get; } = new();
     internal ITranscriptSequenceStore Sequences => _sequences;
     private readonly ConcurrentDictionary<string, DateTimeOffset> _livePayloads = new();
 
@@ -86,6 +87,7 @@ public sealed partial class SessionTranscriptPipeline
         }
         var stamp = _sequences.Next(provider, sessionId);
         evt = WithStamp(evt, stamp, originProvider);
+        VoiceDrafts.Observe(sessionId, evt);
 
         if (evt.Type == "image")
         {

@@ -54,7 +54,10 @@ internal sealed class PipelineSession
     }
 
     private sealed record PendingAnswer(
-        IReadOnlyList<string> Sentences, string? VerifiedContent, VoiceEmotion Emotion = VoiceEmotion.Neutral);
+        IReadOnlyList<string> Sentences, string? VerifiedContent, VoiceEmotion Emotion = VoiceEmotion.Neutral,
+        int? PreparedEpoch = null);
+
+    private sealed record PreparedDraft(string Source, IReadOnlyList<string> Sentences, VoiceEmotion Emotion, int Epoch);
 
     private sealed class Delegation
     {
@@ -64,7 +67,10 @@ internal sealed class PipelineSession
         public required CallSpeech Settings { get; init; }
         public long Turn { get; init; }
         public volatile bool Answered;
-        public bool ProgressRequested;
+        public string? Finding { get; set; }
+        public long? LastFindingAt { get; set; }
+        public string? Draft { get; set; }
+        public PreparedDraft? Prepared { get; set; }
         public CancellationTokenSource? ProgressRouting { get; set; }
         public CancellationTokenSource? FinalRouting { get; set; }
         public HashSet<string> Updates { get; } = new(StringComparer.Ordinal);
@@ -1004,39 +1010,49 @@ internal sealed class PipelineSession
                     QueueAnswer(d, [], notice: "work_failed");
                     break;
                 case "progress":
-                    _ = Run("progress", () => SpeakProgressAsync(d, update.Content));
+                    lock (_state)
+                        if (!d.Answered && OwnsDelegation(d)) d.Finding = update.Content;
+                    break;
+                case "draft":
+                    lock (_state)
+                        if (!d.Answered && OwnsDelegation(d)) d.Draft = update.Content;
                     break;
             }
         }
     }
 
-    private async Task SpeakProgressAsync(Delegation delegation, string note)
+    private async Task<bool> SpeakProgressAsync()
     {
-        if (_conversation is null) return;
-        // Limit progress to the first concrete thought.
-        var clean = Oralizer.Oralize(note, new() { MaxSentences = 1, MinSentenceChars = 0 })
-            .FirstOrDefault();
-        if (clean is null || clean.Length > 180) return;
+        if (_conversation is null) return false;
 
         using var routing = CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
+        Delegation delegation;
+        string note;
         int epoch;
         lock (_state)
         {
-            if (IsClosing || !OwnsDelegation(delegation) || delegation.Answered
-                || !ReferenceEquals(_active, delegation) || delegation.ProgressRequested || _routing is not null
-                || !UserQuiet()) return;
-            delegation.ProgressRequested = true;
+            if (IsClosing || _routing is not null || !UserQuiet() || IsSpeaking()
+                || _hybridDelegations.Values.Any(d => d.PendingAnswer is not null)
+                || _active is not { Answered: false, Finding: { } finding } active
+                || (active.LastFindingAt is { } last && _clock.ElapsedMilliseconds - last < ReactionSpacingMs))
+                return false;
+            delegation = active;
+            note = finding;
+            delegation.Finding = null;
+            delegation.LastFindingAt = _clock.ElapsedMilliseconds;
             delegation.ProgressRouting = _routing = routing;
             epoch = _epoch;
         }
         try
         {
+            var clean = Oralizer.Oralize(note, new() { MaxSentences = 1, MinSentenceChars = 0 }).FirstOrDefault();
+            if (clean is null || clean.Length > 180) return true;
             var (sentences, emotion) = await _conversation.DescribeProgressAsync(clean, routing.Token, delegation.Settings.Settings).ConfigureAwait(false);
             lock (_state)
             {
                 if (sentences is null || routing.IsCancellationRequested || epoch != _epoch || IsClosing
                     || !OwnsDelegation(delegation) || !ReferenceEquals(_active, delegation)
-                    || delegation.Answered || !UserQuiet()) return;
+                    || delegation.Answered || !UserQuiet()) return true;
                 EnqueueSpeech(ItemKind.Progress, sentences, delta: true, delegation, emotion: emotion);
             }
         }
@@ -1049,7 +1065,65 @@ internal sealed class PipelineSession
                 delegation.ProgressRouting = null;
             }
         }
+        return true;
     }
+
+    private async Task<bool> PrepareDraftAsync()
+    {
+        if (_conversation is null) return false;
+        using var routing = CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
+        Delegation delegation;
+        string draft;
+        PreparedDraft? earlier;
+        int epoch;
+        lock (_state)
+        {
+            if (IsClosing || _routing is not null || !UserQuiet()
+                || _hybridDelegations.Values.Any(d => d.PendingAnswer is not null)
+                || _active is not { Answered: false, Draft: { } source } active) return false;
+            delegation = active;
+            draft = source.ReplaceLineEndings("\n").Trim();
+            delegation.Draft = null;
+            earlier = delegation.Prepared;
+            epoch = _epoch;
+            delegation.ProgressRouting = _routing = routing;
+        }
+        try
+        {
+            var extension = earlier is { Epoch: var preparedEpoch } && preparedEpoch == epoch
+                ? DraftRemainder(draft, earlier.Source) : null;
+            var excerpt = extension ?? draft;
+            var plain = Oralizer.Oralize(excerpt);
+            if (plain.Count == 0) return true;
+            var (delivery, emotion) = await _conversation.DeliverFinalAsync(excerpt, plain, routing.Token,
+                delegation.Settings.Settings, preparing: true).ConfigureAwait(false);
+            lock (_state)
+            {
+                if (delivery is { Count: > 0 } && !routing.IsCancellationRequested && epoch == _epoch
+                    && OwnsDelegation(delegation) && !delegation.Answered)
+                {
+                    delegation.Prepared = new(draft,
+                        extension is null ? delivery : [.. earlier!.Sentences, .. delivery],
+                        extension is null ? emotion : earlier!.Emotion, epoch);
+                    Mark("final_draft_prepared", delegation.UtteranceId, delegationId: delegation.Id);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (routing.IsCancellationRequested) { }
+        finally
+        {
+            lock (_state)
+            {
+                if (ReferenceEquals(_routing, routing)) _routing = null;
+                delegation.ProgressRouting = null;
+            }
+        }
+        return true;
+    }
+
+    private static string? DraftRemainder(string full, string prefix)
+        => full == prefix ? "" : full.StartsWith(prefix + "\n\n", StringComparison.Ordinal)
+            ? full[(prefix.Length + 2)..].TrimStart() : null;
 
     private static void CancelQuietly(CancellationTokenSource cts)
     {
@@ -1076,7 +1150,15 @@ internal sealed class PipelineSession
             else if (_conversation is null) EnqueueAnswer(d, sentences);
             else
             {
-                d.PendingAnswer = new(sentences, verifiedContent);
+                var prepared = d.Prepared;
+                var prefix = verifiedContent is not null && prepared is not null && prepared.Epoch == _epoch
+                    && DraftRemainder(verifiedContent.ReplaceLineEndings("\n").Trim(), prepared.Source) is not null
+                    ? Oralizer.Oralize(prepared.Source) : [];
+                // A provisional rendition can go to playback only after the settled receipt confirms its source.
+                d.PendingAnswer = prefix.Count > 0 && sentences.Take(prefix.Count).SequenceEqual(prefix)
+                    ? new([.. prepared!.Sentences, .. sentences.Skip(prefix.Count)], verifiedContent, prepared.Emotion, _epoch)
+                    : new(sentences, verifiedContent);
+                d.Prepared = null;
                 if (!UserQuiet()) Mark("result_held_for_user", d.UtteranceId, delegationId: d.Id);
             }
         }
@@ -1118,6 +1200,8 @@ internal sealed class PipelineSession
         while (!_life.IsCancellationRequested)
         {
             await Task.Delay(40, _life.Token).ConfigureAwait(false);
+            if (await SpeakProgressAsync().ConfigureAwait(false)) continue;
+            if (await PrepareDraftAsync().ConfigureAwait(false)) continue;
             if (ReactionDue()) _ = Run("reaction", ReactToActivityAsync);
             using var routing = CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
             Delegation? delegation;
@@ -1130,7 +1214,8 @@ internal sealed class PipelineSession
                 if (delegation?.PendingAnswer is { } pending && _queuedItems == 0)
                 {
                     delegation.PendingAnswer = null;
-                    answer = pending;
+                    answer = pending.PreparedEpoch is { } epoch && epoch != _epoch
+                        ? new(Oralizer.Oralize(pending.VerifiedContent), pending.VerifiedContent) : pending;
                 }
                 else if (delegation is null && _pendingBackendSpeak is { } latest && !IsSpeaking())
                 {
@@ -1142,7 +1227,7 @@ internal sealed class PipelineSession
                 }
                 else continue;
 
-                if (answer.VerifiedContent is not null && _conversation is not null)
+                if (answer.PreparedEpoch is null && answer.VerifiedContent is not null && _conversation is not null)
                 {
                     _routing = routing;
                     if (delegation is not null) delegation.FinalRouting = routing;
@@ -1152,7 +1237,7 @@ internal sealed class PipelineSession
             IReadOnlyList<string>? delivered = answer.Sentences;
             var emotion = answer.Emotion;
             var speech = delegation?.Settings ?? Volatile.Read(ref _callSpeech);
-            if (answer.VerifiedContent is { } content && _conversation is not null)
+            if (answer.PreparedEpoch is null && answer.VerifiedContent is { } content && _conversation is not null)
             {
                 Mark("final_delivery_start", delegation?.UtteranceId, delegationId: delegation?.Id);
                 try { (delivered, emotion) = await _conversation.DeliverFinalAsync(content, delivered, routing.Token, speech.Settings).ConfigureAwait(false); }

@@ -530,7 +530,8 @@ public class RelayServer
                 else
                     broadcaster.Broadcast("session.updated", session);
             },
-            _nodes, placementShadow, placementAuthority, remoteSessions, SettleSessionMirrorAsync);
+            _nodes, placementShadow, placementAuthority, remoteSessions, SettleSessionMirrorAsync,
+            transcriptPipeline.VoiceDrafts);
         SessionAccessEndpoints.Map(registry, _registry, _jobTracker, access, bindingCommands.Find);
         SessionRollbackEndpoints.Map(registry, _registry, _jobTracker, rollbacks, bindingCommands.Find);
         CliVersionEndpoints.Map(registry, _registry);
