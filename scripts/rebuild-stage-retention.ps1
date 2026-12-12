@@ -9,7 +9,10 @@
 #    (.rebuild-receipts\redcompute-rebuild-<runId>.request.json) or a RedLeaf suite request
 #    (redleaf's .rebuild-receipts\redleaf-rebuild-<runId>.request.json, whose computeStageDirectory
 #    lives here). A request is finished only once its receipt (<same name>.json) reads
-#    state 'succeeded' or 'failed'; a missing or unreadable receipt, or an unreadable request, protects;
+#    state 'succeeded' or 'failed'; a missing or unreadable receipt, or an unreadable request, protects,
+#    until the request's run id is older than $AbandonedAfter (7 days): a deployment that never wrote a
+#    terminal receipt by then was abandoned (refused before its receipt, or a never submitted
+#    -PrepareOnly), so it no longer protects. A request whose file name holds no run id protects forever;
 #  - its run id is at least $MinimumAge old. -StageOnly stages (the RedLeaf suite stage, Leaf Node
 #    builds) leave no RedCompute request, so nothing proves when they are consumed: the age is their guard.
 # Junctions and symbolic links are never followed: a redirected staging root refuses the prune, a
@@ -94,7 +97,9 @@ function Get-RedComputeUnfinishedStageRuns {
     param(
         [Parameter(Mandatory)][string]$StageRoot,
         [Parameter(Mandatory)][string]$ComputeReceiptRoot,
-        [string]$LeafReceiptRoot
+        [string]$LeafReceiptRoot,
+        [TimeSpan]$AbandonedAfter = [TimeSpan]::FromDays(7),
+        [DateTime]$Now = (Get-Date)
     )
 
     $stageRootFull = [IO.Path]::GetFullPath($StageRoot).TrimEnd('\')
@@ -112,6 +117,10 @@ function Get-RedComputeUnfinishedStageRuns {
             if ($requestFile.Name -notmatch $pattern) { continue }
             $fileRunId = $Matches[1]
             if (Test-RedComputeRequestFinished -RequestPath $requestFile.FullName) { continue }
+            if ($fileRunId -cmatch $script:RedComputeStageRunIdPattern) {
+                $requestTime = Get-RedComputeStageRunTime -RunId $fileRunId
+                if ($null -ne $requestTime -and ($Now - $requestTime) -gt $AbandonedAfter) { continue }
+            }
 
             [void]$protected.Add($fileRunId)
             try {
@@ -146,6 +155,7 @@ function Invoke-RedComputeStageRetention {
         [string[]]$KeepRunIds = @(),
         [int]$KeepNewest = 3,
         [TimeSpan]$MinimumAge = [TimeSpan]::FromHours(24),
+        [TimeSpan]$AbandonedAfter = [TimeSpan]::FromDays(7),
         [DateTime]$Now = (Get-Date)
     )
 
@@ -154,7 +164,7 @@ function Invoke-RedComputeStageRetention {
 
     $keep = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($runId in $KeepRunIds) { if ($runId) { [void]$keep.Add($runId) } }
-    $unfinished = Get-RedComputeUnfinishedStageRuns -StageRoot $StageRoot `
+    $unfinished = Get-RedComputeUnfinishedStageRuns -StageRoot $StageRoot -AbandonedAfter $AbandonedAfter -Now $Now `
         -ComputeReceiptRoot $ComputeReceiptRoot -LeafReceiptRoot $LeafReceiptRoot
 
     $runs = @()

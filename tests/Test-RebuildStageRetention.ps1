@@ -189,19 +189,24 @@ try {
 
     $now = Get-Date
     $old = $now.AddDays(-20)
+    # Over 24 hours old, so only an unfinished request keeps it, and under the 7 days that make one abandoned.
+    $pending = $now.AddDays(-3)
 
     Write-Host '=== prune: rules ==='
     Clear-Stages
     $plainOld = Get-TestRunId $old.AddHours(1) 1
-    $pendingNoReceipt = Get-TestRunId $old.AddHours(2) 2
-    $pendingAccepted = Get-TestRunId $old.AddHours(3) 3
+    $pendingNoReceipt = Get-TestRunId $pending.AddHours(2) 2
+    $pendingAccepted = Get-TestRunId $pending.AddHours(3) 3
     $finishedSucceeded = Get-TestRunId $old.AddHours(4) 4
     $finishedFailed = Get-TestRunId $old.AddHours(5) 5
-    $pendingSuite = Get-TestRunId $old.AddHours(6) 6
+    $pendingSuite = Get-TestRunId $pending.AddHours(6) 6
     $withJunction = Get-TestRunId $old.AddHours(7) 7
     $redirectedRun = Get-TestRunId $old.AddHours(8) 8
     $currentRun = Get-TestRunId $old.AddHours(9) 9
-    $unreadableRequest = Get-TestRunId $old.AddHours(10) 10
+    $unreadableRequest = Get-TestRunId $pending.AddHours(10) 10
+    $abandonedNoReceipt = Get-TestRunId $old.AddHours(11) 21
+    $abandonedAccepted = Get-TestRunId $old.AddHours(12) 22
+    $abandonedSuite = Get-TestRunId $old.AddHours(13) 23
     $olderThanDay = Get-TestRunId $now.AddHours(-30) 11
     $freshStageOnly = Get-TestRunId $now.AddHours(-5) 12
     $newest = @(
@@ -210,7 +215,8 @@ try {
         (Get-TestRunId $now.AddHours(-1) 15))
 
     foreach ($runId in @($plainOld, $pendingNoReceipt, $pendingAccepted, $finishedSucceeded, $finishedFailed,
-            $pendingSuite, $withJunction, $currentRun, $unreadableRequest, $olderThanDay, $freshStageOnly) + $newest) {
+            $pendingSuite, $withJunction, $currentRun, $unreadableRequest, $olderThanDay, $freshStageOnly,
+            $abandonedNoReceipt, $abandonedAccepted, $abandonedSuite) + $newest) {
         New-TestStage $runId | Out-Null
     }
     New-Item -ItemType Directory -Path (Join-Path $stageRoot 'leaf-test\net9.0-windows') -Force | Out-Null
@@ -219,6 +225,15 @@ try {
     New-ComputeRequest $finishedSucceeded -ReceiptState 'succeeded'
     New-ComputeRequest $finishedFailed -ReceiptState 'failed'
     New-ComputeRequest $unreadableRequest -Unreadable
+    # Requests older than 7 days that never finished were abandoned; they protect nothing, except that
+    # the current run is still kept.
+    New-ComputeRequest $abandonedNoReceipt
+    New-ComputeRequest $abandonedAccepted -ReceiptState 'accepted'
+    New-ComputeRequest $currentRun
+    Write-TestJson (Join-Path $leafReceiptRoot "redleaf-rebuild-$abandonedSuite.request.json") ([ordered]@{
+        runId = $abandonedSuite
+        computeStageDirectory = Join-Path (Join-Path $stageRoot $abandonedSuite) 'net9.0-windows'
+    })
     # A RedLeaf suite request staged this RedCompute stage and has not finished.
     Write-TestJson (Join-Path $leafReceiptRoot "redleaf-rebuild-$pendingSuite.request.json") ([ordered]@{
         runId = $pendingSuite
@@ -243,7 +258,8 @@ try {
     $removed = @(Invoke-RedComputeStageRetention -RepositoryRoot $compute -StageRoot $stageRoot `
         -ComputeReceiptRoot $receiptRoot -LeafReceiptRoot $leafReceiptRoot -KeepRunIds @($currentRun) -Now $now)
 
-    $expectedRemoved = @($plainOld, $finishedSucceeded, $finishedFailed, $withJunction, $olderThanDay)
+    $expectedRemoved = @($plainOld, $finishedSucceeded, $finishedFailed, $withJunction, $olderThanDay,
+        $abandonedNoReceipt, $abandonedAccepted, $abandonedSuite)
     Assert-Test -Condition ((@($removed | Sort-Object) -join ',') -ceq (@($expectedRemoved | Sort-Object) -join ',')) `
         -Message "Prune removed [$($removed -join ', ')]; expected [$($expectedRemoved -join ', ')]."
     foreach ($runId in $expectedRemoved) {
@@ -257,6 +273,9 @@ try {
     Assert-Test -Condition (Test-Stage $pendingAccepted) -Message 'A stage whose deployment is still accepted was pruned.'
     Assert-Test -Condition (Test-Stage $unreadableRequest) -Message 'A stage with an unreadable request was pruned.'
     Assert-Test -Condition (Test-Stage $pendingSuite) -Message 'A stage named by an unfinished RedLeaf suite request was pruned.'
+    foreach ($runId in @($abandonedNoReceipt, $abandonedAccepted, $abandonedSuite)) {
+        Assert-Test -Condition (-not (Test-Stage $runId)) -Message "A stage named only by an abandoned request ($runId) was kept."
+    }
     Assert-Test -Condition (Test-Stage $freshStageOnly) -Message 'A StageOnly stage under 24 hours old was pruned.'
     Assert-Test -Condition (Test-Path -LiteralPath (Join-Path $stageRoot 'leaf-test')) `
         -Message 'A directory not named like a run id was pruned.'
@@ -265,13 +284,15 @@ try {
     Assert-Test -Condition (Test-Path -LiteralPath (Join-Path $runTarget 'net9.0-windows\RedCompute.dll')) `
         -Message 'Pruning followed a redirected run directory and deleted its target.'
     Assert-Test -Condition (Test-Stage $redirectedRun) -Message 'Pruning removed a redirected run directory.'
-    Assert-Test -Condition (@(Get-ChildItem -LiteralPath $receiptRoot -File).Count -eq 8) `
+    Assert-Test -Condition (@(Get-ChildItem -LiteralPath $receiptRoot -File).Count -eq 12) `
         -Message 'Pruning changed the receipt folder.'
 
     Write-Host '=== prune: newest three ==='
     Clear-Stages
     $allOld = @(1..5 | ForEach-Object { Get-TestRunId $old.AddHours($_) (100 + $_) })
     foreach ($runId in $allOld) { New-TestStage $runId | Out-Null }
+    # An abandoned request does not make one of the newest three prunable.
+    New-ComputeRequest $allOld[4]
     $removed = @(Invoke-RedComputeStageRetention -RepositoryRoot $compute -StageRoot $stageRoot `
         -ComputeReceiptRoot $receiptRoot -Now $now)
     Assert-Test -Condition ($removed.Count -eq 2 -and -not (Test-Stage $allOld[0]) -and -not (Test-Stage $allOld[1])) `
@@ -302,7 +323,7 @@ try {
     Write-Host '=== rebuild.ps1 prunes before staging ==='
     Clear-Stages
     $rebuildOld = Get-TestRunId $old 300
-    $rebuildSuite = Get-TestRunId $old.AddHours(1) 301
+    $rebuildSuite = Get-TestRunId $pending.AddHours(1) 301
     $rebuildNewest = @(1..3 | ForEach-Object { Get-TestRunId $now.AddHours(-$_) (310 + $_) })
     foreach ($runId in @($rebuildOld, $rebuildSuite) + $rebuildNewest) { New-TestStage $runId | Out-Null }
     Write-TestJson (Join-Path $leafReceiptRoot "redleaf-rebuild-$rebuildSuite.request.json") ([ordered]@{
