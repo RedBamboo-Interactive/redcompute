@@ -193,6 +193,28 @@ public sealed class RuntimeAgentTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task The_server_hears_when_a_healthy_attached_runtime_is_disabled_enabled_and_removed()
+    {
+        var registry = new RuntimeRegistry(_home.Host, _home.Paths);
+        var seen = _linked.Server.RuntimeChanges.Count;
+        foreach (var enabled in new[] { false, true })
+        {
+            registry.SetEnabled(Attached, enabled);
+            await _linked.Agent.Runtimes.ReloadAsync();
+            await Wait.UntilAsync(() => _linked.Server.RuntimeChanges.Skip(seen).Any(change =>
+                change["id"]!.GetValue<string>() == Attached && change["enabled"]!.GetValue<bool>() == enabled
+                && change["status"]!.GetValue<string>() == "running"), $"attached runtime enabled={enabled}");
+            seen = _linked.Server.RuntimeChanges.Count;
+        }
+
+        Assert.True(registry.Remove(Attached));
+        await _linked.Agent.Runtimes.ReloadAsync();
+        await Wait.UntilAsync(() => _linked.Server.RuntimeChanges.Skip(seen).Any(change =>
+            change["id"]!.GetValue<string>() == Attached && !change["enabled"]!.GetValue<bool>()
+            && change["capabilities"] is JsonArray { Count: 0 }), "removed runtime to stop advertising capabilities");
+    }
+
+    [Fact]
     public async Task A_managed_runtime_starts_reports_its_changes_and_stops_on_request()
     {
         var started = await _linked.ServerSession.CallAsync("runtime.start", new JsonObject { ["id"] = Managed });

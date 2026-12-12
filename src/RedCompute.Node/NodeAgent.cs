@@ -209,7 +209,8 @@ public sealed class NodeAgent : IAsyncDisposable
         {
             try
             {
-                await session.NotifyAsync(RuntimeRpc.Changed, RuntimeManager.Json(runtime));
+                // A reload and a probe can publish the same runtime concurrently.
+                await session.NotifyAsync(RuntimeRpc.Changed, RuntimeManager.Json(_runtimes.Status(runtime.Id) ?? runtime));
             }
             catch (Exception error) when (error is LinkRpcException or LinkClosedException or ObjectDisposedException
                                               or InvalidOperationException or LinkChannelResetException)

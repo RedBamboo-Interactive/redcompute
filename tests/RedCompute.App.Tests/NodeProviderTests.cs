@@ -474,6 +474,18 @@ public sealed class NodeProviderTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Automatic_checks_the_local_provider_even_after_a_recent_running_report()
+    {
+        _registry.ProviderStatuses.Record(_zero, BackendStatus.Running);
+        _zero.Status = BackendStatus.Stopped;
+
+        Assert.Equal(200, (await GenerateAsync(User(Owner), null, noPlacement: true)).Status);
+        Assert.Empty(_zero.Requests);
+        var request = Assert.Single(((ForwardingProvider)NodeProvider(Own).Inner).Requests);
+        Assert.Equal(Own, _jobs.GetJob(request.JobId!.Value)!.NodeId);
+    }
+
+    [Fact]
     public async Task The_default_node_wins_when_available_and_falls_back_when_it_cannot_serve()
     {
         var config = _registry.Get("image-gen")!.Config;

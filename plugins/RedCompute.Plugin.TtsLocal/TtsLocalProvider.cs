@@ -227,8 +227,7 @@ public class TtsLocalProvider : IPluginProvider, ICustomEndpointProvider, IServi
         if (string.IsNullOrEmpty(speaker)) return null;
 
         // An attached node's owner starts its service with the checkpoint already loaded.
-        if (_config.BackendPort is { } port && Host.Network.ResolveServiceUri(new Uri($"http://127.0.0.1:{port}")).Host != "127.0.0.1")
-            return null;
+        if (_config.Extra?.GetValueOrDefault("AttachedNodeRuntime") is true) return null;
 
         using var http = _inner.CreateServiceClient(TimeSpan.FromSeconds(10));
         http.BaseAddress = new Uri(proxyUrl);

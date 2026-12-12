@@ -131,7 +131,11 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
             {
                 if (_entries.TryGetValue(registration.Id, out var existing))
                 {
-                    existing.Registration = registration;
+                    if (existing.Registration != registration)
+                    {
+                        existing.Registration = registration;
+                        changed.Add(View(existing));
+                    }
                     continue;
                 }
                 var entry = new Entry(registration);
@@ -156,9 +160,21 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
                 .Select(e => e.Registration.Id).ToList();
         }
         foreach (var id in gone.Concat(disabled)) await StopCoreAsync(id, "the owner removed or disabled it");
-        lock (_gate) foreach (var id in gone) _entries.Remove(id);
+        var removed = new List<HostRuntime>();
+        lock (_gate)
+        {
+            foreach (var id in gone)
+            {
+                if (_entries.Remove(id, out var entry))
+                    removed.Add(View(entry) with
+                    {
+                        Enabled = false, Status = BackendStatus.Stopped,
+                        StatusDetail = "Removed by the owner.", Capabilities = [],
+                    });
+            }
+        }
         Load();
-        foreach (var id in disabled) RaiseOf(id);
+        foreach (var view in removed) Raise(view);
     }
 
     private void Adopt(Entry entry)
@@ -666,11 +682,6 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
         {
             _env.Log.Warn($"Runtime change: {error.Message}");
         }
-    }
-
-    private void RaiseOf(string id)
-    {
-        if (Status(id) is { } view) Raise(view);
     }
 
     /// <summary>One line of a runtime's output, to its log file on the node (NodeLog serializes its writers).</summary>

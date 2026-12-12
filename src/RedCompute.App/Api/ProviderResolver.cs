@@ -73,12 +73,16 @@ public static class ProviderResolver
             var provider = isLocal
                 ? (requestedProvider is null ? entry.ActiveProvider : entry.Providers.GetValueOrDefault(requestedProvider))
                 : FindOnNode(entry, requestedProvider, node.Id);
-            if (provider is not null && await CapabilityPreflight.AdmitAsync(registry, provider, ct) == BackendStatus.Running)
-            {
-                var why = node.Id == preferred ? PlacementResolution.Default
-                    : isLocal ? PlacementResolution.Local : PlacementResolution.Automatic;
-                return (provider, new PlacementResolution(node.Id, isLocal, why));
-            }
+            if (provider is null) continue;
+            // Automatic needs current readiness to choose between nodes. A cached local Running reading can
+            // outlive an operator stopping that backend and conceal a ready remote provider.
+            var status = isLocal ? await registry.ProviderStatuses.ProbeAsync(provider, ct)
+                : await CapabilityPreflight.AdmitAsync(registry, provider, ct);
+            if (status != BackendStatus.Running) continue;
+
+            var why = node.Id == preferred ? PlacementResolution.Default
+                : isLocal ? PlacementResolution.Local : PlacementResolution.Automatic;
+            return (provider, new PlacementResolution(node.Id, isLocal, why));
         }
         return null;
     }
