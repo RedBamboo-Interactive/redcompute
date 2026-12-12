@@ -41,6 +41,7 @@ public sealed partial class NodeCommands
             Id = runtimeId,
             Kind = SessionRuntimeProtocol.Kind,
             Managed = HostRuntimeManagement.Attach,
+            ProvisionedSessionWorker = true,
             Port = runtimePort,
             AddedAt = env.Time.GetUtcNow(),
         };
@@ -68,7 +69,7 @@ public sealed partial class NodeCommands
         };
         var registered = registry.Load().FirstOrDefault(candidate => candidate.Id == runtimeId);
         if (registered is not null && (registered.Kind != registration.Kind || registered.Port != runtimePort
-            || registered.Managed != registration.Managed))
+            || registered.Managed != registration.Managed || !registered.ProvisionedSessionWorker))
             throw new NodeCommandException("runtime_exists", "That runtime id is already registered with different settings.");
 
         var configPath = Path.Combine(root, "config.json");

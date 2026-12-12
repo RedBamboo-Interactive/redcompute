@@ -59,6 +59,12 @@ public sealed class ExecutionHostGuardTests
             "RedCompute.Node.Assets.ConfinedFile",
             "RedCompute.Node.Assets.ConfinedFolder",
         ]),
+        ("node-side: Leaf Node scratch settings and allocation receipts use private modes, same-user ACLs, exclusive file leases and write probes on the selected volume", [
+            "RedCompute.Core.Storage.LeafNodeScratch",
+        ]),
+        ("node-side: session worker provisioning records an owner-only configuration and its exclusive write lease under Leaf Node's data folder", [
+            "RedCompute.Node.NodeCommands",
+        ]),
         ("node-side: leaf-node kills the tree of a runtime it started and re-adopted with no containment tree (Linux), after checking its PID and creation time through the host (the host's KillIdentity reads creation times on Windows only)", [
             "RedCompute.Node.Runtimes.RuntimeManager",
         ]),

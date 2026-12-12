@@ -68,9 +68,12 @@ internal sealed partial class RemoteSessionRuntimeConfiguration
             if (Path.IsPathRooted(relative) || relative == ".."
                 || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
                 continue;
-            for (DirectoryInfo? directory = new(full); directory is not null; directory = directory.Parent)
+            for (string? directory = full; directory is not null; directory = Path.GetDirectoryName(directory))
             {
-                if (!directory.Exists || (directory.Attributes & FileAttributes.ReparsePoint) != 0) return false;
+                var location = _host.Path(directory);
+                if (!_host.Files.DirectoryExists(location)
+                    || (_host.Files.GetAttributes(location) & FileAttributes.ReparsePoint) != 0)
+                    return false;
             }
             return true;
         }

@@ -17,7 +17,7 @@ public static class RuntimeKinds
     public static IReadOnlyList<string> Capabilities(string kind) => kind switch
     {
         ComfyUi => ["image-gen"],
-        SessionRuntimeProtocol.Kind => [SessionRuntimeProtocol.Kind, SessionRuntimeProtocol.BindingMoveCapability, SessionRuntimeProtocol.ManagedStartCapability],
+        SessionRuntimeProtocol.Kind => [SessionRuntimeProtocol.Kind, SessionRuntimeProtocol.BindingMoveCapability],
         _ => [],
     };
 }
@@ -54,6 +54,9 @@ public sealed record RuntimeRegistration
     /// <c>--accept-graphs-run-installed-nodes</c> (design 2.5). A ComfyUI without it is never registered.
     /// </summary>
     public bool AcceptedGraphsRunInstalledNodes { get; init; }
+
+    /// <summary>True only for a session runtime configured by the owner through runtime provision.</summary>
+    public bool ProvisionedSessionWorker { get; init; }
 
     public DateTimeOffset AddedAt { get; init; }
 

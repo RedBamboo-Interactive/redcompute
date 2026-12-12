@@ -21,6 +21,8 @@ using RedCompute.PluginSdk;
 
 namespace RedCompute.App.Api.Endpoints;
 
+public sealed record NodeScratchLocationView(string Root);
+
 /// <param name="LegacyNodeId">
 /// The node a record stored before node ids existed belongs to: every response already reports such a
 /// record under this id. Equal to node zero's id unless its identity was recreated.
@@ -228,11 +230,13 @@ public static class NodeEndpoints
 
         endpoints.MapGet("/nodes/{id}/scratch-location",
             "Read the effective session scratch root on this paired node over its encrypted link. The node owner only.",
-            (string id, HttpContext context) => ScratchLocationAsync(id, context, update: false));
+            (string id, HttpContext context) => ScratchLocationAsync(id, context, update: false))
+            .WithResponse(SchemaOf<NodeScratchLocationView>());
         endpoints.MapPut("/nodes/{id}/scratch-location",
             "Set the local session scratch folder for future allocations on this paired node. Existing sessions retain their allocated folder. The node owner must be present.",
             (string id, HttpContext context) => ScratchLocationAsync(id, context, update: true))
-            .WithParam("root", "string", description: "Absolute local folder on the selected node.", required: true, location: ParamLocation.Body);
+            .WithParam("root", "string", description: "Absolute local folder on the selected node.", required: true, location: ParamLocation.Body)
+            .WithResponse(SchemaOf<NodeScratchLocationView>());
 
         async Task<IResult> ScratchLocationAsync(string id, HttpContext context, bool update)
         {
@@ -270,7 +274,7 @@ public static class NodeEndpoints
                     || location.ValueKind != JsonValueKind.String || location.GetString() is not { Length: > 0 and <= 1024 } folder
                     || folder.Any(char.IsControl))
                     return Error(StatusCodes.Status502BadGateway, "invalid_node_reply", "The node did not return a scratch folder.");
-                return Results.Json(new { root = folder });
+                return Results.Json(new NodeScratchLocationView(folder));
             }
             catch (LinkRpcException error)
             {
