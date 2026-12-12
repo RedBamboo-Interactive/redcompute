@@ -47,7 +47,7 @@ public sealed class StorageGuardTests
         // ---- RedLeaf's own anchor, read only: not RedCompute data, and it never moves with RedCompute's data root ----------
         ("src/RedCompute.App/Services/AssetHomeDeployGuard.cs", "LocalApplicationData", 1,
             "%LOCALAPPDATA%\\RedLeaf\\update: a development RedLeaf kernel's update directory (LeafStorage.ReleaseStateRoot, "
-            + "the anchor); the deploy guard only checks asset-home-fence.json and its .bak exist there"),
+            + "the anchor); the deploy guard checks the asset-home and page-codec floor markers and their .bak files there"),
         // Not listed because they never name a folder: LocalExecutionHost's pass-through
         // GetFolderPath(folder) and its one-shot temp directories (Path.GetTempPath, caller-scoped
         // and deleted by the caller), ~/.claude, ~/.codex and ~/.local/share/opencode (UserProfile,

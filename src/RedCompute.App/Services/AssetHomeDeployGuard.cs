@@ -53,6 +53,9 @@ public sealed class AssetHomeDeployGuard
     public const string MarkerFileName = "leaf-compat.json";
     public const string NodeHomesCapability = "asset-home-node.v1";
     public const string FenceFileName = "asset-home-fence.json";
+    internal const string PageVersionCapability = "page-version-codec.v1";
+    internal const string PageVersionFloor = "page-version-codec-floor.json";
+    internal const string PageVersionRefusal = "page_version_incompatible_build";
     internal const string NodeHomesRoute = "api/system/assets/node-homes";
     private const int MarkerMaxBytes = 64 * 1024;
 
@@ -60,13 +63,15 @@ public sealed class AssetHomeDeployGuard
     private readonly Func<CancellationToken, Task<NodeHomesAnswer>> _readNodeHomes;
     private readonly Func<bool> _fencePresent;
     private readonly Action<string> _log;
+    private readonly string? _updateDirectory;
 
     public AssetHomeDeployGuard(
         Func<string, bool> stageIsCompatible,
         Func<CancellationToken, Task<NodeHomesAnswer>> readNodeHomes,
         Func<bool> fencePresent,
-        Action<string> log)
+        Action<string> log, string? updateDirectory = null)
     {
+        _updateDirectory = updateDirectory;
         _stageIsCompatible = stageIsCompatible;
         _readNodeHomes = readNodeHomes;
         _fencePresent = fencePresent;
@@ -83,7 +88,7 @@ public sealed class AssetHomeDeployGuard
             Timeout = TimeSpan.FromSeconds(10),
         };
         var updateDirectory = DevelopmentUpdateDirectory();
-        return new(StageIsCompatible, ct => ReadNodeHomesAsync(http, ct), () => FencePresent(updateDirectory), log);
+        return new(StageIsCompatible, ct => ReadNodeHomesAsync(http, ct), () => FencePresent(updateDirectory), log, updateDirectory);
     }
 
     /// <summary>
@@ -92,6 +97,12 @@ public sealed class AssetHomeDeployGuard
     /// </summary>
     public async Task<AssetHomeDeployRefusal?> CheckAsync(string leafStageDirectory, CancellationToken ct)
     {
+        // Both admission and the post-drain check use this path. The staged checkout's own
+        // deploy script can predate the codec, so the running Compute must enforce the floor.
+        if (_updateDirectory is not null && FencePresent(_updateDirectory, PageVersionFloor)
+            && !StageHasCapability(leafStageDirectory, PageVersionCapability))
+            return new(PageVersionRefusal, "The selected RedLeaf build cannot read this installation's encoded page history.");
+
         bool compatible;
         try { compatible = _stageIsCompatible(leafStageDirectory); }
         catch (Exception ex) when (ex is not OperationCanceledException) { compatible = false; }
@@ -135,7 +146,9 @@ public sealed class AssetHomeDeployGuard
     /// exactly the string <see cref="NodeHomesCapability"/>. Anything else (missing, unreadable, too large, malformed, another
     /// schema) is false.
     /// </summary>
-    public static bool StageIsCompatible(string leafStageDirectory)
+    public static bool StageIsCompatible(string leafStageDirectory) => StageHasCapability(leafStageDirectory, NodeHomesCapability);
+
+    private static bool StageHasCapability(string leafStageDirectory, string capability)
     {
         try
         {
@@ -150,7 +163,7 @@ public sealed class AssetHomeDeployGuard
                 && root.TryGetProperty("capabilities", out var capabilities)
                 && capabilities.ValueKind == JsonValueKind.Array
                 && capabilities.EnumerateArray().Any(item => item.ValueKind == JsonValueKind.String
-                    && string.Equals(item.GetString(), NodeHomesCapability, StringComparison.Ordinal));
+                    && string.Equals(item.GetString(), capability, StringComparison.Ordinal));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
             or ArgumentException or NotSupportedException)
@@ -172,9 +185,11 @@ public sealed class AssetHomeDeployGuard
     /// The fence or its <c>.bak</c> exists in <paramref name="updateDirectory"/>. Only those two names are looked at, and only
     /// their attributes; anything but "not found" (access denied, an I/O error) counts as present (fails closed).
     /// </summary>
-    public static bool FencePresent(string updateDirectory)
+    public static bool FencePresent(string updateDirectory) => FencePresent(updateDirectory, FenceFileName);
+
+    private static bool FencePresent(string updateDirectory, string fileName)
     {
-        var path = Path.Combine(updateDirectory, FenceFileName);
+        var path = Path.Combine(updateDirectory, fileName);
         foreach (var file in new[] { path, path + ".bak" })
         {
             try

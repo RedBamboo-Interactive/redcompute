@@ -40,6 +40,7 @@ public sealed class MaintenanceDeploymentAssetHomeTests : IDisposable
         Directory.CreateDirectory(Path.Combine(_root, "redcompute"));
         Directory.CreateDirectory(_receipts);
         Directory.CreateDirectory(_stage);
+        Directory.CreateDirectory(_update);
         File.WriteAllText(Path.Combine(_leafRoot, "handoff-staged.ps1"), "throw 'A test must never run the real handoff'");
     }
 
@@ -83,6 +84,45 @@ public sealed class MaintenanceDeploymentAssetHomeTests : IDisposable
         Assert.Equal("failed", receipt.RootElement.GetProperty("state").GetString());
         Assert.Equal(AssetHomeDeployRefusal.IncompatibleBuild, receipt.RootElement.GetProperty("code").GetString());
         Assert.Contains("moved-during-drain.png", receipt.RootElement.GetProperty("error").GetString());
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(".bak")]
+    public async Task Encoded_history_refuses_an_asset_compatible_kernel_before_drain(string suffix)
+    {
+        File.WriteAllText(Path.Combine(_stage, AssetHomeDeployGuard.MarkerFileName), AssetHomeDeployGuardTests.CompatibleMarker);
+        File.WriteAllText(Path.Combine(_update, AssetHomeDeployGuard.PageVersionFloor + suffix), "unreadable");
+        var coordinator = Coordinator();
+        var admission = await coordinator.ArmAsync(Request("codec"), CancellationToken.None);
+        Assert.False(admission.Accepted);
+        Assert.Equal(AssetHomeDeployGuard.PageVersionRefusal, admission.Error);
+        Assert.Equal(0, _rowsAsked);
+        AssertNothingStarted(coordinator);
+    }
+
+    [Fact]
+    public async Task The_first_encoded_write_during_drain_refuses_the_old_kernel_before_handoff()
+    {
+        File.WriteAllText(Path.Combine(_stage, AssetHomeDeployGuard.MarkerFileName), AssetHomeDeployGuardTests.CompatibleMarker);
+        _duringDrain = () => File.WriteAllText(Path.Combine(_update, AssetHomeDeployGuard.PageVersionFloor), "{}");
+        var coordinator = Coordinator();
+        Assert.True((await coordinator.ArmAsync(Request("last-write"), CancellationToken.None)).Accepted);
+        await UntilSettledAsync(coordinator);
+        Assert.False(File.Exists(_sentinel));
+        using var receipt = JsonDocument.Parse(File.ReadAllText(ReceiptPath("last-write")));
+        Assert.Equal(AssetHomeDeployGuard.PageVersionRefusal, receipt.RootElement.GetProperty("code").GetString());
+    }
+
+    [Fact]
+    public async Task A_codec_capable_kernel_can_replace_a_kernel_with_encoded_history()
+    {
+        File.WriteAllText(Path.Combine(_stage, AssetHomeDeployGuard.MarkerFileName),
+            """{"schemaVersion":1,"capabilities":["asset-home-node.v1","page-version-codec.v1"]}""");
+        File.WriteAllText(Path.Combine(_update, AssetHomeDeployGuard.PageVersionFloor), "{}");
+        var coordinator = Coordinator();
+        Assert.True((await coordinator.ArmAsync(Request("readable"), CancellationToken.None)).Accepted);
+        await AssertLaunchedAsync(coordinator);
     }
 
     [Fact]
@@ -181,7 +221,7 @@ public sealed class MaintenanceDeploymentAssetHomeTests : IDisposable
                 return Task.FromResult(_rows);
             },
             () => AssetHomeDeployGuard.FencePresent(_update),
-            _log.Enqueue);
+            _log.Enqueue, _update);
         var coordinator = new MaintenanceDeploymentCoordinator(new CapabilityRegistry(), (message, _) => _log.Enqueue(message),
             TimeSpan.FromMilliseconds(200), TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(5), guard,
             new MaintenanceDeploymentSeams(Path.Combine(_root, "redcompute"), _leafRoot, FakeHandoff, _checkpoint));
