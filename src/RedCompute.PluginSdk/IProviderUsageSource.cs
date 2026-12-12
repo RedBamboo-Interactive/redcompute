@@ -18,7 +18,20 @@ public sealed record ProviderUsageSnapshot(
     string? PlanType,
     DateTimeOffset FetchedAt,
     IReadOnlyList<ProviderUsageBucket> Buckets,
-    int? ResetCreditsAvailable = null);
+    int? ResetCreditsAvailable = null)
+{
+    // Details can be capped. The count is authoritative. Null in a supplied list means no expiry.
+    public IReadOnlyList<DateTimeOffset?>? ResetCreditExpirations { get; init; }
+    public Guid? ResetOffer { get; init; }
+}
+
+/// <summary>Optional account action. The offer binds confirmation to the first displayed credit.</summary>
+public interface IProviderUsageReset : IProviderUsageSource
+{
+    Task<ProviderResetOutcome> ResetUsageAsync(Guid offer, Guid idempotencyKey, CancellationToken ct);
+}
+
+public enum ProviderResetOutcome { Reset, NothingToReset, NoCredit, AlreadyRedeemed, OfferChanged }
 
 public sealed record ProviderUsageBucket(
     string Id,

@@ -407,18 +407,22 @@ public static partial class UnifiedSessionEndpoints
             return Results.Json(providers);
         });
 
+        IProviderUsageSource? UsageSource(string provider)
+        {
+            var backend = _providerConfig is null
+                ? provider
+                : _providerConfig.Resolve(_providerConfig.ResolveReference(provider)).Backend;
+            return FindProviderUsageSource(registry.FindProviders<IProviderUsageSource>(), provider, backend);
+        }
+
         endpoints.MapGet("/ai-session/providers/{provider}/usage",
-            "Read normalized provider-wide subscription and quota windows for the authenticated user. Providers without account usage support return 404.",
+            "Read subscription windows and resetCreditsAvailable. Optional resetCreditExpirations are earliest first (null means no expiry, details may be partial). An interactive admin may receive resetOffer for the first credit.",
             async (HttpContext ctx, string provider) =>
         {
             if (ResolveUserId(ctx) is null)
                 return Error(401, "unauthorized", "Authentication required to read provider usage");
 
-            var backendReference = _providerConfig is null
-                ? provider
-                : _providerConfig.Resolve(_providerConfig.ResolveReference(provider)).Backend;
-            var source = FindProviderUsageSource(
-                registry.FindProviders<IProviderUsageSource>(), provider, backendReference);
+            var source = UsageSource(provider);
             if (source is null)
                 return Error(404, "usage_not_supported", $"Provider '{provider}' does not expose account usage");
 
@@ -428,7 +432,8 @@ public static partial class UnifiedSessionEndpoints
                 var snapshot = await source.GetProviderUsageAsync(forceRefresh, ctx.RequestAborted);
                 return snapshot is null
                     ? Error(503, "usage_unavailable", $"Provider '{provider}' did not return account usage")
-                    : Results.Json(snapshot);
+                    : Results.Json(source is IProviderUsageReset && CanResetUsage(ctx)
+                        ? snapshot : snapshot with { ResetOffer = null });
             }
             catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
             {
@@ -442,6 +447,13 @@ public static partial class UnifiedSessionEndpoints
         })
             .WithParam("provider", "string", description: "AI session provider id or configured provider reference", enumValues: usageProviderEnum)
             .WithParam("refresh", "boolean", description: "Bypass the short provider cache", defaultValue: false, location: ParamLocation.Query);
+
+        endpoints.MapPost("/ai-session/providers/{provider}/usage/reset",
+            "Use one confirmed account reset as an interactive admin. Returns outcome reset, nothingToReset, noCredit, alreadyRedeemed or offerChanged. Refresh usage before another attempt.",
+            (HttpContext ctx, string provider) => ResetUsageAsync(ctx, provider, UsageSource))
+            .WithParam("provider", "string", required: true, location: ParamLocation.Path, description: "Provider reference used for the usage read")
+            .WithParam("resetOffer", "string", required: true, location: ParamLocation.Body, description: "Offer from the confirmed usage snapshot")
+            .WithParam("X-Idempotency-Key", "string", required: true, location: ParamLocation.Header, description: "UUID for this attempt. Reuse on retry.");
 
         MapSessionRead(endpoints, "/ai-session/sessions",
             "List sessions across providers: Active and Starting first, then dormant history; newest StartedAt first within each group. Authorization and source filtering precede the requested limit. " +
@@ -3265,6 +3277,41 @@ public static partial class UnifiedSessionEndpoints
             .Where(provider => inferenceProviderSlugs.Contains(provider.Slug)
                 || provider.Capabilities.Contains("ai-inference", StringComparer.OrdinalIgnoreCase))
             .ToList();
+    }
+
+    internal static bool CanResetUsage(HttpContext ctx)
+        => ComputeResourceAccess.IsPersonPresent(ctx)
+           && ExecutionIdentityClaims.ReadRoles(ctx.User).Contains("admin", StringComparer.OrdinalIgnoreCase);
+
+    internal static async Task<IResult> ResetUsageAsync(HttpContext ctx, string provider,
+        Func<string, IProviderUsageSource?> resolve)
+    {
+        if (!CanResetUsage(ctx))
+            return Error(403, "forbidden", "An interactive administrator is required to use a reset");
+        if (!Guid.TryParseExact(ctx.Request.Headers["X-Idempotency-Key"], "D", out var key) || key == Guid.Empty)
+            return Error(400, "invalid_key", "An X-Idempotency-Key UUID is required");
+        if (!ctx.Request.HasJsonContentType())
+            return Error(400, "invalid_offer", "A JSON reset offer is required");
+        JsonElement body;
+        try { body = await ctx.Request.ReadFromJsonAsync<JsonElement>(ctx.RequestAborted); }
+        catch (JsonException) { return Error(400, "invalid_offer", "Invalid reset request"); }
+        if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("resetOffer", out var value)
+            || value.ValueKind != JsonValueKind.String || !value.TryGetGuid(out var offer) || offer == Guid.Empty)
+            return Error(400, "invalid_offer", "Confirm a current reset offer");
+        if (resolve(provider) is not IProviderUsageReset source)
+            return Error(404, "reset_not_supported", "This provider does not support account resets");
+
+        try
+        {
+            var outcome = await source.ResetUsageAsync(offer, key, ctx.RequestAborted);
+            return Results.Json(new { outcome = JsonNamingPolicy.CamelCase.ConvertName(outcome.ToString()) });
+        }
+        catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested) { return Results.Empty; }
+        catch (Exception)
+        {
+            // Provider errors can contain credit identifiers. A lost reply is ambiguous.
+            return Error(503, "reset_unconfirmed", "Could not confirm the reset. Check usage before trying again.");
+        }
     }
 
     internal static IProviderUsageSource? FindProviderUsageSource(

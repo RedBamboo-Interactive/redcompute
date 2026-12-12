@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using RedCompute.PluginSdk;
 using RedCompute.PluginSdk.Hosting;
@@ -62,6 +64,48 @@ internal sealed class CodexAccountUsageService
         }
     }
 
+    public async Task<ProviderResetOutcome> ResetAsync(Guid offer, Guid idempotencyKey, CancellationToken ct)
+    {
+        await _refreshGate.WaitAsync(ct);
+        try
+        {
+            return await LaunchGate.RunWhenInstallIdleAsync(async spawned =>
+            {
+                await using var connection = await CodexAppServerConnection.StartAsync(
+                    _config.CodexPath, workingDirectory: null, _log, ct: ct, spawned: spawned, host: _host);
+                return await RedeemAsync(offer, idempotencyKey,
+                    (method, args) => connection.SendRequestAsync(method, args, timeoutSeconds: 30, ct: ct));
+            }, ct);
+        }
+        finally
+        {
+            // Even a timeout may have spent the credit. Notifications only update quota windows.
+            lock (_cacheLock) _cacheIsComplete = false;
+            _refreshGate.Release();
+        }
+    }
+
+    internal static async Task<ProviderResetOutcome> RedeemAsync(Guid offer, Guid idempotencyKey,
+        Func<string, object?, Task<JsonElement>> send)
+    {
+        // Never let the provider substitute another credit after expiry or redemption elsewhere.
+        var current = await send("account/rateLimits/read", null);
+        var (count, credits) = ReadCredits(current);
+        if (count is not > 0 || credits.Count == 0 || credits[0].Offer != offer)
+            return ProviderResetOutcome.OfferChanged;
+
+        var result = await send("account/rateLimitResetCredit/consume",
+            new { creditId = credits[0].Id, idempotencyKey });
+        return ReadString(result, "outcome") switch
+        {
+            "reset" => ProviderResetOutcome.Reset,
+            "nothingToReset" => ProviderResetOutcome.NothingToReset,
+            "noCredit" => ProviderResetOutcome.NoCredit,
+            "alreadyRedeemed" => ProviderResetOutcome.AlreadyRedeemed,
+            _ => throw new InvalidDataException("Unrecognized usage reset outcome")
+        };
+    }
+
     public void ApplyNotification(JsonElement parameters)
     {
         if (!parameters.TryGetProperty("rateLimits", out var rateLimits)
@@ -95,7 +139,7 @@ internal sealed class CodexAccountUsageService
                     Buckets = buckets,
                 };
             }
-            _cacheExpiresAt = now + CacheLifetime;
+            // A busy session must not extend the lifetime of the account's reset details.
         }
     }
 
@@ -104,7 +148,9 @@ internal sealed class CodexAccountUsageService
         lock (_cacheLock)
         {
             snapshot = _cached;
-            return _cacheIsComplete && snapshot is not null && DateTimeOffset.UtcNow < _cacheExpiresAt;
+            var now = DateTimeOffset.UtcNow;
+            return _cacheIsComplete && snapshot is not null && now < _cacheExpiresAt
+                && !(snapshot.ResetCreditExpirations?.FirstOrDefault() <= now);
         }
     }
 
@@ -139,13 +185,53 @@ internal sealed class CodexAccountUsageService
             && legacyRateLimits.ValueKind == JsonValueKind.Object)
             planType = ReadString(legacyRateLimits, "planType");
 
-        int? resetCredits = null;
-        if (result.TryGetProperty("rateLimitResetCredits", out var reset)
-            && reset.ValueKind == JsonValueKind.Object)
-            resetCredits = ReadInt(reset, "availableCount");
-
+        var (count, credits) = ReadCredits(result);
         return new ProviderUsageSnapshot(
-            "codex", "Codex", planType, DateTimeOffset.UtcNow, buckets, resetCredits);
+            "codex", "Codex", planType, DateTimeOffset.UtcNow, buckets, count)
+        {
+            ResetCreditExpirations = credits.Count == 0 ? null : credits.Select(c => c.ExpiresAt).ToArray(),
+            ResetOffer = credits.FirstOrDefault()?.Offer
+        };
+    }
+
+    // Only a process-local fingerprint leaves the plugin. Restarting invalidates outstanding offers.
+    private static readonly byte[] OfferKey = RandomNumberGenerator.GetBytes(32);
+    private sealed record Credit(string Id, DateTimeOffset? ExpiresAt)
+    {
+        public Guid Offer => new(HMACSHA256.HashData(OfferKey, Encoding.UTF8.GetBytes(Id)).AsSpan(0, 16));
+    }
+
+    private static (int? Count, List<Credit> Credits) ReadCredits(JsonElement result)
+    {
+        if (!result.TryGetProperty("rateLimitResetCredits", out var reset)
+            || reset.ValueKind != JsonValueKind.Object)
+            return (null, []);
+        var count = ReadInt(reset, "availableCount");
+        if (count is not > 0 || !reset.TryGetProperty("credits", out var rows)
+            || rows.ValueKind != JsonValueKind.Array)
+            return (count, []);
+
+        var credits = new List<Credit>();
+        var now = DateTimeOffset.UtcNow;
+        foreach (var row in rows.EnumerateArray())
+        {
+            if (row.ValueKind != JsonValueKind.Object || ReadString(row, "status") != "available"
+                || ReadString(row, "resetType") != "codexRateLimits"
+                || ReadString(row, "id") is not { Length: > 0 } id || string.IsNullOrWhiteSpace(id)
+                || !row.TryGetProperty("expiresAt", out var expiry))
+                continue;
+            DateTimeOffset? expiresAt = null;
+            if (expiry.ValueKind != JsonValueKind.Null)
+            {
+                if (ReadLong(row, "expiresAt") is not { } seconds) continue;
+                try { expiresAt = DateTimeOffset.FromUnixTimeSeconds(seconds); }
+                catch (ArgumentOutOfRangeException) { continue; }
+                if (expiresAt <= now) continue;
+            }
+            credits.Add(new Credit(id, expiresAt));
+        }
+        return (count, credits.OrderBy(c => c.ExpiresAt ?? DateTimeOffset.MaxValue)
+            .ThenBy(c => c.Id, StringComparer.Ordinal).DistinctBy(c => c.Id).Take(count.Value).ToList());
     }
 
     private static string? ReadBucketPlan(JsonElement result, string id)

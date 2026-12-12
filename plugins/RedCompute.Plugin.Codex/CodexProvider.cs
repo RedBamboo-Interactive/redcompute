@@ -12,7 +12,7 @@ using RedCompute.PluginSdk.Hosting.Local;
 namespace RedCompute.Plugin.Codex;
 
 public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEventSource, IJobExtendedProvider,
-    ISessionProvider, IIdleSessionParkingProvider, IImageAttachmentSupportProvider, IProviderUsageSource,
+    ISessionProvider, IIdleSessionParkingProvider, IImageAttachmentSupportProvider, IProviderUsageReset,
     ICliVersionManagedProvider, ISessionInferenceSettings, IReusableToolFreeCompletionProvider, ICarriedSessionProvider
 {
     private readonly string _capabilitySlug;
@@ -262,6 +262,8 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
     public Task<BackendStatus> GetStatusAsync(CancellationToken ct = default) => Task.FromResult(BackendStatus.Running);
     public Task<ProviderUsageSnapshot?> GetProviderUsageAsync(bool forceRefresh = false, CancellationToken ct = default)
         => _accountUsage.GetAsync(forceRefresh, ct);
+    public Task<ProviderResetOutcome> ResetUsageAsync(Guid offer, Guid idempotencyKey, CancellationToken ct)
+        => _accountUsage.ResetAsync(offer, idempotencyKey, ct);
     public string? GetProxyTargetUrl() => null;
     public Task<JobResult?> ExecuteAsync(JobRequest request, CancellationToken ct = default) => Task.FromResult<JobResult?>(null);
     public async ValueTask DisposeAsync()
