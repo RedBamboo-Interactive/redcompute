@@ -34,7 +34,6 @@ public sealed class SunoProvider : IPluginProvider
     // https://old-docs.sunoapi.org/file-upload-api/upload-file-stream/
     private const string OfficialApiOrigin = "https://api.sunoapi.org:443";
     private const string SourceUploadEndpoint = "https://sunoapiorg.redpandaai.co/api/file-stream-upload";
-    private const int MaxSourceAudioBytes = 16 * 1024 * 1024;
     private readonly ProviderConfig _config;
     private readonly string _capabilitySlug;
     private readonly Action<string> _log;
@@ -63,11 +62,12 @@ public sealed class SunoProvider : IPluginProvider
     {
         ["operation"] = new() { Type = "string", Required = false, Default = "generate", Description = "generate, upload_cover, sounds, extend, split_stem, split_stem_advanced, separate_vocal, wav, or recover" },
         ["uploadUrl"] = new() { Type = "string", Required = false, Description = "Public HTTPS source audio URL for upload_cover (maximum 8 minutes); mutually exclusive with taskId + audioId. Local asset URLs are not reachable by Suno." },
-        ["sourceAudioBase64"] = new() { Type = "string", Required = false, Description = "WAV or MP3 source bytes for upload_cover, plain Base64, maximum 16 MiB. Exclusive with uploadUrl or taskId + audioId. Official SunoAPI only: uploads to its fixed documented companion host before submitting the cover. Never accepts a local path." },
-        ["sourceAudioFormat"] = new() { Type = "string", Required = false, Description = "wav or mp3, required with sourceAudioBase64" },
+        [MusicSourceAudio.AssetId] = new() { Type = "string", Required = false, Description = "Leaf WAV or MP3 asset ID for upload_cover, maximum 16 MiB. Signed Leaf access is required to use it as the source. With uploadUrl or a provider track, this field records lineage." },
+        [MusicSourceAudio.LegacyBase64] = new() { Type = "string", Required = false, Description = "Legacy plain Base64 WAV or MP3 for upload_cover, maximum 16 MiB. Signed Leaf access required. The job stores a verified asset reference." },
+        [MusicSourceAudio.Format] = new() { Type = "string", Required = false, Description = "wav or mp3, required with inline source audio and inferred from a Leaf asset when omitted" },
+        [MusicSourceAudio.SizeBytes] = new() { Type = "integer", Required = false, Description = "Expected source audio byte length" },
         ["sourceDurationSeconds"] = new() { Type = "number", Required = false, Description = "Known source duration for upload_cover; must be greater than zero and at most 480 seconds. The provider also validates the actual upload." },
-        ["sourceAssetId"] = new() { Type = "string", Required = false, Description = "Caller-supplied original Asset reference, retained in cover lineage; not an upload URL or authorization to read an Asset" },
-        ["sourceAudioSha256"] = new() { Type = "string", Required = false, Description = "Caller-supplied SHA256 of rendered source audio, retained in cover lineage" },
+        [MusicSourceAudio.Sha256] = new() { Type = "string", Required = false, Description = "Expected SHA256 of rendered source audio, verified before file upload" },
         ["audioWeight"] = new() { Type = "number", Required = false, Description = "upload_cover source-audio adherence, from 0 to 1" },
         ["styleWeight"] = new() { Type = "number", Required = false, Description = "upload_cover style adherence, from 0 to 1" },
         ["weirdnessConstraint"] = new() { Type = "number", Required = false, Description = "upload_cover creativity, from 0 to 1" },
@@ -166,6 +166,8 @@ public sealed class SunoProvider : IPluginProvider
             "generate", "upload_cover", "sounds", "extend", "split_stem", "split_stem_advanced", "separate_vocal", "wav", "recover",
         };
         if (!supported.Contains(operation)) errors["operation"] = "unsupported";
+        if (operation != "upload_cover" && parameters.Keys.Any(MusicSourceAudio.IsInlineField))
+            errors[MusicSourceAudio.LegacyBase64] = "source audio is only supported by upload_cover";
         var requestedModel = ProviderHelpers.GetParam<string>(parameters, "model") ?? _model;
         if (operation is "generate" or "extend" && requestedModel is not ("V4" or "V4_5" or "V4_5PLUS" or "V4_5ALL" or "V5" or "V5_5"))
             errors["model"] = "must be V4, V4_5, V4_5PLUS, V4_5ALL, V5, or V5_5";
@@ -174,9 +176,9 @@ public sealed class SunoProvider : IPluginProvider
         {
             case "upload_cover":
                 ValidateCover(parameters, errors);
-                if (Nonblank(parameters, "sourceAudioBase64") is not null
+                if ((parameters.Keys.Any(MusicSourceAudio.IsInlineField) || MusicSourceAudio.UsesAsset(parameters))
                     && ProviderKeyBindings.Normalize(_baseUrl) != OfficialApiOrigin)
-                    errors["sourceAudioBase64"] = "direct source upload is supported only for the official SunoAPI endpoint; use uploadUrl with a custom endpoint";
+                    errors[MusicSourceAudio.AssetId] = "direct source upload is supported only for the official SunoAPI endpoint; use uploadUrl with a custom endpoint";
                 break;
             case "generate":
                 Require(parameters, errors, "prompt", "style", "title");
@@ -219,6 +221,10 @@ public sealed class SunoProvider : IPluginProvider
     public async Task<JobResult?> ExecuteAsync(JobRequest request, CancellationToken ct = default)
     {
         var validation = ValidateParameters(request.Parameters);
+        if (MusicSourceAudio.UsesAsset(request.Parameters)
+            && Nonblank(request.Parameters, MusicSourceAudio.LegacyBase64) is null
+            && request.Parameters.GetValueOrDefault(MusicSourceAudio.AssetId) is not MusicSourceAudio.VerifiedAsset)
+            validation[MusicSourceAudio.AssetId] = "the Leaf asset must be resolved before execution";
         if (validation.Count > 0)
             return Failure(string.Join("; ", validation.Select(pair => $"{pair.Key}: {pair.Value}")));
         // Serialize submission and balance measurements, but let admitted jobs wait
@@ -310,13 +316,14 @@ public sealed class SunoProvider : IPluginProvider
 
     private async Task<string> SubmitAsync(string operation, Dictionary<string, object?> p, CancellationToken ct)
     {
-        if (operation == "upload_cover" && Nonblank(p, "sourceAudioBase64") is not null)
+        if (operation == "upload_cover" && (Nonblank(p, MusicSourceAudio.LegacyBase64) is not null
+            || p.GetValueOrDefault(MusicSourceAudio.AssetId) is MusicSourceAudio.VerifiedAsset))
         {
             var bytes = ReadSourceAudio(p);
-            p["uploadUrl"] = await UploadSourceAsync(bytes, ProviderHelpers.GetParam<string>(p, "sourceAudioFormat")!, ct);
-            p["sourceAudioSha256"] = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+            p["uploadUrl"] = await UploadSourceAsync(bytes, MusicSourceAudio.Text(p, MusicSourceAudio.Format)!, ct);
+            p[MusicSourceAudio.Sha256] = Convert.ToHexStringLower(SHA256.HashData(bytes));
             p["sourceBytesVerified"] = true;
-            p.Remove("sourceAudioBase64");
+            p.Remove(MusicSourceAudio.LegacyBase64);
         }
         var callbackUrl = ProviderHelpers.GetExtra(_config, "CallbackUrl", CallbackPlaceholder);
         var model = ProviderHelpers.GetParam<string>(p, "model") ?? (operation == "upload_cover" ? "V6" : _model);
@@ -749,16 +756,19 @@ public sealed class SunoProvider : IPluginProvider
             },
         };
         if (coverSource is not null)
+        {
+            var verifiedAsset = coverSource.GetValueOrDefault(MusicSourceAudio.AssetId) as MusicSourceAudio.VerifiedAsset;
             result["source"] = new JsonObject
             {
                 ["kind"] = string.IsNullOrWhiteSpace(ProviderHelpers.GetParam<string>(coverSource, "uploadUrl")) ? "provider_track" : "uploaded_audio",
-                ["assetId"] = ProviderHelpers.GetParam<string>(coverSource, "sourceAssetId"),
+                ["assetId"] = verifiedAsset?.Id ?? ProviderHelpers.GetParam<string>(coverSource, MusicSourceAudio.AssetId),
                 ["sha256"] = ProviderHelpers.GetParam<string>(coverSource, "sourceAudioSha256"),
                 ["taskId"] = ProviderHelpers.GetParam<string>(coverSource, "taskId"),
                 ["audioId"] = ProviderHelpers.GetParam<string>(coverSource, "audioId"),
-                ["referenceAssurance"] = "caller_supplied",
+                ["referenceAssurance"] = verifiedAsset is null ? "caller_supplied" : "verified",
                 ["audioHashVerified"] = ProviderHelpers.GetParam<bool?>(coverSource, "sourceBytesVerified") ?? false,
             };
+        }
         var extras = prepared.Artifacts.Skip(1).Select((artifact, index) => new JobOutputPart
         {
             Suffix = $"_artifact{index + 1}",
@@ -905,15 +915,20 @@ public sealed class SunoProvider : IPluginProvider
         var task = ProviderHelpers.GetParam<string>(p, "taskId");
         var audio = ProviderHelpers.GetParam<string>(p, "audioId");
         var hasUpload = !string.IsNullOrWhiteSpace(upload);
-        var hasBytes = Nonblank(p, "sourceAudioBase64") is not null;
+        var hasBytes = Nonblank(p, MusicSourceAudio.LegacyBase64) is not null;
+        var usesAsset = MusicSourceAudio.UsesAsset(p);
+        var hasAsset = !hasBytes && usesAsset && (p.GetValueOrDefault(MusicSourceAudio.AssetId) is MusicSourceAudio.VerifiedAsset
+            || !string.IsNullOrWhiteSpace(MusicSourceAudio.Text(p, MusicSourceAudio.AssetId)));
         var hasTask = !string.IsNullOrWhiteSpace(task);
         var hasAudio = !string.IsNullOrWhiteSpace(audio);
-        if ((hasUpload ? 1 : 0) + (hasBytes ? 1 : 0) + (hasTask || hasAudio ? 1 : 0) != 1 || hasTask != hasAudio)
-            errors["uploadUrl"] = "provide exactly one source: sourceAudioBase64, uploadUrl, or both taskId and audioId";
+        if ((hasUpload ? 1 : 0) + (hasBytes ? 1 : 0) + (hasAsset ? 1 : 0) + (hasTask || hasAudio ? 1 : 0) != 1 || hasTask != hasAudio)
+            errors["uploadUrl"] = "provide source audio (sourceAssetId or sourceAudioBase64), uploadUrl, or both taskId and audioId";
+        if (usesAsset && !hasBytes && !hasAsset)
+            errors[MusicSourceAudio.AssetId] = "must be a Leaf asset ID";
         if (hasBytes)
         {
             try { ReadSourceAudio(p); }
-            catch (FormatException ex) { errors["sourceAudioBase64"] = ex.Message; }
+            catch (FormatException ex) { errors[MusicSourceAudio.LegacyBase64] = ex.Message; }
         }
         if (hasUpload && (!Uri.TryCreate(upload, UriKind.Absolute, out var uri)
             || uri.Scheme != Uri.UriSchemeHttps || uri.UserInfo.Length > 0 || uri.Fragment.Length > 0
@@ -948,18 +963,10 @@ public sealed class SunoProvider : IPluginProvider
 
     private static byte[] ReadSourceAudio(Dictionary<string, object?> p)
     {
-        var encoded = Nonblank(p, "sourceAudioBase64") ?? throw new FormatException("source audio is required");
-        if (encoded.Length > (MaxSourceAudioBytes + 2) / 3 * 4) throw new FormatException("source audio exceeds 16 MiB");
-        var format = ProviderHelpers.GetParam<string>(p, "sourceAudioFormat");
-        if (format is not ("wav" or "mp3")) throw new FormatException("sourceAudioFormat must be wav or mp3");
-        var bytes = Convert.FromBase64String(encoded);
-        if (bytes.Length is < 12 or > MaxSourceAudioBytes) throw new FormatException("source audio is empty or exceeds 16 MiB");
-        var wav = bytes.AsSpan(0, 4).SequenceEqual("RIFF"u8) && bytes.AsSpan(8, 4).SequenceEqual("WAVE"u8);
-        var mp3 = bytes.AsSpan(0, 3).SequenceEqual("ID3"u8) || (bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0);
-        if (format == "wav" ? !wav : !mp3) throw new FormatException("source audio header does not match its format");
-        if (Nonblank(p, "sourceAudioSha256") is { } expected
-            && !Convert.ToHexString(SHA256.HashData(bytes)).Equals(expected, StringComparison.OrdinalIgnoreCase))
-            throw new FormatException("source audio SHA256 does not match its bytes");
+        var bytes = p.GetValueOrDefault(MusicSourceAudio.AssetId) is MusicSourceAudio.VerifiedAsset asset
+            ? asset.Bytes
+            : MusicSourceAudio.Decode(Nonblank(p, MusicSourceAudio.LegacyBase64) ?? throw new FormatException("source audio is required"));
+        MusicSourceAudio.Verify(bytes, MusicSourceAudio.Text(p, MusicSourceAudio.Format), Nonblank(p, MusicSourceAudio.Sha256));
         return bytes;
     }
 

@@ -180,6 +180,10 @@ public static partial class ExternalJobEndpoints
                     return Results.Json(ToAttempt(job, job.IsIdempotencyReuse),
                         statusCode: job.IsIdempotencyReuse ? StatusCodes.Status200OK : StatusCodes.Status201Created);
                 }
+                catch (InlineMusicInputException ex)
+                {
+                    return Results.UnprocessableEntity(new { error = "inline_music_source_not_allowed", message = ex.Message });
+                }
                 catch (IdempotencyConflictException ex)
                 {
                     return Results.Conflict(new

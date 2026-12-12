@@ -63,6 +63,9 @@ public sealed class NetworkSeamGuardTests
             "RedCompute.App.Api.Endpoints.SuiteTelemetryEndpoints",
             "RedCompute.App.Api.Endpoints.UnifiedSessionEndpoints",
         ]),
+        ("music source credentials go only to RedLeaf on loopback, with redirects, proxy and cookies disabled", [
+            "RedCompute.App.Services.Jobs.LeafMusicSourceAssets",
+        ]),
         ("node-side: leaf-node dials the kernel and calls its pairing API from the node's own machine", [
             "RedCompute.Node.Link.NodeDialer",
             "RedCompute.Node.Pairing.NodeServerClient",

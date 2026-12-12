@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.AspNetCore.Http;
 using RedBamboo.AppHost.Auth;
 
 namespace RedCompute.App.Services;
@@ -11,6 +12,8 @@ namespace RedCompute.App.Services;
 /// </summary>
 internal static class LoopbackDefaults
 {
+    internal static readonly IHttpContextAccessor RequestContext = new HttpContextAccessor();
+
     /// <summary>The base address of a client whose every request names its own absolute URL.</summary>
     internal const string BaseAddress = "http://127.0.0.1";
 
@@ -25,6 +28,8 @@ internal static class LoopbackDefaults
     /// </summary>
     internal static void ReplaceKernelDefault(IServiceCollection services)
     {
+        // The job writer uses the current authenticated request to access Leaf under the caller's bearer.
+        services.AddSingleton(RequestContext);
         var registered = services.LastOrDefault(d => d.ServiceType == typeof(PermissionDataSourceOptions))
             ?.ImplementationInstance as PermissionDataSourceOptions;
         if (registered is not null && !IsLocalhostDefault(registered.RedLeafBaseUrl)) return;

@@ -93,13 +93,22 @@ public class JobTrackingService : IJobTracker
     public event Action<JobRecord>? JobUpdated;
     public event Action<JobLifecycleEvent>? JobEventAppended;
 
-    public JobRecord CreateJob(JobSubmission submission)
+    public JobRecord CreateJob(JobSubmission submission) => CreateOrReuseJob(submission, true)!;
+
+    internal JobRecord? TryReuseJob(JobSubmission submission, bool failOnConflict = true)
+        => CreateOrReuseJob(submission, false, failOnConflict: failOnConflict);
+
+    internal JobRecord CreateJobWithOriginalInput(JobSubmission submission, string originalInput)
+        => CreateOrReuseJob(submission, true, originalInput)!;
+
+    private JobRecord? CreateOrReuseJob(JobSubmission submission, bool createIfMissing, string? originalInput = null,
+        bool failOnConflict = true)
     {
         submission.Provenance.ValidateForNewJob();
         var scope = string.IsNullOrWhiteSpace(submission.IdempotencyScope)
             ? ComputeIdempotencyScope(submission.CapabilitySlug, submission.Provenance)
             : ComputeExplicitIdempotencyScope(submission.IdempotencyScope);
-        var fingerprint = ComputeIdempotencyFingerprint(submission);
+        var fingerprint = ComputeIdempotencyFingerprint(originalInput is null ? submission : submission with { InputJson = originalInput });
 
         JobRecord result = null!;
         var created = false;
@@ -145,12 +154,14 @@ public class JobTrackingService : IJobTracker
                     tx.Commit();
                     result = exact;
                 }
-                else if (candidates.Count > 0)
+                else if (failOnConflict && candidates.Count > 0)
                     throw new IdempotencyConflictException(submission.IdempotencyKey!, candidates[0].Id);
             }
 
             if (reuseEvent == null)
             {
+                if (!createIfMissing) return null;
+                RejectInlineMusicInput(submission.CapabilitySlug, submission.ProviderName, submission.InputJson);
                 result = new JobRecord
                 {
                     CapabilitySlug = submission.CapabilitySlug,
@@ -201,6 +212,7 @@ public class JobTrackingService : IJobTracker
 
     public JobRecord RestoreJob(JobRecord job)
     {
+        RejectInlineMusicInput(job.CapabilitySlug, job.ProviderName, job.InputJson);
         JobLifecycleEvent? createdEvent = null;
         lock (_lock)
         {
@@ -243,6 +255,7 @@ public class JobTrackingService : IJobTracker
     public JobRecord BackfillExternalJob(JobRecord job, DateTimeOffset? scheduledFor,
         string source)
     {
+        RejectInlineMusicInput(job.CapabilitySlug, job.ProviderName, job.InputJson);
         if (!job.ExternalExecution)
             throw new ArgumentException("A historical external job must set ExternalExecution", nameof(job));
         if (!IsTerminal(job.Status))
@@ -1419,6 +1432,22 @@ public class JobTrackingService : IJobTracker
             p.OnBehalfOf.Kind, p.OnBehalfOf.Id, p.OnBehalfOf.Reason, SemanticContext(p));
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(material)));
     }
+
+    private static void RejectInlineMusicInput(string capability, string provider, string input)
+    {
+        if (capability != "music-gen" && !provider.Equals("Suno", StringComparison.OrdinalIgnoreCase)) return;
+        using var json = JsonDocument.Parse(input);
+        if (ContainsInlineMusicInput(json.RootElement))
+            throw new InlineMusicInputException();
+    }
+
+    private static bool ContainsInlineMusicInput(JsonElement value) => value.ValueKind switch
+    {
+        JsonValueKind.Object => value.EnumerateObject().Any(property => MusicSourceAudio.IsInlineField(property.Name)
+            || ContainsInlineMusicInput(property.Value)),
+        JsonValueKind.Array => value.EnumerateArray().Any(ContainsInlineMusicInput),
+        _ => false,
+    };
 
     private static string ComputeIdempotencyScope(string capability, JobProvenance p)
     {

@@ -65,11 +65,27 @@ public sealed partial class CapabilityInvoker : ICapabilityInvoker
         var idempotencyKey = invocation.IdempotencyKey;
 
         JobRecord job;
+        Dictionary<string, object?> executionParameters = body;
         try
         {
-            job = _jobs.CreateJob(new JobSubmission(
+            var submission = new JobSubmission(
                 slug, provider.Name, JsonSerializer.Serialize(body), provenance,
-                idempotencyKey, invocation.JobName, invocation.JobRationale, Placement: invocation.Placement));
+                idempotencyKey, invocation.JobName, invocation.JobRationale, Placement: invocation.Placement);
+            if ((slug == "music-gen" || provider is IPluginProvider { ProviderType: "Suno" })
+                && (body.Keys.Any(MusicSourceAudio.IsInlineField) || MusicSourceAudio.UsesAsset(body)))
+                (job, executionParameters) = await AdmitMusicSourceAsync(submission, provider, body, ct);
+            else
+                job = _jobs.CreateJob(submission);
+        }
+        catch (MusicSourceAssetException ex)
+        {
+            return new CapabilityOutcome { Kind = CapabilityOutcomeKind.Failed, ErrorCode = ex.Code,
+                ErrorStatusCode = ex.Status, Message = ex.Message };
+        }
+        catch (InlineMusicInputException ex)
+        {
+            return new CapabilityOutcome { Kind = CapabilityOutcomeKind.Failed, ErrorCode = "inline_music_source_not_allowed",
+                ErrorStatusCode = 422, Message = ex.Message };
         }
         catch (IdempotencyConflictException ex)
         {
@@ -99,7 +115,7 @@ public sealed partial class CapabilityInvoker : ICapabilityInvoker
             return await InvokeProxyAsync(invocation, job, provider, proxyUrl, body, ct);
 
         var request = GenericCapabilityEndpoints.CreateProviderRequest(
-            job, slug, body, idempotencyKey, provenance, provider, _jobs);
+            job, slug, executionParameters, idempotencyKey, provenance, provider, _jobs);
 
         if (invocation.Async)
         {
