@@ -1,0 +1,74 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using RedCompute.NodeLink;
+using RedCompute.NodeLink.Workspaces;
+
+namespace RedCompute.Node.Workspaces;
+
+/// <summary>The Windows node resolves signed session references through the paired controller and owns the mount.</summary>
+internal sealed class WorkspaceNodeProjection(
+    NodePaths paths, string nodeId, Func<LinkSession?> currentLink) : IAsyncDisposable
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private WorkspaceMountBroker? _broker;
+
+    internal static bool NativeAvailable()
+    {
+        if (!OperatingSystem.IsWindows()) return false;
+        var fallback = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "WinFsp");
+        try
+        {
+            using var machine = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine,
+                Microsoft.Win32.RegistryView.Registry32);
+            using var key = machine.OpenSubKey(@"SOFTWARE\WinFsp");
+            var installed = key?.GetValue("InstallDir") as string;
+            var sideBySide = key?.GetValue("SxsDir") as string;
+            return HasRuntime(sideBySide) || HasRuntime(installed) || HasRuntime(fallback);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return HasRuntime(fallback);
+        }
+    }
+
+    private static bool HasRuntime(string? directory)
+        => !string.IsNullOrWhiteSpace(directory) && File.Exists(Path.Combine(directory, "bin", "winfsp-x64.dll"));
+
+    public static bool IsControlVerb(string? verb)
+        => verb is WorkspaceMountControl.Probe or WorkspaceMountControl.Prepare or WorkspaceMountControl.Release;
+
+    public async Task<JsonObject> HandleControlAsync(JsonObject message, CancellationToken ct)
+    {
+        var request = message.Deserialize<WorkspaceMountControlRequest>(Json);
+        if (request?.Binding is not { } binding || !IsControlVerb(request.Verb) || !binding.Matches(nodeId))
+            throw new InvalidDataException("Invalid workspace mount control request.");
+
+        var broker = LazyInitializer.EnsureInitialized(ref _broker, () => new WorkspaceMountBroker(nodeId,
+            () => currentLink() is { } link && WorkspaceProjectionProtocol.Available(link),
+            async (mount, token) =>
+            {
+                var reply = await ExchangeAsync(new(mount, WorkspaceProjectionOperation.Probe), token);
+                return reply.Status is { StatusCode: 200, WorkspaceId: { } id } ? id : null;
+            },
+            (mount, workspaceId, _) => Task.FromResult(OperatingSystem.IsWindows() ? WinFspWorkspaceMount.Open(paths, mount, workspaceId, ExchangeAsync) : null)));
+        var reply = await broker.HandleAsync(request, ct);
+        return JsonSerializer.SerializeToNode(reply, Json)!.AsObject();
+    }
+
+    private async Task<WorkspaceProjectionReply> ExchangeAsync(WorkspaceProjectionRequest request, CancellationToken ct)
+    {
+        if (currentLink() is not { } link || !WorkspaceProjectionProtocol.Available(link))
+            return WorkspaceProjectionReply.Error(503, "workspace_unavailable");
+        try { return await WorkspaceProjectionLink.ExchangeAsync(link, request, ReadOnlyMemory<byte>.Empty, ct); }
+        catch (LinkChannelResetException) { return WorkspaceProjectionReply.Error(503, "workspace_unavailable"); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return WorkspaceProjectionReply.Error(503, "workspace_unavailable");
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_broker is { } broker) await broker.DisposeAsync();
+    }
+}

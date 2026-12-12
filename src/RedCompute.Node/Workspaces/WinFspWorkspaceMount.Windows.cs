@@ -1,0 +1,267 @@
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Fsp;
+using Fsp.Interop;
+using RedCompute.Node.Assets;
+using RedCompute.NodeLink.Workspaces;
+using VolumeFileInfo = Fsp.Interop.FileInfo;
+
+namespace RedCompute.Node.Workspaces;
+
+[SupportedOSPlatform("windows")]
+internal sealed class WinFspWorkspaceMount(FileSystemHost host, Guid workspaceId, string path) : IWorkspaceMount
+{
+    private FileSystemHost? _host = host;
+    public Guid WorkspaceId => workspaceId;
+    public string Path => path;
+    public bool IsMounted => Volatile.Read(ref _host) is not null;
+
+    internal static IWorkspaceMount? Open(NodePaths paths, WorkspaceMountBinding binding, Guid workspaceId,
+        Func<WorkspaceProjectionRequest, CancellationToken, Task<WorkspaceProjectionReply>> request)
+    {
+        var parent = new DirectoryInfo(System.IO.Path.Combine(paths.Data, "workspace-mounts"));
+        if (parent.LinkTarget is not null || parent.Exists && (parent.Attributes & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("The workspace mount root must be an ordinary directory.");
+        var security = AssetStore.OwnerOnly();
+        if (parent.Exists) parent.SetAccessControl(security);
+        else parent.Create(security);
+
+        var name = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(binding))).ToLowerInvariant();
+        var path = System.IO.Path.Combine(parent.FullName, name);
+        var target = new DirectoryInfo(path);
+        if (target.Exists || target.LinkTarget is not null || File.Exists(path)) return null;
+
+        var fileSystem = new RemoteWorkspaceFileSystem(binding, workspaceId, request, security.GetSecurityDescriptorBinaryForm());
+        var host = new FileSystemHost(fileSystem);
+        try
+        {
+            if (host.Preflight(path) >= 0 && host.Mount(path, null, false, 0) >= 0)
+                return new WinFspWorkspaceMount(host, workspaceId, path);
+        }
+        catch (Exception)
+        {
+            host.Dispose();
+            throw;
+        }
+        host.Dispose();
+        return null;
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        var current = Interlocked.Exchange(ref _host, null);
+        if (current is not null)
+        {
+            try { current.Unmount(); }
+            finally { current.Dispose(); }
+        }
+        return ValueTask.CompletedTask;
+    }
+}
+
+[SupportedOSPlatform("windows")]
+internal sealed class RemoteWorkspaceFileSystem(
+    WorkspaceMountBinding binding,
+    Guid workspaceId,
+    Func<WorkspaceProjectionRequest, CancellationToken, Task<WorkspaceProjectionReply>> request,
+    byte[] security) : FileSystemBase
+{
+    private const uint DirectoryAttribute = 0x10;
+    private const uint ReadOnlyAttribute = 0x01;
+    private const uint WritableAccess = 0x10000 | 0x100 | 0x10 | 0x04 | 0x02;
+    private const int AllocationUnit = 4096;
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    public override int Init(object hostObject)
+    {
+        var host = (FileSystemHost)hostObject;
+        host.SectorSize = AllocationUnit;
+        host.SectorsPerAllocationUnit = 1;
+        host.MaxComponentLength = 255;
+        host.FileInfoTimeout = 0;
+        host.CaseSensitiveSearch = false;
+        host.CasePreservedNames = true;
+        host.UnicodeOnDisk = true;
+        host.PassQueryDirectoryPattern = true;
+        host.FileSystemName = "LeafWorkspace";
+        return STATUS_SUCCESS;
+    }
+
+    public override int GetVolumeInfo(out VolumeInfo volumeInfo)
+    {
+        volumeInfo = default;
+        return STATUS_SUCCESS;
+    }
+
+    public override int GetSecurityByName(string fileName, out uint fileAttributes, ref byte[] securityDescriptor)
+    {
+        var (status, entry) = Stat(fileName);
+        fileAttributes = entry is null ? 0 : Info(entry).FileAttributes;
+        if (status == STATUS_SUCCESS && securityDescriptor is not null) securityDescriptor = security;
+        return status;
+    }
+
+    public override int GetSecurity(object fileNode, object fileDesc, ref byte[] securityDescriptor)
+    {
+        securityDescriptor = security;
+        return STATUS_SUCCESS;
+    }
+
+    public override int Open(string fileName, uint createOptions, uint grantedAccess, out object fileNode,
+        out object fileDesc, out VolumeFileInfo fileInfo, out string normalizedName)
+    {
+        fileNode = null!;
+        fileDesc = null!;
+        fileInfo = default;
+        normalizedName = fileName;
+        if ((grantedAccess & WritableAccess) != 0) return STATUS_ACCESS_DENIED;
+        var (status, entry) = Stat(fileName);
+        if (entry is null) return status;
+        fileNode = new OpenFile(Relative(fileName), entry);
+        fileInfo = Info(entry);
+        return STATUS_SUCCESS;
+    }
+
+    public override int GetFileInfo(object fileNode, object fileDesc, out VolumeFileInfo fileInfo)
+    {
+        fileInfo = Info(((OpenFile)fileNode).Entry);
+        return STATUS_SUCCESS;
+    }
+
+    public override int Read(object fileNode, object fileDesc, IntPtr buffer, ulong offset, uint length,
+        out uint bytesTransferred)
+    {
+        bytesTransferred = 0;
+        var open = (OpenFile)fileNode;
+        if (open.Entry.Directory) return STATUS_FILE_IS_A_DIRECTORY;
+        if (length == 0) return STATUS_SUCCESS;
+        if (offset >= (ulong)open.Entry.Size) return STATUS_END_OF_FILE;
+        var count = (int)Math.Min(length, (uint)WorkspaceProjectionProtocol.MaxBodyBytes);
+        var (status, body) = Exchange(new(binding, WorkspaceProjectionOperation.Read, open.Path, (long)offset, count));
+        if (status != STATUS_SUCCESS) return status;
+        if (body.Length > count) return STATUS_UNEXPECTED_IO_ERROR;
+        if (body.Length == 0) return STATUS_END_OF_FILE;
+        Marshal.Copy(body, 0, buffer, body.Length);
+        bytesTransferred = (uint)body.Length;
+        return STATUS_SUCCESS;
+    }
+
+
+    public override int ReadDirectory(object fileNode, object fileDesc, string pattern, string marker,
+        IntPtr buffer, uint length, out uint bytesTransferred)
+    {
+        bytesTransferred = 0;
+        var open = (OpenFile)fileNode;
+        if (!open.Entry.Directory) return STATUS_NOT_A_DIRECTORY;
+        if (open.Listing is null || marker is null)
+        {
+            var entries = new List<WorkspaceProjectionEntry>();
+            long next = 0;
+            while (true)
+            {
+                var (status, body) = Exchange(new(binding, WorkspaceProjectionOperation.List, open.Path, next,
+                    WorkspaceProjectionProtocol.MaxListingEntries));
+                if (status != STATUS_SUCCESS) return status;
+                var page = Parse<WorkspaceProjectionDirectory>(body);
+                if (page?.Entries is null || page.Entries.Length > WorkspaceProjectionProtocol.MaxListingEntries
+                    || page.Entries.Any(entry => entry is null || !ValidEntry(entry)
+                        || !WorkspaceProjectionProtocol.ValidPath(entry.Name, false) || entry.Name.Contains('/')))
+                    return STATUS_UNEXPECTED_IO_ERROR;
+                entries.AddRange(page.Entries);
+                if (page.NextOffset is not { } offset) break;
+                if (page.Entries.Length == 0 || offset != next + page.Entries.Length) return STATUS_UNEXPECTED_IO_ERROR;
+                next = offset;
+            }
+            open.Listing = entries;
+        }
+        open.Buffer ??= new DirectoryBuffer();
+        return BufferedReadDirectory(open.Buffer, fileNode, fileDesc, pattern, marker, buffer, length, out bytesTransferred);
+    }
+
+    public override bool ReadDirectoryEntry(object fileNode, object fileDesc, string pattern, string marker,
+        ref object context, out string fileName, out VolumeFileInfo fileInfo)
+    {
+        var open = (OpenFile)fileNode;
+        if (context is not IEnumerator<WorkspaceProjectionEntry> entries)
+            context = entries = open.Listing!.GetEnumerator();
+        if (entries.MoveNext())
+        {
+            fileName = entries.Current.Name;
+            fileInfo = Info(entries.Current);
+            return true;
+        }
+        fileName = null!;
+        fileInfo = default;
+        return false;
+    }
+
+    public override void Close(object fileNode, object fileDesc)
+        => ((OpenFile)fileNode).Buffer?.Dispose();
+
+    private (int Status, WorkspaceProjectionEntry? Entry) Stat(string fileName)
+    {
+        var (status, body) = Exchange(new(binding, WorkspaceProjectionOperation.Stat, Relative(fileName)));
+        if (status != STATUS_SUCCESS) return (status, null);
+        var entry = Parse<WorkspaceProjectionEntry>(body);
+        return entry is not null && ValidEntry(entry) ? (STATUS_SUCCESS, entry) : (STATUS_UNEXPECTED_IO_ERROR, null);
+    }
+
+    private (int Status, byte[] Body) Exchange(WorkspaceProjectionRequest operation)
+    {
+        operation = operation with { WorkspaceId = workspaceId };
+        if (!operation.IsValid(binding.Scope.NodeId)) return (STATUS_OBJECT_NAME_INVALID, []);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        try
+        {
+            var reply = request(operation, deadline.Token).WaitAsync(deadline.Token).GetAwaiter().GetResult();
+            var status = reply.Status.StatusCode switch
+            {
+                200 => STATUS_SUCCESS,
+                403 => STATUS_ACCESS_DENIED,
+                404 => STATUS_OBJECT_NAME_NOT_FOUND,
+                _ => STATUS_UNEXPECTED_IO_ERROR,
+            };
+            return (status, reply.Body);
+        }
+        catch (Exception error) when (error is OperationCanceledException or IOException
+            or RedCompute.NodeLink.LinkChannelResetException or InvalidOperationException)
+        {
+            return (STATUS_UNEXPECTED_IO_ERROR, []);
+        }
+    }
+
+    private static T? Parse<T>(byte[] bytes) where T : class
+    {
+        try { return JsonSerializer.Deserialize<T>(bytes, Json); }
+        catch (JsonException) { return null; }
+    }
+
+    private static bool ValidEntry(WorkspaceProjectionEntry entry)
+        => entry.Size >= 0 && entry.Created.Year >= 1601 && entry.Updated.Year >= 1601;
+
+    private static string Relative(string nativePath) => nativePath.Trim('\\').Replace('\\', '/');
+
+    private static VolumeFileInfo Info(WorkspaceProjectionEntry entry)
+    {
+        var updated = (ulong)entry.Updated.ToFileTime();
+        var size = (ulong)entry.Size;
+        return new VolumeFileInfo
+        {
+            FileAttributes = entry.Directory ? DirectoryAttribute : ReadOnlyAttribute,
+            FileSize = entry.Directory ? 0 : size,
+            AllocationSize = entry.Directory ? 0 : (size + AllocationUnit - 1) / AllocationUnit * AllocationUnit,
+            CreationTime = (ulong)entry.Created.ToFileTime(),
+            LastWriteTime = updated,
+            LastAccessTime = updated,
+            ChangeTime = updated,
+        };
+    }
+
+    private sealed record OpenFile(string Path, WorkspaceProjectionEntry Entry)
+    {
+        internal IReadOnlyList<WorkspaceProjectionEntry>? Listing;
+        internal DirectoryBuffer? Buffer;
+    }
+}

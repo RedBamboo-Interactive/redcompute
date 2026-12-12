@@ -122,6 +122,8 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
         CancellationToken ct)
     {
         var verb = request["verb"]?.GetValue<string>();
+        if (verb is "workspace-probe" or "workspace-prepare" or "workspace-release")
+            return await agent.HandleWorkspaceControlAsync(request, ct);
         switch (verb)
         {
             case "status":

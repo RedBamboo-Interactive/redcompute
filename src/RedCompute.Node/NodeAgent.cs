@@ -11,6 +11,10 @@ using RedCompute.NodeLink;
 using RedCompute.NodeLink.Assets;
 using RedCompute.NodeLink.Forward;
 using RedCompute.NodeLink.Noise;
+using RedCompute.NodeLink.Workspaces;
+#if LEAF_NODE_WINFSP
+using RedCompute.Node.Workspaces;
+#endif
 using RedCompute.PluginSdk.Hosting;
 
 namespace RedCompute.Node;
@@ -77,6 +81,9 @@ public sealed class NodeAgent : IAsyncDisposable
     private readonly RuntimeManager _runtimes;
     private readonly ForwardHost _forward;
     private readonly AssetStoreHost _assets;
+#if LEAF_NODE_WINFSP
+    private WorkspaceNodeProjection? _workspaceProjection;
+#endif
     private readonly object _gate = new();
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private CancellationTokenSource? _linkRun;
@@ -183,6 +190,15 @@ public sealed class NodeAgent : IAsyncDisposable
         _env.Audit.Record("local", "asset-store-changed", "done", $"{reset} operation(s) ended");
         _ = Task.Delay(AssetRelinkGrace, _env.Time).ContinueWith(_ => Reload(), TaskScheduler.Default);
         return reset;
+    }
+
+    internal Task<JsonObject> HandleWorkspaceControlAsync(JsonObject request, CancellationToken ct)
+    {
+#if LEAF_NODE_WINFSP
+        if (Volatile.Read(ref _workspaceProjection) is { } projection)
+            return projection.HandleControlAsync(request, ct);
+#endif
+        return Task.FromResult(new JsonObject { ["ready"] = false });
     }
 
     private NodePairing? ActiveSessionPairing()
@@ -320,7 +336,21 @@ public sealed class NodeAgent : IAsyncDisposable
         var snapshotWorker = new NodeAssetSnapshotWorker(_env.Paths, AssetStore, _env.Log, _env.Host);
         var snapshot = new NodeAssetSnapshotHost(pairing.NodeId, snapshotWorker, _env.Log);
         var handler = new NodeLinkHandler(pairing.NodeId, _reporter, _env.Audit, _env.Log, () => pairing.CredentialStore,
-            (session, clis) => PushAsync(session, new JsonObject { ["clis"] = clis }), _runtimes, _forward, _assets, new LeafNodeScratch(_env.Paths.Data)) { Snapshot = snapshot };
+            (session, clis) => PushAsync(session, new JsonObject { ["clis"] = clis }), _runtimes, _forward, _assets,
+            new LeafNodeScratch(_env.Paths.Data)) { Snapshot = snapshot };
+        IReadOnlyList<string> FeaturesForLink()
+        {
+            var assetsEnabled = _assets.ShouldAdvertise(pairing.NodeId);
+            IReadOnlyList<string> features = AgentIdentity.FeaturesFor(assetsEnabled);
+            if (assetsEnabled && secure is not null && snapshotWorker.Available)
+                features = [.. features, AssetSnapshotLink.Feature];
+#if LEAF_NODE_WINFSP
+            if (secure is not null && OperatingSystem.IsWindows() && WorkspaceNodeProjection.NativeAvailable())
+                features = [.. features, WorkspaceProjectionProtocol.Feature];
+#endif
+            return features;
+        }
+
         var client = new LinkClient(new LinkClientOptions
         {
             NodeId = pairing.NodeId,
@@ -328,16 +358,16 @@ public sealed class NodeAgent : IAsyncDisposable
             Handler = handler,
             Dial = dial,
             Features = AgentIdentity.Features,
-            CurrentFeatures = () =>
-            {
-                var assetsEnabled = _assets.ShouldAdvertise(pairing.NodeId);
-                var features = AgentIdentity.FeaturesFor(assetsEnabled);
-                return assetsEnabled && secure is not null && snapshotWorker.Available ? [.. features, AssetSnapshotLink.Feature] : features;
-            },
+            CurrentFeatures = FeaturesForLink,
             Link = _env.Link,
             Backoff = _env.Backoff,
             Secure = secure,
         });
+#if LEAF_NODE_WINFSP
+        await using var projection = secure is not null && OperatingSystem.IsWindows()
+            ? new WorkspaceNodeProjection(_env.Paths, pairing.NodeId, () => client.Session) : null;
+        Volatile.Write(ref _workspaceProjection, projection);
+#endif
         client.StatusChanged += (status, reason) => OnClientStatus(client, status, reason);
         client.SessionStarted += PushStoreAsync;
 
@@ -367,6 +397,9 @@ public sealed class NodeAgent : IAsyncDisposable
             catch (OperationCanceledException)
             {
             }
+#if LEAF_NODE_WINFSP
+            Volatile.Write(ref _workspaceProjection, null);
+#endif
             await client.DisposeAsync();
             lock (_gate)
             {

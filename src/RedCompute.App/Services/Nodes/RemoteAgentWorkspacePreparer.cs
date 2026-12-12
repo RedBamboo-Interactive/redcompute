@@ -1,0 +1,85 @@
+using System.IO;
+using System.IO.Pipes;
+using System.Text.Json;
+using RedCompute.App.Services.Placement;
+using RedCompute.NodeLink;
+using RedCompute.NodeLink.Workspaces;
+
+namespace RedCompute.App.Services.Nodes;
+
+/// <summary>The managed runtime asks the same-user Leaf Node for its authorized WinFsp mount.</summary>
+internal sealed class RemoteAgentWorkspacePreparer(
+    Func<WorkspaceMountControlRequest, CancellationToken, Task<WorkspaceMountControlReply?>> exchange)
+{
+    internal RemoteAgentWorkspacePreparer(string pipeName)
+        : this((request, ct) => ExchangeWithNodeAsync(pipeName, request, ct))
+    {
+    }
+
+    public bool IsReady(SessionRuntimeScope scope, WorkspacePlacement workspace, string? currentPath)
+    {
+        var binding = new WorkspaceMountBinding(scope, workspace.AgentId);
+        if (!binding.Matches(scope.NodeId)) return false;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+        var task = RequestAsync(WorkspaceMountControl.Probe, binding, currentPath, deadline.Token);
+        try
+        {
+            var reply = task.WaitAsync(deadline.Token).GetAwaiter().GetResult();
+            return reply is { Ready: true } && (currentPath is null || PathsEqual(currentPath, reply.Path));
+        }
+        catch (OperationCanceledException) { return false; }
+    }
+
+    public async Task<string?> PrepareAsync(SessionRuntimeScope scope, WorkspacePlacement workspace, CancellationToken ct)
+    {
+        var binding = new WorkspaceMountBinding(scope, workspace.AgentId);
+        if (!binding.Matches(scope.NodeId)) return null;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(8));
+        try
+        {
+            var reply = await RequestAsync(WorkspaceMountControl.Prepare, binding, null, deadline.Token)
+                .WaitAsync(deadline.Token).ConfigureAwait(false);
+            return reply is { Ready: true, Path: { } path } && Path.IsPathFullyQualified(path)
+                ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)) : null;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
+        catch (ArgumentException) { return null; }
+    }
+
+    private async Task<WorkspaceMountControlReply?> RequestAsync(string verb, WorkspaceMountBinding binding,
+        string? currentPath, CancellationToken ct)
+    {
+        try
+        {
+            var reply = await exchange(new(verb, binding, currentPath), ct).ConfigureAwait(false);
+            return reply?.Binding == binding ? reply : null;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or TimeoutException or JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static bool PathsEqual(string currentPath, string? prepared)
+    {
+        if (!Path.IsPathFullyQualified(currentPath) || !Path.IsPathFullyQualified(prepared ?? "")) return false;
+        try
+        {
+            return string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(currentPath)),
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(prepared!)),
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        }
+        catch (ArgumentException) { return false; }
+    }
+
+    private static async Task<WorkspaceMountControlReply?> ExchangeWithNodeAsync(string pipeName,
+        WorkspaceMountControlRequest request, CancellationToken ct)
+    {
+        if (!OperatingSystem.IsWindows() || !WorkspaceMountControl.IsPipeName(pipeName)) return null;
+        await using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        await pipe.ConnectAsync(ct).ConfigureAwait(false);
+        return await WorkspaceMountControl.SendAsync(pipe, request, ct).ConfigureAwait(false);
+    }
+}

@@ -16,6 +16,7 @@ using RedCompute.Core.Hardware;
 using RedCompute.Core.Nodes;
 using RedCompute.NodeLink;
 using RedCompute.NodeLink.Noise;
+using RedCompute.NodeLink.Workspaces;
 
 namespace RedCompute.App.Services.Nodes;
 
@@ -72,6 +73,8 @@ public sealed class NodeHubOptions
     /// <see cref="NodeHub.RenegotiateAsync"/> ends.
     /// </summary>
     public Func<bool>? AssetStore { get; init; }
+
+    internal Func<WorkspaceProjectionRequest, ReadOnlyMemory<byte>, CancellationToken, Task<WorkspaceProjectionReply>>? ProjectWorkspace { get; init; }
 
     internal Action<HardwareSnapshot>? RecordHardware { get; init; }
 }
@@ -152,9 +155,7 @@ public sealed partial class NodeHub : IAsyncDisposable
             ServerEpoch = ServerEpoch,
             HandlerFactory = nodeId => new HubLinkHandler(this, nodeId),
             Features = Features,
-            CurrentFeatures = () => _options.AssetStore?.Invoke() == true
-                ? [.. Features, LinkFeatures.AssetStoreV1, LinkFeatures.AssetStoreRangeV1, LinkFeatures.AssetStoreLargeV1, AssetSnapshotLink.Feature]
-                : Features,
+            CurrentFeatures = CurrentFeaturesForHello,
             AgentPolicy = _options.AgentPolicy,
             Link = _options.Link,
             Secure = _options.LinkKeys is null ? null : SecureAsync,
@@ -163,6 +164,15 @@ public sealed partial class NodeHub : IAsyncDisposable
         Server.Disconnected += OnDisconnected;
         _registry.StatusChanged += OnStatusChanged;
         _registry.AttachRemoteHosts(RemoteHost);
+    }
+
+    private IReadOnlyList<string> CurrentFeaturesForHello()
+    {
+        IReadOnlyList<string> features = _options.AssetStore?.Invoke() == true
+            ? [.. Features, LinkFeatures.AssetStoreV1, LinkFeatures.AssetStoreRangeV1, LinkFeatures.AssetStoreLargeV1, AssetSnapshotLink.Feature]
+            : Features;
+        return _options.ProjectWorkspace is not null && _options.LinkKeys is not null
+            ? [.. features, WorkspaceProjectionProtocol.Feature] : features;
     }
 
     // ================================================================= remote execution hosts (P6)
@@ -760,6 +770,21 @@ public sealed partial class NodeHub : IAsyncDisposable
     /// </summary>
     private sealed class HubLinkHandler(NodeHub hub, string nodeId) : LinkHandler
     {
+        public override ChannelAcceptance? AcceptChannel(LinkSession session, ChannelOpenInfo info)
+        {
+            if (hub._options.ProjectWorkspace is not { } project) return null;
+            return WorkspaceProjectionLink.Accept(session, nodeId, info, (request, bytes, ct) =>
+            {
+                var node = hub._registry.Find(nodeId);
+                return node is { Kind: NodeKind.Remote, Status: NodeStatus.Online, Confirmed: true, E2eRequired: true }
+                    && node.OwnerUserId == request.Binding.Scope.OwnerId
+                    && node.Link is { Encrypted: true } && node.Link.LinkSessionId == session.LinkSessionId
+                    ? project(request, bytes, ct)
+                    : Task.FromResult(WorkspaceProjectionReply.Error(403, "workspace_binding_refused"));
+            });
+        }
+
+
         public override ValueTask<JsonNode?> OnRequestAsync(LinkSession session, string method, JsonElement parameters, CancellationToken ct)
         {
             if (method != ByeMethod) return base.OnRequestAsync(session, method, parameters, ct);
