@@ -54,7 +54,6 @@ public class ComfyUIProvider : IPluginProvider, ICustomEndpointProvider
     internal Func<HostSpawnSpec, IHostProcess?> LaunchStopProcess { get; set; }
     private readonly ConcurrentQueue<string> _startupErrors = new();
     private BackendStatus _status = BackendStatus.Stopped;
-    private DateTime _lastHealthCheck;
 
     public int? ProcessId => _process is { HasExited: false } ? _process.Id : null;
 
@@ -295,16 +294,11 @@ public class ComfyUIProvider : IPluginProvider, ICustomEndpointProvider
 
     public async Task<BackendStatus> GetStatusAsync(CancellationToken ct = default)
     {
-        if (DateTime.UtcNow - _lastHealthCheck < TimeSpan.FromSeconds(5))
-            return _status;
-
-        _lastHealthCheck = DateTime.UtcNow;
-
         // A single ComfyUI process can back several RedCompute capabilities. A
         // non-default provider instance is not started during boot, so discover
         // the already-running shared backend instead of reporting Stopped and
         // rejecting an explicitly routed job.
-        var healthy = await CheckHealthAsync();
+        var healthy = await CheckHealthAsync(ct);
         if (healthy)
             _status = BackendStatus.Running;
         else if (_status == BackendStatus.Running)
@@ -482,13 +476,14 @@ public class ComfyUIProvider : IPluginProvider, ICustomEndpointProvider
         }
     }
 
-    private async Task<bool> CheckHealthAsync()
+    private async Task<bool> CheckHealthAsync(CancellationToken ct = default)
     {
         try
         {
-            var resp = await _healthClient.GetAsync($"{BaseUrl}/system_stats");
-            return resp.IsSuccessStatusCode;
+            using var response = await _healthClient.GetAsync($"{BaseUrl}/system_stats", ct);
+            return response.IsSuccessStatusCode;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch { return false; }
     }
 

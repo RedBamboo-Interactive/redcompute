@@ -18,6 +18,7 @@ using RedCompute.App.Services.Jobs;
 using RedCompute.Core.Capabilities;
 using RedCompute.Core.Configuration;
 using RedCompute.Core.Providers;
+using RedCompute.Plugin.ComfyUI;
 using RedCompute.Plugin.SttLocal;
 using RedCompute.Plugin.TtsLocal;
 using RedCompute.PluginSdk;
@@ -178,6 +179,19 @@ public sealed class HostNetworkSeamTests
     }
 
     [Fact]
+    public async Task Comfy_readiness_reflects_a_backend_that_goes_down_between_probes()
+    {
+        await using var backend = await Backend.StartAsync();
+        await using var provider = new ComfyUIProvider(
+            new ProviderConfig { Type = "ComfyUI", BackendPort = backend.Port }, "image-gen", _ => { },
+            host: new SentinelNetworkHost());
+
+        Assert.Equal(BackendStatus.Running, await provider.GetStatusAsync());
+        backend.ComfyReady = false;
+        Assert.Equal(BackendStatus.Error, await provider.GetStatusAsync());
+    }
+
+    [Fact]
     public async Task Tts_voice_preparation_goes_through_the_host()
     {
         await using var backend = await Backend.StartAsync();
@@ -260,6 +274,7 @@ public sealed class HostNetworkSeamTests
         private readonly WebApplication _app;
         public List<string> Requests { get; } = [];
         public int Port { get; private set; }
+        public volatile bool ComfyReady = true;
 
         private Backend(WebApplication app) => _app = app;
 
@@ -275,6 +290,7 @@ public sealed class HostNetworkSeamTests
                 await next();
             });
             app.MapGet("/health", () => Results.Ok());
+            app.MapGet("/system_stats", () => backend.ComfyReady ? Results.Ok() : Results.StatusCode(503));
             app.MapGet("/models", () => Results.Text("""{"models":["base"]}""", "application/json"));
             app.MapGet("/model/info", () => Results.Text("""{"speakers":["Serena"]}""", "application/json"));
             if (streamSpeech is not null) app.MapPost("/synthesize/stream", streamSpeech);
