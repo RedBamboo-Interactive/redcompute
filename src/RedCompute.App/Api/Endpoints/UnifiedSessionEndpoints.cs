@@ -2018,9 +2018,18 @@ public static partial class UnifiedSessionEndpoints
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
             deadline.CancelAfter(RedLeafSessionReader.RequestTimeout);
             QueueTurnResult result;
+            string? voiceDraft = null;
             try
             {
                 result = await ReadQueueTurnResultAsync(item, turn, session => CanReadSession(ctx, session), deadline.Token);
+                if (result.State == "pending" && item.State == SessionInputQueueState.Delivered
+                    && turn is { EndedAt: null } && turn.TurnId == item.MessageUid
+                    && string.Equals(ctx.Request.Query["includeVoiceDraft"], "true", StringComparison.OrdinalIgnoreCase)
+                    && voiceDrafts?.Read(id, item.MessageUid) is { } draft && _redLeafReader is { } reader)
+                {
+                    var (canonical, _) = await reader.GetSessionInfoAsync(id, deadline.Token);
+                    if (canonical is not null && CanReadSession(ctx, canonical)) voiceDraft = draft;
+                }
             }
             catch (Exception ex) when (!ctx.RequestAborted.IsCancellationRequested
                 && ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException)
@@ -2029,11 +2038,7 @@ public static partial class UnifiedSessionEndpoints
             }
             var response = JsonSerializer.SerializeToNode(receipt, JsonSerializerOptions.Web)!.AsObject();
             response["turnResult"] = JsonSerializer.SerializeToNode(result, JsonSerializerOptions.Web);
-            if (result.State == "pending" && item.State == SessionInputQueueState.Delivered
-                && turn?.TurnId == item.MessageUid
-                && string.Equals(ctx.Request.Query["includeVoiceDraft"], "true", StringComparison.OrdinalIgnoreCase)
-                && voiceDrafts?.Read(id, item.MessageUid) is { } draft)
-                response["voiceDraft"] = draft;
+            if (voiceDraft is not null) response["voiceDraft"] = voiceDraft;
             return Results.Json(response);
         })
             .WithParam("id", "string", required: true, location: ParamLocation.Path, description: "Session id")

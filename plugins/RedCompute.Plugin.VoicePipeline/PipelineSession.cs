@@ -1240,7 +1240,7 @@ internal sealed class PipelineSession
             if (answer.PreparedEpoch is null && answer.VerifiedContent is { } content && _conversation is not null)
             {
                 Mark("final_delivery_start", delegation?.UtteranceId, delegationId: delegation?.Id);
-                try { (delivered, emotion) = await _conversation.DeliverFinalAsync(content, delivered, routing.Token, speech.Settings).ConfigureAwait(false); }
+                try { (delivered, emotion) = await _conversation.DeliverFinalAsync(content, answer.Sentences, routing.Token, speech.Settings).ConfigureAwait(false); }
                 catch (OperationCanceledException) when (routing.IsCancellationRequested) { }
                 Mark(delivered is null ? "final_left_in_discussion"
                     : ReferenceEquals(delivered, answer.Sentences) ? "final_delivery_plain" : "final_delivery_cued",

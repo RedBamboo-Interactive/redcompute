@@ -106,6 +106,32 @@ public sealed partial class TranscriptPagingTests
         Assert.Equal(fixture is "awaiting_checkpoint" or "wrong_text" ? 1 : 0, handler.RawRequests);
     }
 
+    [Fact]
+    public async Task Draft_requires_an_opted_in_receipt_for_the_owned_active_voice_turn()
+    {
+        const string promptUid = "voice:call:delegation:user";
+        using var recovery = new SessionRecoveryTests.Fixture("completed");
+        var item = await DeliverAsync(recovery, promptUid);
+        var drafts = new VoiceAnswerDrafts();
+        drafts.Observe(SessionId, new UnifiedStreamEvent
+        {
+            Type = "text", TurnId = promptUid, MessageId = "answer", IsPartial = true,
+            Content = "This paragraph is complete.\n\nThe unfinished part", Phase = "final_answer",
+            Epoch = "epoch", Sequence = 1,
+        });
+        await using var app = MapQueueApp(new PagingHandler([]), recovery, drafts);
+
+        const string query = "?includeTurnResult=true&includeVoiceDraft=true";
+        var ordinary = await InvokeAsync(app, "input-queue/{itemId}", "?includeTurnResult=true", queueItemId: item.Id);
+        Assert.False(ordinary.Json.TryGetProperty("voiceDraft", out _));
+        var owned = await InvokeAsync(app, "input-queue/{itemId}", query, queueItemId: item.Id);
+        Assert.Equal("This paragraph is complete.", owned.Json.GetProperty("voiceDraft").GetString());
+        Assert.Null(owned.Json.GetProperty("turnResult").GetProperty("content").GetString());
+        var denied = await InvokeAsync(app, "input-queue/{itemId}", query, subject: "someone-else", queueItemId: item.Id);
+        Assert.Equal(403, denied.Status);
+        Assert.False(denied.Json.TryGetProperty("voiceDraft", out _));
+    }
+
     private static async Task<SessionInputQueueItem> DeliverAsync(SessionRecoveryTests.Fixture recovery, string uid)
     {
         var item = (await recovery.Store.EnqueueAsync(recovery.Submission(uid) with { SessionId = SessionId })).Item;
@@ -115,7 +141,8 @@ public sealed partial class TranscriptPagingTests
         return item;
     }
 
-    private static WebApplication MapQueueApp(PagingHandler handler, SessionRecoveryTests.Fixture recovery)
+    private static WebApplication MapQueueApp(PagingHandler handler, SessionRecoveryTests.Fixture recovery,
+        VoiceAnswerDrafts? drafts = null)
     {
         recovery.Runtime.Info = new()
         {
@@ -125,7 +152,7 @@ public sealed partial class TranscriptPagingTests
         var app = WebApplication.CreateSlimBuilder().Build();
         UnifiedSessionEndpoints.Map(new EndpointRegistry(app), recovery.Registry, null!, (_, _) => { },
             recovery.Config, redLeafReader: CreateReader(handler), attachmentStore: recovery.Attachments,
-            inputQueue: recovery.Service());
+            inputQueue: recovery.Service(), voiceDrafts: drafts);
         return app;
     }
 }

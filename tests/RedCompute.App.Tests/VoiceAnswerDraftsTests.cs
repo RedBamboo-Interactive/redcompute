@@ -1,5 +1,6 @@
 using RedCompute.App.Services;
 using RedCompute.Core.Sessions;
+using Xunit;
 
 namespace RedCompute.App.Tests;
 
