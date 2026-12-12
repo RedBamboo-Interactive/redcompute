@@ -143,9 +143,34 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
 
     public event Action<string>? SessionEnded;
 
+    // Each HTTP turn holds a separate, non-serializable grant. Cancelling the transport
+    // or returning from the provider revokes it, including for late callbacks.
+    private sealed class RoomAuthorization(VoiceSessionCoordinator issuer, VoiceCallGrant grant) : VoiceCallAuthorization
+    {
+        internal VoiceCallGrant? Resolve(VoiceSessionCoordinator authority)
+            => ReferenceEquals(authority, issuer) && !grant.SessionToken.IsCancellationRequested ? grant : null;
+    }
+
+    internal async Task<RoomSpeechOutput> ProcessRoomTurnAsync(JobProvenance identity,
+        IRoomSpeechProvider provider, RoomSpeechTurn turn, CancellationToken ct)
+    {
+        using var life = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        life.CancelAfter(TimeSpan.FromSeconds(45));
+        var id = $"room_{Guid.NewGuid():N}";
+        var permit = new RoomAuthorization(this, new VoiceCallGrant(id, identity, life.Token));
+        try { return await provider.ProcessRoomTurnAsync(turn, permit, life.Token); }
+        finally
+        {
+            life.Cancel();
+            try { SessionEnded?.Invoke(id); }
+            catch (Exception ex) { _log($"[Voice] Room end listener failed: {ex.GetType().Name}", null); }
+        }
+    }
+
     /// <inheritdoc />
     public VoiceCallGrant? Authorize(VoiceCallAuthorization? authorization)
     {
+        if (authorization is RoomAuthorization turn) return turn.Resolve(this);
         if (authorization is not SessionCallAuthorization issued
             || !_sessions.TryGetValue(issued.SessionId, out var state)
             || !ReferenceEquals(state.CallAuthorization, issued)

@@ -18,6 +18,7 @@ public static partial class VoiceSessionEndpoints
     {
         var relayTickets = new VoiceRelayTickets();
         MapRelayCredentials(endpoints, registry, relayTickets);
+        MapRoomSpeech(endpoints, registry, coordinator);
 
         endpoints.MapGet("/voice-session/options", "List local Voice Session and speech provider choices", async (HttpContext ctx) =>
         {
