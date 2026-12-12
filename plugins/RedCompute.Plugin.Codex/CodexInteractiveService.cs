@@ -162,6 +162,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
     /// </summary>
     internal Func<HostSpawnSpec, IHostProcess?> LaunchAppServerProcess { get; set; }
 
+
     public event Action<CodexSessionInfo>? SessionCreated;
     public event Action<CodexSessionInfo>? SessionUpdated;
     public event Action<string, string>? SessionEnded;
@@ -729,6 +730,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             FinishPendingSteer(session);
             DiscardQuestions(session, "session_ended");
             await session.Connection.DisposeAsync();
+            session.Info.ProviderRetry = null;
             session.Info.Status = "Stopped";
             session.Info.StopReason = stopReason;
             session.Info.StoppedAt = DateTimeOffset.UtcNow;
@@ -790,6 +792,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
     private void OnExited(string sessionId, int code)
     {
         if (!_sessions.TryRemove(sessionId, out var session)) return;
+        session.Info.ProviderRetry = null;
         RetireOwnerDraft(session);
         FinishPendingSteer(session);
         DiscardQuestions(session, "session_ended");
@@ -1428,6 +1431,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         StreamEvent?.Invoke(session.Info.Id, new CodexStreamEvent { Type = "status", Content = "interrupting" });
 
         session.InterruptRequested = true;
+        ClearRetry(session);
         RetireOwnerDraft(session);
         _ = InterruptAndEscalateAsync(session, session.ActiveTurnId);
         return Core.Sessions.InterruptResult.Interrupted;
@@ -1482,6 +1486,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         session.Info.LastTurnEndedAt = DateTimeOffset.UtcNow;
         session.Info.LastTurnError = null;
         session.Info.LastTurnFailure = null;
+        session.Info.ProviderRetry = null;
 
         // Remove before disposing so OnExited sees no session and stays quiet: a forced interrupt
         // must not surface as SessionEnded, which would tell every client the session died.
@@ -1542,6 +1547,11 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
                         }
                 return;
 
+            // A model request failed and Codex retries it itself. Visible live state only: the
+            // terminal failure, if the retries run out, still arrives through turn/completed.
+            case "error" when ObserveRetry(session, @params):
+                return;
+
             case "turn/started":
                 lock (session.TurnGate)
                 {
@@ -1591,6 +1601,9 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         // Text from another native turn must never acquire this turn's shared assistant UID.
         bool staleText = itemTurnId is not null && (itemTurnId == session.LastCompletedTurnId
             || (session.ActiveTurnId is { } activeTurnId && activeTurnId != itemTurnId));
+        // The stream is back: any item of the running turn means the retry happened.
+        if (!staleText && itemMethod.StartsWith("item/", StringComparison.Ordinal))
+            ClearRetry(session);
 
         if (itemMethod == "item/started"
             && @params.ValueKind == JsonValueKind.Object
@@ -1665,6 +1678,38 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Records a retry Codex announced for the running turn. False when the notification is not a
+    /// retry, so a terminal <c>error</c> keeps its existing path.
+    /// </summary>
+    private bool ObserveRetry(ManagedSession session, JsonElement parameters)
+    {
+        var notice = CodexRetryNotice.Read(parameters, session.TurnModel ?? session.Info.Model, DateTimeOffset.UtcNow);
+        if (notice is null) return false;
+        lock (session.TurnGate)
+        {
+            // A notice for a turn that already ended, another turn or one being stopped is history.
+            if (session.TurnSettled || session.InterruptRequested) return true;
+            if (notice.ProviderTurnId is { } turnId && (turnId == session.LastCompletedTurnId
+                || session.ActiveTurnId is { } active && active != turnId)) return true;
+            session.Info.ProviderRetry = notice;
+        }
+        _log($"[Codex] {session.Info.Id} provider retry {notice.Attempt?.ToString() ?? "?"}/{notice.MaxAttempts?.ToString() ?? "?"}"
+            + $" ({notice.Reason}{(notice.HttpStatus is { } status ? $", HTTP {status}" : "")}): {notice.Message ?? "no detail"}", null);
+        SessionUpdated?.Invoke(session.Info);
+        return true;
+    }
+
+    private void ClearRetry(ManagedSession session)
+    {
+        lock (session.TurnGate)
+        {
+            if (session.Info.ProviderRetry is null) return;
+            session.Info.ProviderRetry = null;
+        }
+        SessionUpdated?.Invoke(session.Info);
+    }
+
     private void CompleteTurn(ManagedSession session, JsonElement parameters)
     {
         var turnId = parameters.TryGetProperty("turn", out var turn) ? Str(turn, "id") : null;
@@ -1730,6 +1775,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         DiscardQuestions(session, "cancelled");
         session.Info.ActiveTurnQuestionsDisabled = false;
         session.InputMessageUid = null;
+        session.Info.ProviderRetry = null;
         session.Info.Status = "Idle";
         session.Info.LastActivity = DateTimeOffset.UtcNow;
         Persist(session.Info);

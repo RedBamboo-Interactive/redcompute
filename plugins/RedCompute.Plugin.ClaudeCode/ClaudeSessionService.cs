@@ -1479,6 +1479,7 @@ public partial class ClaudeSessionService
             catch { session.UserInputUnconsumed = false; throw; }
             session.Info.MessageCount++;
             session.Info.Status = SessionStatus.Active;
+            session.Info.ProviderRetry = null;
             session.Info.StopReason = null;
             session.Info.StoppedAt = null;
             SessionUpdated?.Invoke(session.Info);
@@ -1758,6 +1759,7 @@ public partial class ClaudeSessionService
             try { WriteControlLine(session, msg); }
             catch { session.UserInputUnconsumed = false; throw; }
             session.Info.Status = SessionStatus.Active;
+            session.Info.ProviderRetry = null;
             SessionUpdated?.Invoke(session.Info);
 
             // An answer is a user record too — it splits the assistant run on
@@ -1802,6 +1804,7 @@ public partial class ClaudeSessionService
             var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             session.InterruptCompletion = completion;
             session.InterruptPending = true;
+            ClearRetry(session);
 
             WriteControlLine(session, msg);
 
@@ -2912,6 +2915,7 @@ public partial class ClaudeSessionService
                 return null;
 
             case "assistant":
+                ClearRetry(session);
                 return ParseAssistantEvent(root);
 
             case "user":
@@ -2923,6 +2927,8 @@ public partial class ClaudeSessionService
                 return ParseUserEvent(root);
 
             case "result":
+                // The result publishes the settled session; it never shows a retry.
+                session.Info.ProviderRetry = null;
                 return ParseResultEvent(root, session);
 
             case "control_response":
@@ -2941,6 +2947,7 @@ public partial class ClaudeSessionService
                 return null;
 
             case "stream_event":
+                ClearRetry(session);
                 UpdateContextFromStreamEvent(root, session);
                 PersistSettledText(session, ApplyTextLifecycle(session.TextBlocks, root));
                 PersistSettledThinking(session, ApplyThinkingLifecycle(session.TextBlocks, root));
@@ -3083,6 +3090,48 @@ public partial class ClaudeSessionService
         return sb.Length > 0 ? sb.ToString() : null;
     }
 
+    /// <summary>
+    /// Records the CLI's <c>system/api_retry</c>: attempt, max_retries, retry_delay_ms, error_status and
+    /// error (rate_limit, overloaded, server_error, ...), plus no_response when the API sent no headers.
+    /// </summary>
+    private void ObserveRetry(JsonElement root, ManagedSession session, DateTimeOffset now)
+    {
+        if (session.Info.Status != SessionStatus.Active || session.InterruptPending) return;
+        int? Int(string name) => root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number
+            && value.TryGetInt32(out var number) ? number : null;
+        double? delayMs = root.TryGetProperty("retry_delay_ms", out var delay) && delay.ValueKind == JsonValueKind.Number
+            ? delay.GetDouble() : null;
+        var error = ReadOptionalString(root, "error");
+        var noResponse = root.TryGetProperty("no_response", out var silent) && silent.ValueKind == JsonValueKind.Object;
+        var status = Int("error_status");
+        var reason = noResponse ? Core.Sessions.SessionProviderRetryReasons.Transport
+            : Core.Sessions.SessionProviderRetryReasons.Classify(status, error, null);
+        var delaySeconds = delayMs is >= 0 and < 24 * 3600 * 1000 ? delayMs / 1000 : null;
+        session.Info.ProviderRetry = new Core.Sessions.SessionProviderRetry
+        {
+            Reason = reason,
+            Attempt = Int("attempt"),
+            MaxAttempts = Int("max_retries"),
+            HttpStatus = status,
+            DelaySeconds = delaySeconds is { } seconds ? Math.Round(seconds, 3) : null,
+            RetryAt = delaySeconds is { } wait ? now.AddSeconds(wait) : null,
+            ObservedAt = now,
+            Message = noResponse ? "No response from the API" : null,
+            Model = session.Info.Model,
+            Service = "Anthropic",
+        };
+        _log($"[Claude] Session {session.Info.Id}: API retry {Int("attempt")?.ToString() ?? "?"}/{Int("max_retries")?.ToString() ?? "?"}"
+            + $" in {delaySeconds?.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) ?? "?"}s ({reason}, {error ?? "unknown"}{(status is { } code ? $", HTTP {code}" : "")})", null);
+        SessionUpdated?.Invoke(session.Info);
+    }
+
+    private void ClearRetry(ManagedSession session)
+    {
+        if (session.Info.ProviderRetry is null) return;
+        session.Info.ProviderRetry = null;
+        SessionUpdated?.Invoke(session.Info);
+    }
+
     private void HandleSystemEvent(JsonElement root, ManagedSession session)
     {
         var subtype = root.TryGetProperty("subtype", out var subtypeElement)
@@ -3120,6 +3169,7 @@ public partial class ClaudeSessionService
                 }
 
                 session.Info.Status = SessionStatus.Active;
+                session.Info.ProviderRetry = null;
                 PersistSessionRecord(session.Info);
                 SessionUpdated?.Invoke(session.Info);
                 var mcpServerCount = root.TryGetProperty("mcp_servers", out var servers) && servers.ValueKind == JsonValueKind.Array
@@ -3169,6 +3219,12 @@ public partial class ClaudeSessionService
 
             case "compact_boundary":
                 HandleCompactBoundary(root, session);
+                return;
+
+            // The CLI failed an API request and retries it itself after a delay. Live state only:
+            // when its retries run out the turn ends through the ordinary failed result.
+            case "api_retry":
+                ObserveRetry(root, session, now);
                 return;
 
             // The turn's result carries the message the user sees. This one says why.
@@ -4380,6 +4436,7 @@ public partial class ClaudeSessionService
                 // exact replay is the acceptance event; remain Active so after-current delivery
                 // cannot race the queued turn and clients never observe an Idle flicker.
                 session.Info.Status = SessionStatus.Active;
+                session.Info.ProviderRetry = null;
                 session.Info.StopReason = null;
                 if (root.TryGetProperty("total_cost_usd", out var boundaryCost))
                     session.Info.CostUsd = boundaryCost.GetDouble();
@@ -4449,6 +4506,7 @@ public partial class ClaudeSessionService
                 session.InterruptCompletion?.TrySetResult(true);
                 session.InterruptCompletion = null;
                 session.Info.Status = SessionStatus.Active;
+                session.Info.ProviderRetry = null;
                 session.Info.StopReason = null;
                 if (root.TryGetProperty("total_cost_usd", out var boundaryCost))
                     session.Info.CostUsd = boundaryCost.GetDouble();

@@ -58,4 +58,6 @@ public class ClaudeSessionInfo
     public string? LastTurnOutcome { get; set; }
     public DateTimeOffset? LastTurnEndedAt { get; set; }
     public string? LastTurnError { get; set; }
+    // The CLI announced it will retry a failed API request inside the running turn. Live state only.
+    public Core.Sessions.SessionProviderRetry? ProviderRetry { get; set; }
 }

@@ -666,6 +666,8 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
         LastTurnTranscript = s.LastTurnTranscript,
         LastTurnError = s.LastTurnError,
         LastTurnFailure = s.LastTurnFailure,
+        // Retrying is a state of a running turn; a session that is not Active has none.
+        ProviderRetry = s.Status == "Active" ? s.ProviderRetry : null,
     };
 
     private static UnifiedStreamEvent ToUnifiedEvent(CodexStreamEvent e) => new()

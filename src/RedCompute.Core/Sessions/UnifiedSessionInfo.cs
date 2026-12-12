@@ -45,6 +45,7 @@ public class UnifiedSessionInfo
         view.Status = active.Status;
         view.StopReason = active.StopReason;
         view.StoppedAt = active.StoppedAt;
+        view.ProviderRetry = active.ProviderRetry;
         return view;
     }
 
@@ -142,6 +143,10 @@ public class UnifiedSessionInfo
     // What the session is doing now (SessionWorkStates): working, awaiting_answer, background or
     // idle. Live projection overlaid on reads and events, never persisted; Status stays the turn state.
     public string? WorkState { get; set; }
+    // The provider is waiting to retry a failed request inside the running turn (rate limit, capacity,
+    // network). Live provider state like WorkState: never persisted, cleared by the next model output,
+    // the end of the turn, interrupt and stop. Null whenever nothing is being retried.
+    public SessionProviderRetry? ProviderRetry { get; set; }
     // Provider-reported outcome of the most recent turn (SessionTurnOutcomes) and when it ended.
     // Live provider state; an outcome older than the turn being closed is not that turn's.
     public string? LastTurnOutcome { get; set; }

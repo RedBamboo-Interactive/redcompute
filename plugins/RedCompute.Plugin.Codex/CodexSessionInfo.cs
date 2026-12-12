@@ -88,4 +88,6 @@ public class CodexSessionInfo
     public RedCompute.Core.Sessions.SessionTurnTranscript? LastTurnTranscript { get; set; }
     public string? LastTurnError { get; set; }
     public RedCompute.Core.Sessions.SessionTurnFailure? LastTurnFailure { get; set; }
+    // Codex is waiting to retry a failed model request inside the running turn. Live state only.
+    public RedCompute.Core.Sessions.SessionProviderRetry? ProviderRetry { get; set; }
 }

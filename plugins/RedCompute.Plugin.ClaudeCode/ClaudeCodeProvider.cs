@@ -485,6 +485,8 @@ public class ClaudeCodeProvider : IPluginProvider, IPluginEventSource, IJobExten
         LastTurnOutcome = s.LastTurnOutcome,
         LastTurnEndedAt = s.LastTurnEndedAt,
         LastTurnError = s.LastTurnError,
+        // Retrying is a state of a running turn; a session that is not Active has none.
+        ProviderRetry = s.Status == SessionStatus.Active ? s.ProviderRetry : null,
         ProviderMetadata = new()
         {
             ["cacheReadInputTokens"] = s.CacheReadInputTokens,
