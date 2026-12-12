@@ -136,7 +136,14 @@ public static partial class UnifiedSessionEndpoints
                 if (!target.Ok) return target.Error!.ToResult();
                 var launch = target.Value!;
                 var instance = quality.ProviderName ?? "codex";
-                var provider = quality.BackendName ?? instance;
+                var defaultBackend = ProviderConfigService.DefaultAliasBackend(instance);
+                var provider = quality.BackendName ?? defaultBackend ?? instance;
+                // Generated workers register the shared native backend name. A dedicated entity or
+                // a custom endpoint/credential needs explicit node support instead of a local alias.
+                if (quality.EndpointUrl is { Length: > 0 } || quality.ApiKey is { Length: > 0 })
+                    return Error(422, "provider_unavailable_on_node", "This node does not offer the requested provider endpoint or credentials.");
+                if (defaultBackend is not null && defaultBackend.Equals(provider, StringComparison.OrdinalIgnoreCase))
+                    instance = defaultBackend;
                 var validate = body.TryGetProperty("validateOnly", out var dryRun) && dryRun.ValueKind == JsonValueKind.True;
                 ControllerRemoteSessionException? unavailable = null;
                 foreach (var runtime in runtimes)

@@ -41,6 +41,7 @@ public sealed class RemoteSessionEndpointsTests
             {
                 Assert.Equal(new RemoteSessionLaunchTarget(null, null), launch);
                 Assert.Equal("scratch", scope.AccessScope);
+                Assert.Equal("codex", request.ProviderInstanceId);
                 Assert.Equal(0, scope.Generation);
                 return operation switch
                 {
@@ -132,7 +133,7 @@ public sealed class RemoteSessionEndpointsTests
             HostRuntimeManagement.Attach, true, BackendStatus.Running, null, "cpu",
             [SessionRuntimeProtocol.Kind, SessionRuntimeProtocol.ManagedStartCapability], [40501], null)]);
 
-        var typedBody = new { placement = new { nodeId }, provider = "codex" };
+        var typedBody = new { placement = new { nodeId }, provider = "codex-default" };
         var typed = await Call("POST", "/ai-session/sessions", typedBody, key: "typed-start");
         Assert.Equal(201, typed.Status);
         Assert.Equal(nodeId, typed.Body.GetProperty("nodeId").GetString());

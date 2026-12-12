@@ -68,6 +68,9 @@ public class ProviderConfigService
         ["codex"]       = "codex-default",
     };
 
+    internal static string? DefaultAliasBackend(string reference) =>
+        AliasMap.FirstOrDefault(pair => pair.Value.Equals(reference, StringComparison.OrdinalIgnoreCase)).Key;
+
     public ProviderConfigService(RedComputeConfig config, Action<string, Guid?> log, HttpClient? http = null)
     {
         _config = config;
