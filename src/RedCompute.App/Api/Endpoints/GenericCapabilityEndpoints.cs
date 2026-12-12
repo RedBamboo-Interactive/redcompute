@@ -60,13 +60,7 @@ public static class GenericCapabilityEndpoints
                 var (body, bodyError) = await ReadJsonBody(ctx);
                 if (bodyError is not null)
                     return Error(400, "invalid_json", bodyError);
-                // nodeId only, validated and checked against the registry and against what the caller may
-                // use (NodeAccess). Taken out of the body so the provider, its schema validation and the job
-                // input see exactly what they did. With no nodeId the work runs on node zero: Automatic routes
-                // every caller there (design 3.3 without the GPU preference, so a remote node runs work only
-                // when it is named). The resolved node goes to the provider resolver, which gives that node's
-                // provider (design 3.1), and to the job (placement.resolved); a request without placement
-                // records nothing new.
+                // Placement is routing metadata. It must stay out of provider validation and job input.
                 PlacementResolution? resolved = null;
                 if (body.Remove(PlacementRequest.Member, out var placementValue) && placementValue is JsonElement placementElement)
                 {
@@ -80,7 +74,20 @@ public static class GenericCapabilityEndpoints
                 }
 
                 var requestedProvider = ProviderResolver.GetRequestedProvider(ctx, body);
-                var (provider, providerError) = ProviderResolver.Resolve(entry, requestedProvider, slug, resolved, nodes, ctx.User);
+                var candidates = resolved?.Why != PlacementResolution.Explicit && nodes is not null
+                    ? NodeAccess.AutomaticCandidates(ctx.User, nodes) : [];
+                var automatic = nodes is not null && candidates.Count != 0
+                    ? await ProviderResolver.FindAutomaticAsync(registry, entry, requestedProvider, nodes, candidates, ctx.RequestAborted)
+                    : null;
+                if (automatic is { } routed && (resolved is not null || routed.Placement.Why != PlacementResolution.Local))
+                    resolved = routed.Placement;
+
+                var (provider, providerError) = automatic is { } selected
+                    ? (selected.Provider, null)
+                    : ProviderResolver.Resolve(entry, requestedProvider, slug, resolved, nodes, ctx.User);
+                if (automatic is null && requestedProvider is not null && !entry.Providers.ContainsKey(requestedProvider)
+                    && candidates.Any(node => entry.NodeProviders.ContainsKey(new NodeProviderKey(requestedProvider, node.Id))))
+                    return Error(503, "provider_not_running", $"No eligible node has a running '{requestedProvider}' provider for '{slug}'");
                 if (providerError != null) return providerError;
                 if (provider == null)
                     return Error(503, "provider_not_configured", $"No provider configured for '{slug}'");
@@ -105,7 +112,8 @@ public static class GenericCapabilityEndpoints
                         Fields = validationErrors
                     }, statusCode: 422);
 
-                var status = await CapabilityPreflight.AdmitAsync(registry, provider);
+                var status = automatic is not null ? BackendStatus.Running
+                    : await CapabilityPreflight.AdmitAsync(registry, provider, ctx.RequestAborted);
                 if (status != BackendStatus.Running)
                     return provider is RemoteNodeProvider remote
                         ? NotRunningOnNode(remote, slug, status)
@@ -149,7 +157,7 @@ public static class GenericCapabilityEndpoints
                 .WithParam("X-Job-Name", "string", description: "Human-readable job name (body 'name' takes precedence)", location: ParamLocation.Header)
                 .WithParam("X-Job-Rationale", "string", description: "Why the job was queued (body 'rationale' takes precedence)", location: ParamLocation.Header)
                 .WithParam("X-Provider", "string", description: "Provider to use for this request (body 'provider' takes precedence)", location: ParamLocation.Header)
-                .WithParam("placement", "object", description: "Where the job runs: {nodeId}, a /nodes id or 'local' (null or absent: this node). Only nodeId is accepted on this route; any other member is 422 placement_member_not_supported, an unknown node 404 node_not_found. It is not passed to the provider and not part of the job input; the job records where it ran as placement.resolved {nodeId, why: explicit|default|local|gpu} (GET /jobs/{id}).", location: ParamLocation.Body);
+                .WithParam("placement", "object", description: "Where the job runs: {nodeId}, a /nodes id or 'local'. Null or absent selects the capability's default node if available, then the first node with a running provider (server first, then the caller's own nodes). Only nodeId is accepted on this route; any other member is 422 placement_member_not_supported, an unknown node 404 node_not_found. It is not passed to the provider and not part of the job input; the job records where it ran as placement.resolved {nodeId, why: explicit|default|local|automatic} (GET /jobs/{id}).", location: ParamLocation.Body);
 
 
             if (capability.ActiveProvider is IPluginProvider structured &&

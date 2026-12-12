@@ -55,22 +55,25 @@ public static class NodeAccess
     /// (D3: an admin who wants another person's machine names it).
     /// </summary>
     public static IReadOnlyList<NodeDescriptor> AutomaticCandidates(ClaimsPrincipal? caller, INodeRegistry nodes)
+        => AutomaticCandidatesForBeneficiary(nodes,
+            caller is null || SettingsEndpoints.IsRedLeafService(caller) ? null : Subject(caller));
+
+    /// <summary>Automatic placement after the caller's beneficiary was verified by an internal authority.</summary>
+    internal static IReadOnlyList<NodeDescriptor> AutomaticCandidatesForBeneficiary(INodeRegistry nodes, string? subject)
     {
         var candidates = new List<NodeDescriptor>();
         if (nodes.Find(nodes.LocalNodeId) is { } zero) candidates.Add(zero);
-        var subject = caller is null || SettingsEndpoints.IsRedLeafService(caller) ? null : Subject(caller);
-        if (subject is null) return candidates;
+        if (string.IsNullOrWhiteSpace(subject)) return candidates;
         candidates.AddRange(nodes.Nodes
-            .Where(node => node.Kind != NodeKind.Local && Owns(node, subject) && Allows(caller, node, NodeUse.Place))
+            .Where(node => node.Kind == NodeKind.Remote && Owns(node, subject))
             .OrderBy(node => node.Name, StringComparer.OrdinalIgnoreCase)
             .ThenBy(node => node.Id, StringComparer.Ordinal));
         return candidates;
     }
 
     /// <summary>
-    /// Where Automatic sends the work: the first candidate that can serve it, else node zero. Node zero comes first
-    /// and always serves, so the answer is node zero: the GPU preference (design 3.3, step 3: the person's own node
-    /// with a running GPU runtime) is not in this release, and a remote node runs work only when it is named.
+    /// The session placement helper selects the first matching candidate and otherwise uses node zero.
+    /// Capability jobs check provider admission in the generate route instead.
     /// </summary>
     public static string RouteAutomatic(ClaimsPrincipal? caller, INodeRegistry nodes, Func<NodeDescriptor, bool> canServe)
         => AutomaticCandidates(caller, nodes).FirstOrDefault(canServe)?.Id ?? nodes.LocalNodeId;
@@ -84,7 +87,7 @@ public static class NodeAccess
             nodes.HostFor(node.Id);
             return true;
         }
-        catch (NodeUnavailableException)
+        catch (Exception error) when (error is NodeUnavailableException or KeyNotFoundException)
         {
             return false;
         }

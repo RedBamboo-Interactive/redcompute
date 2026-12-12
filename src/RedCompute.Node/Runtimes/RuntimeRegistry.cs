@@ -11,12 +11,27 @@ public static class RuntimeKinds
 {
     public const string ComfyUi = "comfyui";
 
-    public static IReadOnlyList<string> All { get; } = [ComfyUi, SessionRuntimeProtocol.Kind];
+    public const string TtsLocal = "tts-local";
+    public const string SttLocal = "stt-local";
+    public const string Kev = "kev-local-quality";
+
+    public static IReadOnlyList<string> All { get; } = [ComfyUi, SessionRuntimeProtocol.Kind, TtsLocal, SttLocal, Kev];
+
+    public static string HealthPath(string kind) => kind switch
+    {
+        SessionRuntimeProtocol.Kind => SessionRuntimeProtocol.HealthPath,
+        TtsLocal or SttLocal => "/health",
+        Kev => "/v1/models",
+        _ => "/system_stats",
+    };
 
     /// <summary>What a kind serves, for <c>runtime.list</c>.</summary>
     public static IReadOnlyList<string> Capabilities(string kind) => kind switch
     {
         ComfyUi => ["image-gen"],
+        TtsLocal => ["tts"],
+        SttLocal => ["stt"],
+        Kev => ["decision"],
         SessionRuntimeProtocol.Kind => [SessionRuntimeProtocol.Kind, SessionRuntimeProtocol.BindingMoveCapability],
         _ => [],
     };
@@ -68,8 +83,8 @@ public sealed record RuntimeRegistration
         if (!ForwardOpen.IsRuntimeId(Id)) return $"A runtime id is 1-{ForwardOpen.MaxRuntimeLength} of a-z, 0-9, '.', '_', '@' or '-', starting with a letter or digit.";
         if (!RuntimeKinds.All.Contains(Kind)) return $"Unknown runtime kind '{Kind}' (this Leaf Node knows: {string.Join(", ", RuntimeKinds.All)}).";
         if (Port is < 1 or > 65535) return "The port is 1-65535.";
-        if (Kind == SessionRuntimeProtocol.Kind && Managed != HostRuntimeManagement.Attach)
-            return "An AI Session runtime must be attached to an owner-run loopback service.";
+        if (Kind != RuntimeKinds.ComfyUi && Managed != HostRuntimeManagement.Attach)
+            return $"A {Kind} runtime must be attached to an owner-run loopback service.";
         if (Kind == RuntimeKinds.ComfyUi && !AcceptedGraphsRunInstalledNodes)
             return "A ComfyUI runs whatever node types are installed in it, including ones that run code. "
                    + "Add it with --accept-graphs-run-installed-nodes to say you accept that.";

@@ -76,7 +76,7 @@ public static class RuntimeRoutes
     public static AllowedRoute? Http(string kind, string method, string path, string query, out string? refusal)
     {
         refusal = null;
-        if (kind is not (RuntimeKinds.ComfyUi or SessionRuntimeProtocol.Kind))
+        if (!RuntimeKinds.All.Contains(kind))
         {
             refusal = $"No routes for kind '{kind}'.";
             return null;
@@ -91,6 +91,21 @@ public static class RuntimeRoutes
             refusal = $"{method} {path} is not on the {kind} allowlist.";
             return null;
         }
+        if (kind != RuntimeKinds.ComfyUi)
+        {
+            var limit = (kind, method, rebuiltPath) switch
+            {
+                (RuntimeKinds.TtsLocal, "POST", "/synthesize/wav" or "/synthesize/stream") => 1 * MiB,
+                (RuntimeKinds.SttLocal, "POST", "/transcribe") => 32 * MiB,
+                (RuntimeKinds.Kev, "POST", "/v1/systemone") => 2 * MiB,
+                _ => 0,
+            };
+            if (limit > 0 && pairs.Count == 0)
+                return new AllowedRoute(rebuiltPath, "", limit, BodyRule.Any);
+            refusal = $"{method} {path} is not on the {kind} allowlist.";
+            return null;
+        }
+
         var route = (method, segments) switch
         {
             ("GET", ["system_stats"]) => Plain(rebuiltPath, pairs, [], 0, BodyRule.None, ref refusal),

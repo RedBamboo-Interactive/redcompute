@@ -80,7 +80,7 @@ public class ConfigManager
     {
         Directory.CreateDirectory(ConfigDir);
         var json = SerializeForPersistence(Config, _vaultedApiKeys);
-        File.WriteAllText(ConfigPath, json);
+        DurableFile.WriteAllText(ConfigPath, json, UnixFileMode.UserRead | UnixFileMode.UserWrite);
     }
 
     public void MarkApiKeyVaulted(string capabilitySlug, string providerName)

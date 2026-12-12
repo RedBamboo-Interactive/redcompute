@@ -1,3 +1,4 @@
+using System.Net.Http;
 using RedCompute.Core.Configuration;
 using RedCompute.Core.Discovery;
 using RedCompute.Core.Jobs;
@@ -101,7 +102,7 @@ public sealed class NodeProviderManager : IAsyncDisposable
     /// </summary>
     private static Dictionary<string, HostRuntime> Wanted(string slug, CapabilityEntry entry, IReadOnlyList<HostRuntime> runtimes)
         => runtimes
-            .Where(runtime => runtime.Capabilities.Contains(slug, StringComparer.Ordinal)
+            .Where(runtime => runtime.Ports.Count > 0 && runtime.Capabilities.Contains(slug, StringComparer.Ordinal)
                 && RemoteRuntimeKinds.ProviderType(runtime.Kind) is not null)
             .GroupBy(runtime => RemoteRuntimeKinds.ProviderName(entry, runtime.Kind), StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => group
@@ -187,7 +188,7 @@ public sealed class NodeProviderManager : IAsyncDisposable
 /// node's last report and its eligibility (an offline node's provider reads Stopped, not an error, design 3.1);
 /// start and stop are <c>runtime.start</c>/<c>runtime.stop</c>.
 /// </summary>
-public sealed class RemoteNodeProvider : IPluginProvider
+public sealed class RemoteNodeProvider : IPluginProvider, IServiceProxyClient
 {
     private readonly IPluginProvider _inner;
     private readonly NodeRegistry _nodes;
@@ -266,8 +267,13 @@ public sealed class RemoteNodeProvider : IPluginProvider
         => _inner.PrepareAsync(body, proxyUrl, ct);
     public void SetProgressCallback(Action<double>? callback) => _inner.SetProgressCallback(callback);
 
-    /// <summary>Never a resolved address: a remote provider is reached only through its host's forward.</summary>
-    public string? GetProxyTargetUrl() => null;
+    public HttpClient ProxyClient => ((IServiceProxyClient)_inner).ProxyClient;
+
+    /// <summary>A non-resolving address used only with the runtime's forward client.</summary>
+    public string? GetProxyTargetUrl()
+        => IsProxy && BoundPort is { } port && _inner is IServiceProxyClient
+            ? _host.Network.ResolveServiceBaseUrl($"http://127.0.0.1:{port}")
+            : null;
 
     /// <summary>Running only while the provider is available: an unavailable one (any reason) is Stopped, so no job starts on it.</summary>
     public Task<BackendStatus> GetStatusAsync(CancellationToken ct = default)
@@ -404,9 +410,10 @@ public static class RemoteProviderConfig
     public static ProviderConfig For(string type, ProviderConfig? nodeZero, HostRuntime runtime)
     {
         var extra = new Dictionary<string, object?>(StringComparer.Ordinal);
+        var isKev = type == "KevLocalQuality";
         if (nodeZero?.Extra is { } source)
             foreach (var (key, value) in source)
-                if (key.StartsWith('_') && key.Length > 1) extra[key] = value;
+                if ((key.StartsWith('_') && key.Length > 1) || (isKev && key == "BaseModelRevision")) extra[key] = value;
         // A runtime with no reported accelerator gets a gate of its own, never node zero's cuda:0.
         extra["AcceleratorId"] = runtime.Accelerator ?? $"runtime-{runtime.Id}";
         return new ProviderConfig
@@ -416,6 +423,10 @@ public static class RemoteProviderConfig
             StartupTimeoutSeconds = nodeZero?.StartupTimeoutSeconds ?? 180,
             TimeoutSeconds = nodeZero?.TimeoutSeconds,
             BackendPort = runtime.Ports.Count > 0 ? runtime.Ports[0] : null,
+            Endpoint = isKev && runtime.Ports.Count > 0 ? $"http://127.0.0.1:{runtime.Ports[0]}" : null,
+            Model = isKev ? nodeZero?.Model : null,
+            ModelRevision = isKev ? nodeZero?.ModelRevision : null,
+            CalibrationRevision = isKev ? nodeZero?.CalibrationRevision : null,
             Extra = extra,
         };
     }

@@ -36,6 +36,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
                 --accept-graphs-run-installed-nodes
           leaf-node runtime add ai-session.v1 --attach http://127.0.0.1:<port> [--id <id>] [--label <label>]
           leaf-node runtime provision ai-session.v1 --port <port> --api-port <port> [--repositories <folder>] [--id <id>]
+          leaf-node runtime add <tts-local|stt-local|kev-local-quality> --attach http://127.0.0.1:<port>
           leaf-node runtime list | test <id> | enable <id> | disable <id> | remove <id> | start <id> | stop <id>
 
         Files the paired Leaf may keep here (only you turn it on, on this machine; turning it off deletes nothing):
@@ -373,6 +374,10 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
                 {
                     output.WriteLine("You run the service. The paired controller uses its typed AI Session routes.");
                 }
+                else if (runtime.Kind != RuntimeKinds.ComfyUi)
+                {
+                    output.WriteLine("You run the service. The paired controller can reach only its allowlisted inference routes.");
+                }
                 else
                 {
                     output.WriteLine(attach
@@ -415,8 +420,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
                     status = answer["runtime"]?["status"]?.GetValue<string>();
                     detail = answer["runtime"]?["statusDetail"]?.GetValue<string>();
                 }
-                var healthPath = registry.Load().FirstOrDefault(runtime => runtime.Id == id)?.Kind == SessionRuntimeProtocol.Kind
-                    ? SessionRuntimeProtocol.HealthPath : "/system_stats";
+                var healthPath = RuntimeKinds.HealthPath(registry.Load().FirstOrDefault(runtime => runtime.Id == id)?.Kind ?? "");
                 output.WriteLine(passed
                     ? $"'{id}' answered GET {healthPath}."
                     : $"'{id}' did not answer GET {healthPath} ({status}{(detail is null ? "" : ": " + detail)}). leaf-node logs and its log file say more.");
@@ -481,8 +485,13 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
         string? Option(params string[] names) => names.Select(options.GetValueOrDefault).FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
         var attachUrl = options.TryGetValue("attach", out var url) ? url : null;
         var attach = options.ContainsKey("attach");
-        if (kind == SessionRuntimeProtocol.Kind && string.IsNullOrWhiteSpace(attachUrl))
-            throw new NodeCommandException("usage", "An AI Session runtime needs --attach http://127.0.0.1:<port>.", NodeExitCodes.Usage);
+        if (string.IsNullOrWhiteSpace(attachUrl))
+        {
+            if (kind == SessionRuntimeProtocol.Kind)
+                throw new NodeCommandException("usage", "An AI Session runtime needs --attach http://127.0.0.1:<port>.", NodeExitCodes.Usage);
+            if (RuntimeKinds.All.Contains(kind) && kind != RuntimeKinds.ComfyUi)
+                throw new NodeCommandException("usage", $"A {kind} runtime needs --attach http://127.0.0.1:<port>.", NodeExitCodes.Usage);
+        }
         int port;
         if (attach && attachUrl is not null)
         {

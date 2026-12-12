@@ -1,11 +1,17 @@
 using System.IO;
 using System.Security.Claims;
+using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using RedBamboo.AppHost.Auth;
 using RedBamboo.AppHost.Discovery;
 using RedCompute.App.Services;
+using RedCompute.App.Services.Nodes;
 using RedCompute.Core.Configuration;
+using RedCompute.Core.Nodes;
+using RedCompute.PluginSdk.Hosting;
 using RedCompute.Core.Storage;
+using RedCompute.PluginSdk;
 
 namespace RedCompute.App.Api.Endpoints;
 
@@ -17,14 +23,18 @@ public static class SettingsEndpoints
     private static CapabilityRegistry _registry = null!;
     private static ProviderConfigService _providerConfig = null!;
 
-    public static void Map(EndpointRegistry endpoints, ConfigManager configManager, CapabilityRegistry registry, ProviderConfigService providerConfig)
+    public static void Map(EndpointRegistry endpoints, ConfigManager configManager, CapabilityRegistry registry,
+        ProviderConfigService providerConfig, INodeRegistry? nodes = null)
     {
         _registry = registry;
         _providerConfig = providerConfig;
 
-        endpoints.MapGet("/settings", "Current settings including capability/provider config", () =>
+        endpoints.MapGet("/settings", "Current settings including capability/provider config", (HttpContext ctx) =>
         {
             var config = configManager.Config;
+            var candidates = nodes is not null && CanSetDefaultNode(ctx.User)
+                ? NodeAccess.AutomaticCandidates(ctx.User, nodes)
+                : [];
             var sanitized = new
             {
                 config.ApiPort,
@@ -35,6 +45,14 @@ public static class SettingsEndpoints
                     kvp => new
                     {
                         kvp.Value.ActiveProvider,
+                        defaultNodeId = candidates.Any(node => node.Id == kvp.Value.DefaultNodeId)
+                            || candidates.Count > 0 && kvp.Value.DefaultNodeId == INodeRegistry.LocalAlias
+                            ? kvp.Value.DefaultNodeId : null,
+                        defaultNodeOptions = candidates.Count == 0 ? null : candidates.Where(node =>
+                            node.Kind == NodeKind.Local || registry.Get(kvp.Key)?.NodeProviders.Keys.Any(key => key.NodeId == node.Id) == true
+                            || kvp.Key == UnifiedSessionEndpoints.SessionCapability
+                                && node.Status is not NodeStatus.Revoked)
+                            .Select(node => new { node.Id, node.Name }),
                         providers = kvp.Value.Providers.ToDictionary(
                             p => p.Key,
                             p => SanitizeProvider(p.Value)
@@ -82,6 +100,23 @@ public static class SettingsEndpoints
                 return Results.BadRequest(new { error = "invalid_body", message = "Expected JSON body" });
 
             var cap = config.Capabilities[slug];
+            if (body.DefaultNodeId.ValueKind != JsonValueKind.Undefined)
+            {
+                if (nodes is null || !CanSetDefaultNode(ctx.User))
+                    return Results.Json(new { error = "forbidden", message = "Only a signed-in administrator can change a capability's default node." }, statusCode: 403);
+                if (body.DefaultNodeId.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
+                    return Results.BadRequest(new { error = "invalid_default_node", message = "Expected a node ID or null." });
+
+                var requested = body.DefaultNodeId.ValueKind == JsonValueKind.String ? body.DefaultNodeId.GetString() : null;
+                var node = requested is null ? null : nodes.Find(requested);
+                if (requested is not null
+                    && (node is null || node.Status == NodeStatus.Revoked
+                        || !NodeAccess.AutomaticCandidates(ctx.User, nodes).Any(candidate => candidate.Id == node.Id)))
+                    return Results.NotFound(new { error = "node_not_found", message = "The node is unavailable for automatic placement." });
+
+                cap.DefaultNodeId = node?.Id;
+            }
+
             if (body.ActiveProvider != null)
             {
                 cap.ActiveProvider = body.ActiveProvider;
@@ -90,13 +125,16 @@ public static class SettingsEndpoints
                     entry.DefaultProviderName = body.ActiveProvider;
             }
 
-            // ActiveProvider has no entity representation, so config.json is its only
-            // durable store -- without this Save() the selection dies with the process.
             configManager.Save();
-            _ = _providerConfig.RefreshAsync();
-            return Results.Ok(new { message = $"Capability '{slug}' settings updated", slug, cap.ActiveProvider });
+            if (body.ActiveProvider != null) _ = _providerConfig.RefreshAsync();
+            return Results.Ok(new
+            {
+                message = $"Capability '{slug}' settings updated", slug, cap.ActiveProvider,
+                defaultNodeId = body.DefaultNodeId.ValueKind != JsonValueKind.Undefined ? cap.DefaultNodeId : null,
+            });
         })
-            .WithParam("activeProvider", "string", description: "Provider name to make the capability's default", location: ParamLocation.Body);
+            .WithParam("activeProvider", "string", description: "Provider name to make the capability's default", location: ParamLocation.Body)
+            .WithParam("defaultNodeId", "string", description: "Preferred node for unnamed work. Send null to clear the preference.", location: ParamLocation.Body);
 
         endpoints.MapGet("/settings/capability/{slug}/provider/{providerName}", "Current settings for one provider of a capability (secrets redacted). Accepts the config provider name or a provider entity slug", (string slug, string providerName) =>
         {
@@ -223,9 +261,14 @@ public static class SettingsEndpoints
         public string? LogLevel { get; set; }
     }
 
+    private static bool CanSetDefaultNode(ClaimsPrincipal caller)
+        => NodeAccess.Subject(caller) is not null
+            && ExecutionIdentityClaims.ReadRoles(caller).Contains("admin", StringComparer.OrdinalIgnoreCase);
+
     private class CapabilitySettingsUpdate
     {
         public string? ActiveProvider { get; set; }
+        public JsonElement DefaultNodeId { get; set; }
     }
 
     private class ProviderSettingsUpdate

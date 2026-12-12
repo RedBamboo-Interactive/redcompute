@@ -72,10 +72,16 @@ public sealed class KevLocalQualityProvider :
         _capabilitySlug = capabilitySlug;
         _log = log;
         _processController = processController ?? new KevProcessController(host);
-        _http = httpClient ?? new HttpClient();
+        var remoteEndpoint = Uri.TryCreate(config.Endpoint, UriKind.Absolute, out var configuredEndpoint)
+            && configuredEndpoint.IsLoopback && host is not null
+            && host.Network.ResolveServiceUri(configuredEndpoint) != configuredEndpoint;
+        var forwarded = remoteEndpoint && httpClient is null
+            ? new HttpClient(host!.Network.CreateServiceHandler(configuredEndpoint!))
+            : null;
+        _http = httpClient ?? forwarded ?? new HttpClient();
         _ownsHttp = httpClient is null;
         _http.Timeout = Timeout.InfiniteTimeSpan;
-        _probeHttp = httpClient ?? new HttpClient(LoopbackProbe.CreateHandler()) { Timeout = Timeout.InfiniteTimeSpan };
+        _probeHttp = httpClient ?? forwarded ?? new HttpClient(LoopbackProbe.CreateHandler()) { Timeout = Timeout.InfiniteTimeSpan };
 
         _model = string.IsNullOrWhiteSpace(config.Model) ? "kev-latest" : config.Model.Trim();
         _modelRevision = string.IsNullOrWhiteSpace(config.ModelRevision)
@@ -111,7 +117,7 @@ public sealed class KevLocalQualityProvider :
         }
         else
         {
-            _endpoint = new Uri(endpoint.ToString().TrimEnd('/') + "/");
+            _endpoint = remoteEndpoint ? host!.Network.ResolveServiceUri(endpoint) : new Uri(endpoint.ToString().TrimEnd('/') + "/");
         }
     }
 
@@ -560,7 +566,7 @@ public sealed class KevLocalQualityProvider :
         if (_ownsHttp)
         {
             _http.Dispose();
-            _probeHttp.Dispose();
+            if (!ReferenceEquals(_probeHttp, _http)) _probeHttp.Dispose();
         }
     }
 

@@ -203,7 +203,7 @@ public class RelayServer
             authFactory.CreateClient(LoopbackDefaults.BaseAddress, TimeSpan.FromSeconds(15)),
             _log, _config.RedLeafUrl);
         // Plugins call the invoker when they need it; it learns here which voice sessions may make ephemeral calls.
-        RedComputeHost.CapabilityInvoker.AttachVoiceAuthority(_voiceSessions);
+        RedComputeHost.CapabilityInvoker.AttachVoiceAuthority(_voiceSessions, _nodes);
 
         _app.UseUserDetection();
 
@@ -438,7 +438,7 @@ public class RelayServer
         HardwareEndpoints.Map(registry, _hardwareMonitor);
         if (_nodes is not null)
             MapNodes(registry, _nodes, jwt, _app.Services.GetRequiredService<WebSocketBroadcaster>());
-        SettingsEndpoints.Map(registry, _configManager, _registry, _providerConfig);
+        SettingsEndpoints.Map(registry, _configManager, _registry, _providerConfig, _nodes);
 
         SuiteTelemetryEndpoints.Map(registry);
         // Read-path cutover: session list/history reads come from RedLeaf

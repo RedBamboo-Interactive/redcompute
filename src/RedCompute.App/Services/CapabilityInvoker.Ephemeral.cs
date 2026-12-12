@@ -4,6 +4,7 @@ using System.IO;
 using System.Net.Http;
 using System.Text.Json;
 using RedCompute.App.Api;
+using RedCompute.App.Services.Nodes;
 using RedCompute.Core.Jobs;
 using RedCompute.Core.Providers;
 using RedCompute.PluginSdk;
@@ -28,14 +29,16 @@ public sealed partial class CapabilityInvoker : IVoiceCapabilityCalls
     /// <summary>How long ending a session waits for its cancelled calls to finish counting.</summary>
     private static readonly TimeSpan InFlightGrace = TimeSpan.FromSeconds(2);
     private IVoiceCallAuthority? _voice;
+    private INodeRegistry? _voiceNodes;
 
     /// <summary>
     /// Connects the invoker to the voice sessions that may make ephemeral calls. Called when the coordinator exists,
     /// which is after the plugins were built, hence resolved at the time of a call.
     /// </summary>
-    public void AttachVoiceAuthority(IVoiceCallAuthority authority)
+    public void AttachVoiceAuthority(IVoiceCallAuthority authority, INodeRegistry? nodes = null)
     {
         ArgumentNullException.ThrowIfNull(authority);
+        _voiceNodes = nodes;
         var previous = Interlocked.Exchange(ref _voice, authority);
         if (previous is not null) previous.SessionEnded -= OnSessionEnded;
         authority.SessionEnded += OnSessionEnded;
@@ -126,23 +129,51 @@ public sealed partial class CapabilityInvoker : IVoiceCapabilityCalls
         if (CapabilityPreflight.FindEntry(_registry, invocation.CapabilitySlug, out var entry) is { } unavailable)
             return (null, unavailable.Code == "capability_sleeping"
                 ? EphemeralErrorCodes.ProviderNotRunning : EphemeralErrorCodes.ProviderNotFound);
-        if (CapabilityPreflight.FindProviderByReference(entry!, invocation.ProviderName) is not { } provider)
-            return (null, EphemeralErrorCodes.ProviderNotFound);
-        var proxy = provider as IPluginProvider;
-        var speech = streamed && invocation.CapabilitySlug == "tts" ? provider as ILiveSpeechSynthesis : null;
-        if (speech is null && proxy is not { IsProxy: true })
-            return (null, EphemeralErrorCodes.ProviderNotSupported);
-        if (speech is { LiveSpeechConfigured: false })
-            return (null, EphemeralErrorCodes.ProviderNotRunning);
-
-        var body = new Dictionary<string, object?>(invocation.Parameters);
-        if (CapabilityPreflight.Validate(provider, body).Count > 0)
-            return (null, EphemeralErrorCodes.ValidationFailed);
-
         var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, grant.SessionToken);
         EphemeralTrace? trace = null;
         try
         {
+            var provider = CapabilityPreflight.FindProviderByReference(entry!, invocation.ProviderName);
+            if (_voiceNodes is { } nodes && grant.Provenance.OnBehalfOf is { Kind: "user", Id: { } owner }
+                && !string.IsNullOrWhiteSpace(invocation.ProviderName))
+            {
+                var candidates = NodeAccess.AutomaticCandidatesForBeneficiary(nodes, owner);
+                if (candidates.Count > 1)
+                {
+                    // Provider entities may name a backend alias. Keep the exact voice provider across nodes.
+                    var names = entry!.Config.Providers.Where(pair => pair.Key == invocation.ProviderName
+                        || pair.Value.EntitySlug == invocation.ProviderName).Select(pair => pair.Key).Take(2).ToArray();
+                    var name = names.Length == 1 ? names[0] : invocation.ProviderName;
+                    var routed = await ProviderResolver.FindAutomaticAsync(_registry, entry, name, nodes, candidates, linked.Token);
+                    provider = routed?.Provider ?? provider;
+                }
+            }
+            var proxy = provider as IPluginProvider;
+            var speechProvider = provider is RemoteNodeProvider remote ? remote.Inner : provider;
+            var speech = streamed && invocation.CapabilitySlug == "tts" ? speechProvider as ILiveSpeechSynthesis : null;
+            if (provider is null)
+            {
+                linked.Dispose();
+                return (null, EphemeralErrorCodes.ProviderNotFound);
+            }
+            if (speech is null && proxy is not { IsProxy: true })
+            {
+                linked.Dispose();
+                return (null, EphemeralErrorCodes.ProviderNotSupported);
+            }
+            if (speech is { LiveSpeechConfigured: false })
+            {
+                linked.Dispose();
+                return (null, EphemeralErrorCodes.ProviderNotRunning);
+            }
+
+            var body = new Dictionary<string, object?>(invocation.Parameters);
+            if (CapabilityPreflight.Validate(provider, body).Count > 0)
+            {
+                linked.Dispose();
+                return (null, EphemeralErrorCodes.ValidationFailed);
+            }
+
             // A proxy provider with no backend to reach is a provider that is not running (it has no address
             // while it is stopped), not one that cannot be called: admission comes before the address.
             var status = await CapabilityPreflight.AdmitAsync(_registry, provider, linked.Token);

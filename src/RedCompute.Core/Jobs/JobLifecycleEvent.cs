@@ -105,7 +105,7 @@ public sealed record JobSubmission(
 /// </summary>
 /// <param name="Why">
 /// <c>explicit</c> (the caller named the node), <c>default</c> (the capability's default node),
-/// <c>local</c> (Automatic chose node zero) or <c>gpu</c> (Automatic chose a remote GPU node).
+/// <c>local</c> (Automatic chose node zero) or <c>automatic</c> (Automatic chose a remote node).
 /// </param>
 public sealed record PlacementResolution(string NodeId, bool IsLocal, string Why)
 {
@@ -113,6 +113,7 @@ public sealed record PlacementResolution(string NodeId, bool IsLocal, string Why
     public const string Default = "default";
     public const string Local = "local";
     public const string Gpu = "gpu";
+    public const string Automatic = "automatic";
 }
 
 public sealed record ExternalJobLease(

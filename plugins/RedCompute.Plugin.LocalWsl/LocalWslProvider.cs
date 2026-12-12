@@ -207,8 +207,11 @@ public class LocalWslProvider : IPluginProvider, IServiceProxyClient
 
     public string? GetProxyTargetUrl()
     {
-        if (_status != BackendStatus.Running) return null;
-        return _executionHost.Network.ResolveServiceBaseUrl($"http://{_backendHost ?? "127.0.0.1"}:{_config.BackendPort}");
+        var localUri = new Uri($"http://{_backendHost ?? "127.0.0.1"}:{_config.BackendPort}");
+        var serviceUri = _executionHost.Network.ResolveServiceUri(localUri);
+        if (_status != BackendStatus.Running &&
+            (serviceUri == localUri || !_executionHost.Network.IsListening(localUri.Port))) return null;
+        return serviceUri.AbsoluteUri.TrimEnd('/');
     }
 
     public Task<JobResult?> ExecuteAsync(JobRequest request, CancellationToken ct = default) => Task.FromResult<JobResult?>(null);

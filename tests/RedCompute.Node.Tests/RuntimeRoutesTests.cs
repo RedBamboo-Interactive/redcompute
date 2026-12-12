@@ -14,6 +14,24 @@ public sealed class RuntimeRoutesTests
     private const string Kind = RuntimeKinds.ComfyUi;
 
     [Theory]
+    [InlineData(RuntimeKinds.TtsLocal, "/synthesize/wav")]
+    [InlineData(RuntimeKinds.TtsLocal, "/synthesize/stream")]
+    [InlineData(RuntimeKinds.SttLocal, "/transcribe")]
+    [InlineData(RuntimeKinds.Kev, "/v1/systemone")]
+    public void Attached_inference_only_forwards_its_bounded_inference_posts(string kind, string path)
+    {
+        var route = RuntimeRoutes.Http(kind, "POST", path, "", out var refusal);
+        Assert.NotNull(route);
+        Assert.Null(refusal);
+        Assert.Equal(path, route.Path);
+        Assert.InRange(route.MaxBody, 1, 32L * RuntimeRoutes.MiB);
+        Assert.Null(RuntimeRoutes.Http(kind, "GET", path, "", out _));
+        Assert.Null(RuntimeRoutes.Http(kind, "POST", path, "file=x", out _));
+        Assert.Null(RuntimeRoutes.Http(kind, "POST", "/model/reload", "", out _));
+        Assert.Null(RuntimeRoutes.Http(kind, "POST", "/internal/admin", "", out _));
+    }
+
+    [Theory]
     [InlineData("GET", "/system_stats", "", "/system_stats", "")]
     [InlineData("GET", "/queue", "", "/queue", "")]
     [InlineData("GET", "/history/3f2a-91", "", "/history/3f2a-91", "")]

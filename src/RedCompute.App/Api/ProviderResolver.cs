@@ -55,16 +55,51 @@ public static class ProviderResolver
         return (provider, null);
     }
 
+    /// <summary>
+    /// Finds a running provider before committing to a node. The configured default is a preference among the
+    /// caller's candidates, so a stale or inaccessible default cannot stop work or send it to someone else's node.
+    /// </summary>
+    internal static async Task<(IBackendProvider Provider, PlacementResolution Placement)?> FindAutomaticAsync(
+        CapabilityRegistry registry, CapabilityEntry entry, string? requestedProvider, INodeRegistry nodes,
+        IReadOnlyList<NodeDescriptor> candidates, CancellationToken ct)
+    {
+        var configuredNode = entry.Config.DefaultNodeId;
+        var preferred = string.IsNullOrWhiteSpace(configuredNode) ? null : nodes.Find(configuredNode)?.Id;
+        foreach (var node in candidates.OrderByDescending(node => node.Id == preferred))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!NodeAccess.HostAvailable(nodes, node)) continue;
+            var isLocal = node.Kind == NodeKind.Local;
+            var provider = isLocal
+                ? (requestedProvider is null ? entry.ActiveProvider : entry.Providers.GetValueOrDefault(requestedProvider))
+                : FindOnNode(entry, requestedProvider, node.Id);
+            if (provider is not null && await CapabilityPreflight.AdmitAsync(registry, provider, ct) == BackendStatus.Running)
+            {
+                var why = node.Id == preferred ? PlacementResolution.Default
+                    : isLocal ? PlacementResolution.Local : PlacementResolution.Automatic;
+                return (provider, new PlacementResolution(node.Id, isLocal, why));
+            }
+        }
+        return null;
+    }
+
+    private static IBackendProvider? FindOnNode(CapabilityEntry entry, string? requestedProvider, string nodeId)
+    {
+        if (requestedProvider is not null)
+            return entry.NodeProviders.GetValueOrDefault(new NodeProviderKey(requestedProvider, nodeId));
+        if (entry.DefaultProviderName is { } active
+            && entry.NodeProviders.TryGetValue(new NodeProviderKey(active, nodeId), out var provider))
+            return provider;
+        return entry.NodeProviders.Where(pair => pair.Key.NodeId == nodeId)
+            .OrderBy(pair => pair.Key.Provider, StringComparer.Ordinal).FirstOrDefault().Value;
+    }
+
     private static (IBackendProvider? provider, IResult? error) ResolveOnNode(CapabilityEntry entry, string? requestedProvider,
         string capabilityName, string nodeId, INodeRegistry? nodes, ClaimsPrincipal? caller)
     {
-        var onNode = entry.NodeProviders
-            .Where(pair => pair.Key.NodeId == nodeId)
-            .OrderBy(pair => pair.Key.Provider, StringComparer.Ordinal)
-            .ToList();
+        if (FindOnNode(entry, requestedProvider, nodeId) is { } provider) return (provider, null);
         if (requestedProvider is not null)
         {
-            if (onNode.FirstOrDefault(pair => pair.Key.Provider == requestedProvider).Value is { } named) return (named, null);
             // A name no node the caller may see has is the same 404 as on node zero (review P4-P7, item 7): whether it
             // is 404 or 422 is decided on node zero's providers, this node's, and those of the nodes the caller may see,
             // so the answer never tells that a node the caller may not see has it.
@@ -77,12 +112,6 @@ public static class ProviderResolver
                     Error = "provider_not_found",
                     Message = $"Provider '{requestedProvider}' not found for {capabilityName}. Available: {string.Join(", ", entry.Providers.Keys)}"
                 }, statusCode: 404));
-        }
-        else
-        {
-            if (entry.DefaultProviderName is { } active && onNode.FirstOrDefault(pair => pair.Key.Provider == active).Value is { } activeOnNode)
-                return (activeOnNode, null);
-            if (onNode.Count > 0) return (onNode[0].Value, null);
         }
         return (null, RemoteNodeControl.UnavailableOnNode(capabilityName, nodeId,
             nodes is null ? [] : RemoteNodeControl.AvailableOn(capabilityName, entry, nodes, caller)));

@@ -23,6 +23,9 @@ public static class RemoteRuntimeKinds
     public static IReadOnlyList<string> Capabilities(string kind) => kind switch
     {
         ComfyUi => ["image-gen"],
+        "tts-local" => ["tts"],
+        "stt-local" => ["stt"],
+        "kev-local-quality" => ["decision"],
         SessionRuntimeProtocol.Kind => [SessionRuntimeProtocol.Kind, SessionRuntimeProtocol.BindingMoveCapability, SessionRuntimeProtocol.ManagedStartCapability],
         _ => [],
     };
@@ -31,6 +34,9 @@ public static class RemoteRuntimeKinds
     public static string? ProviderType(string kind) => kind switch
     {
         ComfyUi => "ComfyUI",
+        "tts-local" => "TtsLocal",
+        "stt-local" => "SttLocal",
+        "kev-local-quality" => "KevLocalQuality",
         _ => null,
     };
 
@@ -117,7 +123,8 @@ public static partial class RemoteRuntimeReport
             case "attach": managed = HostRuntimeManagement.Attach; break;
             default: return null;
         }
-        if (kind == SessionRuntimeProtocol.Kind && managed != HostRuntimeManagement.Attach) return null;
+        if (kind is (SessionRuntimeProtocol.Kind or "tts-local" or "stt-local" or "kev-local-quality")
+            && managed != HostRuntimeManagement.Attach) return null;
         if (!entry.TryGetProperty("enabled", out var enabledValue) || enabledValue.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return null;
         if (Status(Text("status", 16)) is not { } status) return null;

@@ -31,9 +31,9 @@ using static RedCompute.App.Tests.NodeTestKit;
 namespace RedCompute.App.Tests;
 
 /// <summary>
-/// Phase 4 P7 (design 3.1, 3.2, 3.3, without the GPU preference): a provider per remote node and runtime, under node
-/// zero's name and over the node's host; <c>/{slug}/generate</c> with that node's id runs it; Automatic never leaves
-/// node zero; <c>/status</c> lists remote providers by See; a remote GPU has its own gate; a remote job is costed from
+/// A provider per remote node and runtime, under node zero's name and over the node's host.
+/// <c>/{slug}/generate</c> routes explicitly or automatically; <c>/status</c> lists remote providers by See;
+/// a remote GPU has its own gate; a remote job is costed from
 /// its node's GPU; and RedCompute stopping never stops a node's runtime.
 /// </summary>
 public sealed class NodeProviderTests : IAsyncLifetime
@@ -303,8 +303,10 @@ public sealed class NodeProviderTests : IAsyncLifetime
         // A name no node has: node zero's 404, word for word.
         var unknownRemote = await GenerateAsync(User(Owner), Own, provider: "nope");
         var unknownZero = await GenerateAsync(User(Owner), "local", provider: "nope");
+        var unknownAutomatic = await GenerateAsync(User(Owner), null, provider: "nope", noPlacement: true);
         Assert.Equal((404, "provider_not_found"), (unknownRemote.Status, unknownRemote.Code));
         Assert.Equal(unknownZero.Body, unknownRemote.Body);
+        Assert.Equal((unknownZero.Status, unknownZero.Body), (unknownAutomatic.Status, unknownAutomatic.Body));
 
         // Node zero's other provider has no runtime on that node: 422 with where it is, as the caller may see it.
         var elsewhere = await GenerateAsync(User(Owner), Own, provider: "other");
@@ -431,22 +433,23 @@ public sealed class NodeProviderTests : IAsyncLifetime
         Assert.Equal(jobs, _jobs.GetJobs(null, null, null, 100, 0).TotalCount);
     }
 
-    // ================================================================= Automatic (design 3.3 without the GPU preference)
+    // ================================================================= Automatic
 
     /// <summary>The routing matrix: where the work runs for each placement, node zero's state and the remote runtime's accelerator.</summary>
     [Theory]
     [InlineData("absent", BackendStatus.Running, "cuda:0", "zero")]
-    [InlineData("absent", BackendStatus.Stopped, "cuda:0", "zero-503")]
+    [InlineData("absent", BackendStatus.Stopped, "cuda:0", "fallback")]
+    [InlineData("absent", BackendStatus.Unsupported, "cuda:0", "fallback")]
     [InlineData("null", BackendStatus.Running, "cuda:0", "zero")]
-    [InlineData("null", BackendStatus.Stopped, "cuda:0", "zero-503")]
+    [InlineData("null", BackendStatus.Stopped, "cuda:0", "fallback")]
     [InlineData("local", BackendStatus.Stopped, "cuda:0", "zero-503")]
     [InlineData("zero-id", BackendStatus.Running, "cpu", "zero")]
-    [InlineData("absent", BackendStatus.Stopped, "cpu", "zero-503")]
+    [InlineData("absent", BackendStatus.Stopped, "cpu", "fallback")]
     [InlineData("own", BackendStatus.Running, "cuda:0", "remote")]
     [InlineData("own", BackendStatus.Stopped, "cuda:0", "remote")]
     [InlineData("own", BackendStatus.Running, "cpu", "remote")]
     [InlineData("own", BackendStatus.Stopped, "cpu", "remote")]
-    public async Task Automatic_never_leaves_node_zero_and_a_named_node_runs_there_whatever_its_accelerator(
+    public async Task Automatic_prefers_node_zero_then_uses_the_callers_own_ready_node(
         string placement, BackendStatus zeroStatus, string accelerator, string expected)
     {
         _zero.Status = zeroStatus;
@@ -456,25 +459,40 @@ public sealed class NodeProviderTests : IAsyncLifetime
         foreach (var caller in new[] { User(Owner), User(Admin, "admin") })
         {
             var answer = await GenerateAsync(caller, nodeId, placementNull: placement == "null", noPlacement: placement == "absent");
-            switch (expected)
-            {
-                case "zero":
-                    Assert.Equal(200, answer.Status);
-                    break;
-                case "zero-503":
-                    // Node zero's answer, exactly as before P7.
-                    Assert.Equal((503, """{"error":"provider_not_running","message":"Backend for 'image-gen' is Stopped. Start via POST /control/start/image-gen"}"""),
-                        (answer.Status, answer.Body));
-                    break;
-                default:
-                    Assert.Equal(200, answer.Status);
-                    break;
-            }
+            var shouldFail = expected == "zero-503" || expected == "fallback" && caller.FindFirst("sub")!.Value != Owner;
+            Assert.Equal(shouldFail ? 503 : 200, answer.Status);
         }
-        var remoteRuns = ((ForwardingProvider)NodeProvider(Own).Inner).Requests.Count;
-        Assert.Equal(expected == "remote" ? 2 : 0, remoteRuns);
+        var remoteRequests = ((ForwardingProvider)NodeProvider(Own).Inner).Requests;
+        Assert.Equal(expected switch { "remote" => 2, "fallback" => 1, _ => 0 }, remoteRequests.Count);
         Assert.Equal(expected == "zero" ? 2 : 0, _zero.Requests.Count);
-        if (expected != "remote") Assert.Empty(_ownAgent.Runtime.Opens);
+        Assert.Empty(_othersAgent.Runtime.Opens);
+        if (expected == "fallback")
+        {
+            var job = _jobs.GetJob(Assert.Single(remoteRequests).JobId!.Value)!;
+            Assert.Equal((Own, PlacementResolution.Automatic), (job.NodeId, job.PlacementWhy));
+        }
+    }
+
+    [Fact]
+    public async Task The_default_node_wins_when_available_and_falls_back_when_it_cannot_serve()
+    {
+        var config = _registry.Get("image-gen")!.Config;
+        config.DefaultNodeId = Own;
+
+        Assert.Equal(200, (await GenerateAsync(User(Owner), null, noPlacement: true)).Status);
+        var remote = (ForwardingProvider)NodeProvider(Own).Inner;
+        var preferred = _jobs.GetJob(Assert.Single(remote.Requests).JobId!.Value)!;
+        Assert.Equal((Own, PlacementResolution.Default), (preferred.NodeId, preferred.PlacementWhy));
+        Assert.Empty(_zero.Requests);
+
+        await ReportAsync(Own, enabled: false);
+        Assert.Equal(200, (await GenerateAsync(User(Owner), null, noPlacement: true)).Status);
+        Assert.Single(_zero.Requests);
+        Assert.Single(remote.Requests);
+
+        _zero.Status = BackendStatus.Stopped;
+        Assert.Equal(503, (await GenerateAsync(User(Owner), null, noPlacement: true)).Status);
+        Assert.Equal(2, _jobs.GetJobs(null, null, null, 100, 0).TotalCount);
     }
 
     // ================================================================= /status

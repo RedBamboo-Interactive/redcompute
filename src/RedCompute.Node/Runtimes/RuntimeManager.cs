@@ -108,7 +108,7 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
     {
         try
         {
-            var path = runtime.Kind == SessionRuntimeProtocol.Kind ? SessionRuntimeProtocol.HealthPath : "/system_stats";
+            var path = RuntimeKinds.HealthPath(runtime.Kind);
             using var response = await ProbeClient.GetAsync($"http://127.0.0.1:{runtime.Port}{path}", ct);
             return response.IsSuccessStatusCode;
         }
