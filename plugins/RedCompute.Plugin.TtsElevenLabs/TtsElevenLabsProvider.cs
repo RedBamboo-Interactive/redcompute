@@ -73,6 +73,12 @@ public class TtsElevenLabsProvider : IPluginProvider, ICustomEndpointProvider, I
         var key = ProviderKeyBindings.Release(_config, target);
         if (string.IsNullOrWhiteSpace(key)) return new HttpResponseMessage(System.Net.HttpStatusCode.Forbidden);
 
+        // Only models with audio-tag support receive delivery cues. Flash still gets plain speech.
+        var emotion = parameters.GetValueOrDefault("emotion")?.ToString();
+        if (_liveModel is "eleven_v3" or "eleven_v4" or "eleven_v4_turbo"
+            && emotion is "excited" or "happy" or "sad" or "angry" or "sarcastic" or "curious" or "confident")
+            text = $"[{emotion}] {text}";
+
         using var request = new HttpRequestMessage(HttpMethod.Post, target)
         {
             Content = JsonContent.Create(new { text, model_id = _liveModel }),

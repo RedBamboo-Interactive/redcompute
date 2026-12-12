@@ -45,11 +45,24 @@ public abstract class VoiceCallAuthorization
 /// <summary>One explicitly configured stateless model target for an open voice call.</summary>
 public sealed record VoiceInferenceTarget(string Provider, string Model, string? Effort);
 
+public enum VoiceEmotion
+{
+    Neutral,
+    Excited,
+    Happy,
+    Sad,
+    Angry,
+    Sarcastic,
+    Curious,
+    Confident,
+}
+
 /// <summary>A verified routing decision. Null speech delegates the utterance to the discussion.</summary>
 public sealed record VoiceConversationDecision(string? Speech)
 {
     /// <summary>Optional speech for the call while the canonical discussion works on the delegation.</summary>
     public string? Acknowledgment { get; init; }
+    public VoiceEmotion Emotion { get; init; }
 }
 
 /// <summary>

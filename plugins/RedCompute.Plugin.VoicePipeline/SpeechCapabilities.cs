@@ -177,20 +177,24 @@ internal sealed class SpeechCapabilities
     }
 
     /// <summary>Opens the streamed synthesis of one sentence. The caller reads and disposes the stream (disposing cuts the call).</summary>
-    public async Task<EphemeralStream> OpenSpeechAsync(string text, string voice, CancellationToken ct)
+    public async Task<EphemeralStream> OpenSpeechAsync(string text, string voice, CancellationToken ct,
+        VoiceEmotion emotion = VoiceEmotion.Neutral)
     {
+        var parameters = new Dictionary<string, object?>
+        {
+            ["text"] = text,
+            ["voice"] = voice,
+            ["language"] = _settings.TtsLanguage,
+            ["stream"] = true,
+        };
+        if ((_ttsProvider is "tts-local" or "local-wsl" or "elevenlabs") && emotion != VoiceEmotion.Neutral)
+            parameters["emotion"] = emotion.ToString().ToLowerInvariant();
         var invocation = new EphemeralInvocation
         {
             CapabilitySlug = "tts",
             ProviderName = _ttsProvider,
             Authorization = _authorization,
-            Parameters = new Dictionary<string, object?>
-            {
-                ["text"] = text,
-                ["voice"] = voice,
-                ["language"] = _settings.TtsLanguage,
-                ["stream"] = true,
-            },
+            Parameters = parameters,
         };
         return await _calls.InvokeEphemeralStreamAsync(invocation, ct).ConfigureAwait(false);
     }

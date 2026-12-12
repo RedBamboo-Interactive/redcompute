@@ -8,13 +8,20 @@ namespace RedCompute.App.Services;
 public sealed partial class CapabilityInvoker
 {
     private const string VoiceHandoff = "__LEAF_DELEGATE__";
+    private const string VoiceEmotionPrefix = "__LEAF_EMOTION__:";
+    private static readonly string[] VoiceEmotions = Enum.GetNames<VoiceEmotion>().Select(name => name.ToLowerInvariant()).ToArray();
+    private const string CodexEmotionOutput = """
+        On the final line write __LEAF_EMOTION__: followed immediately by one of neutral,
+        excited, happy, sad, angry, sarcastic, curious, or confident. Choose the emotional
+        delivery for the words you wrote. This line is metadata and is never read aloud.
+        """;
     private const int MaxDeliveryChars = 640;
     private static readonly ResponseSchema VoiceDecisionSchema = CreateVoiceDecisionSchema(240);
     private static readonly ResponseSchema VoiceDeliverySchema = CreateVoiceDecisionSchema(MaxDeliveryChars);
 
     private const string CodexVoiceOutput = """
-        Your ordinary output goes directly to speech. For a conversational reply, write only the words to say,
-        in one or two short plain sentences. No JSON, labels, quotes around the answer, or stage directions.
+        Write a conversational reply in one or two short plain sentences. Keep the spoken words
+        free of JSON, labels, quotes around the answer, and stage directions.
         A request to remember, save, or recall information about the person is work, even if you could guess
         or give general advice. A greeting or social aside does not change the work route.
         If the request requires work, write __LEAF_DELEGATE__ on the first line and one short, natural
@@ -31,7 +38,8 @@ public sealed partial class CapabilityInvoker
         using var json = JsonDocument.Parse($$$"""
             {"type":"object","additionalProperties":false,"required":["route","text"],"properties":{
               "route":{"type":"string","enum":["speak","delegate"]},
-              "text":{"type":"string","maxLength":{{{maxLength}}}}
+              "text":{"type":"string","maxLength":{{{maxLength}}}},
+              "emotion":{"type":"string","enum":{{{JsonSerializer.Serialize(VoiceEmotions)}}}}
             }}
             """);
         if (!ResponseSchema.TryParse(json.RootElement, out var schema, out _))
@@ -94,8 +102,9 @@ public sealed partial class CapabilityInvoker
         bool plainSpeech = target.Provider == "codex";
         var schema = plainSpeech ? null : delivery ? VoiceDeliverySchema : VoiceDecisionSchema;
         var outputInstructions = schema?.PromptInstruction() ?? (delivery
-            ? $"Return only the complete spoken reply in one paragraph, up to {MaxDeliveryChars} characters. Use no handoff marker."
+            ? $"Write the complete spoken reply in one paragraph, up to {MaxDeliveryChars} characters. Use no handoff marker."
             : CodexVoiceOutput);
+        if (plainSpeech) outputInstructions += "\n\n" + CodexEmotionOutput;
         return new(target.Model, system + "\n\n" + outputInstructions,
             JsonSerializer.Serialize(messages, JsonSerializerOptions.Web), delivery ? 220 : 120, target.Effort,
             RequireToolFree: true, ResponseSchema: schema);
@@ -151,22 +160,38 @@ public sealed partial class CapabilityInvoker
 
     internal static VoiceConversationDecision? ReadCodexVoiceDecision(string? raw)
     {
-        var text = raw?.Trim();
-        if (text == VoiceHandoff) return new(null);
+        var (text, emotion) = ReadCodexEmotion(raw);
+        if (text == VoiceHandoff) return new(null) { Emotion = emotion };
         if (text is null) return null;
 
         int lineEnd = text.IndexOf('\n');
         if (lineEnd >= 0 && text[..lineEnd].TrimEnd('\r') == VoiceHandoff)
         {
             var acknowledgment = text[(lineEnd + 1)..].Trim();
-            return new(null) { Acknowledgment = IsPlainVoiceText(acknowledgment, 120) ? acknowledgment : null };
+            return new(null) { Acknowledgment = IsPlainVoiceText(acknowledgment, 120) ? acknowledgment : null, Emotion = emotion };
         }
-        return IsPlainVoiceText(text, 240) ? new(text) : null;
+        return IsPlainVoiceText(text, 240) ? new(text) { Emotion = emotion } : null;
     }
+
+    private static (string? Text, VoiceEmotion Emotion) ReadCodexEmotion(string? raw)
+    {
+        var text = raw?.Trim();
+        if (text is null) return (null, VoiceEmotion.Neutral);
+        int end = text.LastIndexOf('\n');
+        var last = text[(end + 1)..];
+        return last.StartsWith(VoiceEmotionPrefix, StringComparison.Ordinal)
+            ? (text[..(end + 1)].TrimEnd(), ParseVoiceEmotion(last[VoiceEmotionPrefix.Length..].Trim()))
+            : (text, VoiceEmotion.Neutral);
+    }
+
+    private static VoiceEmotion ParseVoiceEmotion(string? value)
+        => Array.IndexOf(VoiceEmotions, value) >= 0 && Enum.TryParse<VoiceEmotion>(value, ignoreCase: true, out var emotion)
+            ? emotion : VoiceEmotion.Neutral;
 
     private static bool IsPlainVoiceText(string text, int maximumLength)
         => text.Length > 0 && text.Length <= maximumLength && text[0] is not ('{' or '[')
-            && !text.Contains(VoiceHandoff, StringComparison.OrdinalIgnoreCase) && !text.Any(char.IsControl)
+            && !text.Contains(VoiceHandoff, StringComparison.OrdinalIgnoreCase)
+            && !text.Contains(VoiceEmotionPrefix, StringComparison.OrdinalIgnoreCase) && !text.Any(char.IsControl)
             && !text.Contains('`') && !text.Contains("://", StringComparison.Ordinal);
 
     private static VoiceConversationDecision? ReadVoiceDecision(VoiceInferenceTarget target, string? raw, bool delivery)
@@ -174,22 +199,23 @@ public sealed partial class CapabilityInvoker
         if (target.Provider == "codex")
         {
             if (!delivery) return ReadCodexVoiceDecision(raw);
-            var spoken = raw?.Trim();
-            return spoken is not null && IsPlainVoiceText(spoken, MaxDeliveryChars) ? new(spoken) : null;
+            var (spoken, emotion) = ReadCodexEmotion(raw);
+            return spoken is not null && IsPlainVoiceText(spoken, MaxDeliveryChars)
+                ? new(spoken) { Emotion = emotion } : null;
         }
 
         var schema = delivery ? VoiceDeliverySchema : VoiceDecisionSchema;
         if (raw is null or { Length: > 1_500 }
             || !ResponseSchema.TryExtractJson(raw, out var json, out _)
-            || schema.Validate(json).Count != 0
-            || json.EnumerateObject().Count() != 2)
+            || schema.Validate(json).Count != 0)
             return null;
 
         var text = json.GetProperty("text").GetString()!.Trim();
+        var tone = json.TryGetProperty("emotion", out var value) ? ParseVoiceEmotion(value.GetString()) : VoiceEmotion.Neutral;
         return json.GetProperty("route").GetString() switch
         {
-            "speak" when text.Length > 0 => new(text),
-            "delegate" when text.Length == 0 => new(null),
+            "speak" when text.Length > 0 => new(text) { Emotion = tone },
+            "delegate" when text.Length == 0 => new(null) { Emotion = tone },
             _ => null,
         };
     }

@@ -178,7 +178,7 @@ public sealed class VoicePipelineConversationTests
         var tailWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var calls = new FakeCalls
         {
-            Decide = (_, _) => Task.FromResult<VoiceConversationDecision?>(new(direct)),
+            Decide = (_, _) => Task.FromResult<VoiceConversationDecision?>(new(direct) { Emotion = VoiceEmotion.Happy }),
             TtsBody = invocation => (string)invocation.Parameters["text"]! == direct
                 ? new DelayedTtsTail(FakeCalls.ToneWav(700, 24000), releaseTail.Task, tailWaiting) : null,
         };
@@ -193,10 +193,15 @@ public sealed class VoicePipelineConversationTests
             string[] Previews() => peer.Sent.Select(json => JsonSerializer.Deserialize<JsonElement>(json))
                 .Where(evt => evt.GetProperty("type").GetString() == "session.output_transcript.preview")
                 .Select(evt => evt.GetProperty("delta").GetString()!).ToArray();
+            JsonElement[] FaceCues() => peer.Sent.Select(json => JsonSerializer.Deserialize<JsonElement>(json))
+                .Where(evt => evt.GetProperty("type").GetString() == "session.avatar.cue").ToArray();
             Assert.Empty(Previews());
+            Assert.Empty(FaceCues());
             var frame = new short[PlaybackBuffer.FrameSamples];
             Assert.True(peer.TakeFrame(frame));
             Assert.True(await UntilAsync(() => Previews().Length == 1));
+            Assert.Equal("happy", Assert.Single(FaceCues()).GetProperty("emotion").GetString());
+            Assert.Empty(log.Of("session.avatar.cue"));
             Assert.Equal("H", Assert.Single(Previews()));
             while (peer.TakeFrame(frame)) { }
             Assert.True(await UntilAsync(() => Previews().Length > 1));

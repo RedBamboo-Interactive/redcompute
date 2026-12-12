@@ -46,6 +46,7 @@ public sealed record VoiceProviderEvent(
     public string? UpdateId { get; init; }
     public bool TranscriptFinal { get; init; }
     public string? TranscriptReason { get; init; }
+    public VoiceEmotion? Emotion { get; init; }
 }
 
 public sealed record VoiceDelegationUpdate(

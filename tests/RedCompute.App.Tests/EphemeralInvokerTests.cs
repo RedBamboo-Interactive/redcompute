@@ -59,6 +59,20 @@ public sealed class EphemeralInvokerTests
         Assert.Equal(acknowledgment, result.Acknowledgment);
     }
 
+    [Theory]
+    [InlineData("Hi there.\n__LEAF_EMOTION__:happy", "Hi there.", null, VoiceEmotion.Happy)]
+    [InlineData("__LEAF_DELEGATE__\r\nI’ll check.\r\n__LEAF_EMOTION__:curious", null, "I’ll check.", VoiceEmotion.Curious)]
+    [InlineData("Hi there.\n__LEAF_EMOTION__:unsupported", "Hi there.", null, VoiceEmotion.Neutral)]
+    public void Codex_voice_keeps_emotion_separate_from_spoken_words(string raw, string? speech,
+        string? acknowledgment, VoiceEmotion emotion)
+    {
+        var result = CapabilityInvoker.ReadCodexVoiceDecision(raw);
+        Assert.NotNull(result);
+        Assert.Equal(speech, result.Speech);
+        Assert.Equal(acknowledgment, result.Acknowledgment);
+        Assert.Equal(emotion, result.Emotion);
+    }
+
     // ---- who may call -------------------------------------------------------------------------------------
 
     [Fact]

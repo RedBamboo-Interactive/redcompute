@@ -39,6 +39,7 @@ internal sealed class PipelineSession
         public required int Epoch { get; init; }
         public required string Voice { get; init; }
         public required string CaptionId { get; init; }
+        public VoiceEmotion Emotion { get; init; }
         public string? DelegationId { get; init; }
         public string? UtteranceId { get; init; }
         public string? UpdateId { get; init; }
@@ -47,7 +48,8 @@ internal sealed class PipelineSession
         public long PlayedAtStart { get; set; }
     }
 
-    private sealed record PendingAnswer(IReadOnlyList<string> Sentences, string? VerifiedContent);
+    private sealed record PendingAnswer(
+        IReadOnlyList<string> Sentences, string? VerifiedContent, VoiceEmotion Emotion = VoiceEmotion.Neutral);
 
     private sealed class Delegation
     {
@@ -220,7 +222,7 @@ internal sealed class PipelineSession
     private void Emit(string type, string? delta = null, long? startMs = null, long? endMs = null, string? delegationId = null,
         long? offsetMs = null, string? errorCode = null, string? errorMessage = null, string? clientEventId = null,
         string? captionId = null, bool captionFinal = false, string? captionReason = null, string? utteranceId = null,
-        string? speechId = null, string? updateId = null)
+        string? speechId = null, string? updateId = null, VoiceEmotion? emotion = null)
     {
         var evt = new VoiceProviderEvent(type, $"{_id}-{Interlocked.Increment(ref _seq)}", delta, startMs, endMs, delegationId,
             offsetMs, errorCode, errorMessage, clientEventId)
@@ -230,6 +232,7 @@ internal sealed class PipelineSession
             UpdateId = updateId,
             TranscriptFinal = captionFinal,
             TranscriptReason = captionReason,
+            Emotion = emotion,
         };
         _events.Writer.TryWrite(new OutgoingEvent(evt, captionId, captionFinal, captionReason));
     }
@@ -241,7 +244,7 @@ internal sealed class PipelineSession
             var evt = outgoing.Event;
             Safe.Run(() => _peer.SendText(Serialize(evt, outgoing.CaptionId, outgoing.CaptionFinal, outgoing.Reason)), _log);
             if (evt.Type is "session.input_transcript.preview" or "session.input_transcript.preview_ended"
-                or "session.input_transcript.committed" or "session.output_transcript.preview") continue;
+                or "session.input_transcript.committed" or "session.output_transcript.preview" or "session.avatar.cue") continue;
             try { await _onEvent(evt).ConfigureAwait(false); }
             catch (Exception ex) { _log($"[voice-pipeline] {_id}: the host refused {evt.Type} ({ex.GetType().Name})"); }
         }
@@ -276,6 +279,7 @@ internal sealed class PipelineSession
                 fields["error"] = new { code = evt.ErrorCode, message = evt.ErrorMessage, client_event_id = evt.ClientEventId };
                 break;
         }
+        if (evt.Emotion is { } emotion) fields["emotion"] = emotion.ToString().ToLowerInvariant();
         if (captionId is not null) fields["caption_id"] = captionId;
         if (captionFinal) fields["caption_final"] = true;
         if (reason is not null) fields["caption_reason"] = reason;
@@ -489,7 +493,7 @@ internal sealed class PipelineSession
                 if (_conversation is not null && reason == "barge_in" && item.IsAnswer && item.Epoch == _epoch - 1
                     && item.DelegationId is { } id && _hybridDelegations.TryGetValue(id, out var owner)
                     && (!ReferenceEquals(current, item) || _peer.Playback.TryDiscardUnstarted(item.PlayedAtStart)))
-                    owner.PendingAnswer ??= new(item.Sentences, null);
+                    owner.PendingAnswer ??= new(item.Sentences, null, item.Emotion);
                 CancelQuietly(item.Cts);
                 Emit("session.output_transcript.ended", delegationId: item.DelegationId, captionId: item.CaptionId,
                     captionReason: reason, utteranceId: item.UtteranceId, speechId: item.CaptionId, updateId: item.UpdateId);
@@ -586,10 +590,11 @@ internal sealed class PipelineSession
             captionFinal: true, utteranceId: job.UtteranceId);
         _trace?.Invoke(_id, "voice_end", job.LastVoicedAt);
         IReadOnlyList<string>? acknowledgment = null;
+        VoiceEmotion replyEmotion = VoiceEmotion.Neutral;
         if (_conversation is not null)
         {
             bool handled;
-            (handled, acknowledgment) = await TryDirectAsync(job, text).ConfigureAwait(false);
+            (handled, acknowledgment, replyEmotion) = await TryDirectAsync(job, text).ConfigureAwait(false);
             if (handled) return;
         }
         if (!DelegationAllowed())
@@ -630,7 +635,7 @@ internal sealed class PipelineSession
             if (acknowledgment is null || _detector.InSpeech || _turns.Reader.Count != 0)
                 Mark("acknowledgment_queue_skipped", job.UtteranceId, delegationId: delegation.Id);
             else
-                EnqueueSpeech(ItemKind.Acknowledgment, acknowledgment, delta: true, delegation, prepare: true);
+                EnqueueSpeech(ItemKind.Acknowledgment, acknowledgment, delta: true, delegation, prepare: true, emotion: replyEmotion);
         }
         Interlocked.Increment(ref _delegations);
         _ = Run("delegation-timers", () => WatchDelegationAsync(delegation));
@@ -653,14 +658,14 @@ internal sealed class PipelineSession
         Emit("session.notice", errorCode: "rate_limited", errorMessage: "Too many voice turns. Give it a moment.");
     }
 
-    private async Task<(bool Handled, IReadOnlyList<string>? Acknowledgment)> TryDirectAsync(TurnJob job, string text)
+    private async Task<(bool Handled, IReadOnlyList<string>? Acknowledgment, VoiceEmotion Emotion)> TryDirectAsync(TurnJob job, string text)
     {
         using var routing = CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
         string voice;
         int pending;
         lock (_state)
         {
-            if (IsClosing) return (true, null);
+            if (IsClosing) return (true, null, VoiceEmotion.Neutral);
             var active = _hybridDelegations.Values.Where(d => !d.Answered || d.PendingAnswer is not null
                 || d.FinalRouting is not null
                 || _pendingCaptions.Any(item => item.IsAnswer && item.DelegationId == d.Id)).ToArray();
@@ -677,7 +682,7 @@ internal sealed class PipelineSession
                 }
                 if (!stop || pending > 1) return default;
                 EmitUser(job, text, reason: "stop");
-                return (true, null);
+                return (true, null, VoiceEmotion.Neutral);
             }
             // This utterance has already committed. A newer microphone turn can preempt fast
             // speech, but the exact deep path still owns any request the fast path hasn't answered.
@@ -694,18 +699,18 @@ internal sealed class PipelineSession
         try
         {
             Mark("model_start", job.UtteranceId);
-            var (sentences, acknowledgment, hasDecision) = await _conversation!.ChooseAsync(text, pending, routing.Token)
+            var (sentences, acknowledgment, hasDecision, emotion) = await _conversation!.ChooseAsync(text, pending, routing.Token)
                 .ConfigureAwait(false);
             routing.Token.ThrowIfCancellationRequested();
             if (!hasDecision) Mark("model_decision_unavailable", job.UtteranceId);
             Mark(sentences is null ? "model_delegate" : "model_speak", job.UtteranceId);
-            if (sentences is null) return (false, acknowledgment);
+            if (sentences is null) return (false, acknowledgment, emotion);
 
             // Admit a direct reply only after its verified text produces playable audio.
             // The queue takes ownership of the same stream after admission.
             firstSentenceLife = CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
             var audio = StartSentence(sentences[0], voice, firstSentenceLife.Token,
-                () => Mark("direct_first_tts_audio", job.UtteranceId), directFirstSentence: true);
+                () => Mark("direct_first_tts_audio", job.UtteranceId), directFirstSentence: true, emotion: emotion);
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(routing.Token);
             budget.CancelAfter(SpeechAudioTimeout);
             if (!await audio.Reader.WaitToReadAsync(budget.Token).ConfigureAwait(false))
@@ -715,15 +720,15 @@ internal sealed class PipelineSession
             }
             lock (_state)
             {
-                if (IsClosing) return (true, null);
+                if (IsClosing) return (true, null, VoiceEmotion.Neutral);
                 routing.Token.ThrowIfCancellationRequested();
                 if (_turns.Reader.Count != 0 || _detector.InSpeech) return default;
                 EmitUser(job, text);
                 EnqueueSpeech(ItemKind.Spoken, sentences, delta: true,
-                    utteranceId: job.UtteranceId, voice: voice, firstSentence: (audio, firstSentenceLife));
+                    utteranceId: job.UtteranceId, voice: voice, firstSentence: (audio, firstSentenceLife), emotion: emotion);
                 firstSentenceLife = null;
             }
-            return (true, null);
+            return (true, null, VoiceEmotion.Neutral);
         }
         catch (Exception) when (!routing.IsCancellationRequested)
         {
@@ -733,7 +738,7 @@ internal sealed class PipelineSession
         catch (Exception) when (routing.IsCancellationRequested)
         {
             Mark("model_decision_cancelled", job.UtteranceId);
-            return (IsClosing, null);
+            return (IsClosing, null, VoiceEmotion.Neutral);
         }
         finally
         {
@@ -836,13 +841,13 @@ internal sealed class PipelineSession
         }
         try
         {
-            var sentences = await _conversation.DescribeProgressAsync(clean, routing.Token).ConfigureAwait(false);
+            var (sentences, emotion) = await _conversation.DescribeProgressAsync(clean, routing.Token).ConfigureAwait(false);
             lock (_state)
             {
                 if (sentences is null || routing.IsCancellationRequested || epoch != _epoch || IsClosing
                     || !OwnsDelegation(delegation) || !ReferenceEquals(_active, delegation)
                     || delegation.Answered || !UserQuiet()) return;
-                EnqueueSpeech(ItemKind.Progress, sentences, delta: true, delegation);
+                EnqueueSpeech(ItemKind.Progress, sentences, delta: true, delegation, emotion: emotion);
             }
         }
         catch (OperationCanceledException) when (routing.IsCancellationRequested) { }
@@ -893,11 +898,11 @@ internal sealed class PipelineSession
     private bool UserQuiet() => !_detector.InSpeech && Volatile.Read(ref _turnBusy) == 0
         && _rx.Reader.Count == 0 && _turns.Reader.Count == 0;
 
-    private void EnqueueAnswer(Delegation delegation, IReadOnlyList<string> sentences)
+    private void EnqueueAnswer(Delegation delegation, IReadOnlyList<string> sentences, VoiceEmotion emotion = VoiceEmotion.Neutral)
         => EnqueueSpeech(ItemKind.Spoken, sentences, delta: true, delegation,
             prepare: _queuedItems == 0 && _current is { } current && !current.Cts.IsCancellationRequested
                 && (current.Kind != ItemKind.Spoken || (_conversation is not null && current.DelegationId is null)),
-            isAnswer: true);
+            isAnswer: true, emotion: emotion);
 
     // The buffer serializes this decision with Take, including the very first frame of a clip.
     private void CancelUnstartedCues(Delegation delegation)
@@ -951,10 +956,11 @@ internal sealed class PipelineSession
             }
 
             var delivered = answer.Sentences;
+            var emotion = answer.Emotion;
             if (answer.VerifiedContent is { } content && _conversation is not null)
             {
                 Mark("final_delivery_start", delegation?.UtteranceId, delegationId: delegation?.Id);
-                try { delivered = await _conversation.DeliverFinalAsync(content, delivered, routing.Token).ConfigureAwait(false); }
+                try { (delivered, emotion) = await _conversation.DeliverFinalAsync(content, delivered, routing.Token).ConfigureAwait(false); }
                 catch (OperationCanceledException) when (routing.IsCancellationRequested) { }
                 Mark(ReferenceEquals(delivered, answer.Sentences) ? "final_delivery_plain" : "final_delivery_cued",
                     delegation?.UtteranceId, delegationId: delegation?.Id);
@@ -970,10 +976,10 @@ internal sealed class PipelineSession
                     if (!OwnsDelegation(delegation)) continue;
                     if (!UserQuiet() || routing.IsCancellationRequested)
                         delegation.PendingAnswer = answer;
-                    else EnqueueAnswer(delegation, delivered);
+                    else EnqueueAnswer(delegation, delivered, emotion);
                 }
                 else if (update is not null && UserQuiet() && !IsSpeaking() && !routing.IsCancellationRequested)
-                    EnqueueSpeech(ItemKind.Spoken, delivered, delta: true, updateId: update.UpdateId);
+                    EnqueueSpeech(ItemKind.Spoken, delivered, delta: true, updateId: update.UpdateId, emotion: emotion);
             }
         }
     }
@@ -983,7 +989,7 @@ internal sealed class PipelineSession
     private void EnqueueSpeech(ItemKind kind, IReadOnlyList<string> sentences, bool delta,
         Delegation? delegation = null, bool prepare = false, string? utteranceId = null, string? updateId = null,
         bool isAnswer = false, string? voice = null,
-        (SentenceAudio Audio, CancellationTokenSource Life)? firstSentence = null)
+        (SentenceAudio Audio, CancellationTokenSource Life)? firstSentence = null, VoiceEmotion emotion = VoiceEmotion.Neutral)
     {
         lock (_state)
         {
@@ -1009,6 +1015,7 @@ internal sealed class PipelineSession
                 IsAnswer = isAnswer,
                 Epoch = _epoch, Cts = firstSentence?.Life ?? CancellationTokenSource.CreateLinkedTokenSource(_life.Token),
                 Prepared = firstSentence?.Audio,
+                Emotion = emotion,
             };
             if (prepare) item.Prepared = PrepareFirstSentence(item);
             if (kind != ItemKind.Spoken) _cues.Add(item);
@@ -1109,7 +1116,7 @@ internal sealed class PipelineSession
                 ? UserQuiet()
                 : !_detector.InSpeech && _turns.Reader.Count == 0)) return false;
         if (item.IsAnswer && item.DelegationId is { } id && _hybridDelegations.TryGetValue(id, out var delegation))
-            delegation.PendingAnswer ??= new(item.Sentences, null);
+            delegation.PendingAnswer ??= new(item.Sentences, null, item.Emotion);
         if (_pendingCaptions.Remove(item))
             Emit("session.output_transcript.ended", delegationId: item.DelegationId, captionId: item.CaptionId,
                 captionReason: "user_speaking", utteranceId: item.UtteranceId, speechId: item.CaptionId, updateId: item.UpdateId);
@@ -1190,7 +1197,7 @@ internal sealed class PipelineSession
             ct.ThrowIfCancellationRequested();
             if (!any) throw new TtsFailure("tts_no_audio");
             _ttsFailStreak = 0;
-            if (i + 1 < sentences.Count) current = StartSentence(sentences[i + 1], item.Voice, ct);
+            if (i + 1 < sentences.Count) current = StartSentence(sentences[i + 1], item.Voice, ct, emotion: item.Emotion);
             Interlocked.Increment(ref _sentences);
             var final = i == sentences.Count - 1;
             if (item.Delta || final)
@@ -1229,16 +1236,21 @@ internal sealed class PipelineSession
     private void RecordFirstSpeechFrame(SpeechItem item, string stage)
     {
         Mark($"{stage}_first_tx_frame", item.UtteranceId, speechId: item.CaptionId, delegationId: item.DelegationId);
+        lock (_state)
+        {
+            if (!item.Delta || item.Epoch != _epoch || item.Cts.IsCancellationRequested || IsClosing) return;
+            Emit("session.avatar.cue", captionId: item.CaptionId, speechId: item.CaptionId, emotion: item.Emotion);
+        }
     }
 
     private SentenceAudio PrepareFirstSentence(SpeechItem item) =>
         StartSentence(item.Sentences[0], item.Voice, item.Cts.Token,
             () => Mark($"{PlaybackStage(item.Kind)}_audio_ready", item.UtteranceId,
                 speechId: item.CaptionId, delegationId: item.DelegationId),
-            directFirstSentence: item.Kind == ItemKind.Acknowledgment);
+            directFirstSentence: item.Kind == ItemKind.Acknowledgment, emotion: item.Emotion);
 
     private SentenceAudio StartSentence(string text, string voice, CancellationToken ct,
-        Action? onFirstAudio = null, bool directFirstSentence = false)
+        Action? onFirstAudio = null, bool directFirstSentence = false, VoiceEmotion emotion = VoiceEmotion.Neutral)
     {
         var channel = Channel.CreateUnbounded<short[]>(new() { SingleWriter = true });
         var audio = new SentenceAudio(channel.Reader);
@@ -1251,7 +1263,7 @@ internal sealed class PipelineSession
                 var synthesisToken = budget?.Token ?? ct;
                 int remaining = directFirstSentence ? 12 * PlaybackBuffer.SampleRate : int.MaxValue;
                 int produced = 0;
-                await using var stream = await _speech.OpenSpeechAsync(text, voice, synthesisToken).ConfigureAwait(false);
+                await using var stream = await _speech.OpenSpeechAsync(text, voice, synthesisToken, emotion).ConfigureAwait(false);
                 if (!stream.Success) throw new TtsFailure(stream.ErrorCode!);
                 await foreach (var chunk in TtsAudioReader.ReadAsync(stream.Body, stream.ContentType, synthesisToken).ConfigureAwait(false))
                 {

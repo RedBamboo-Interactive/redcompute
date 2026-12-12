@@ -19,6 +19,19 @@ namespace RedCompute.App.Tests.VoicePipeline;
 [Collection("VoicePipeline")]
 public sealed class VoicePipelineProviderTests
 {
+    [Fact]
+    public async Task Local_TTS_receives_the_selected_emotion_as_a_separate_parameter()
+    {
+        var calls = new FakeCalls();
+        var speech = new SpeechCapabilities(calls, new FakeAuthorization(),
+            new VoicePipelineSettings(), "tts-local", "voice");
+        await using var audio = await speech.OpenSpeechAsync("Hello.", "voice", default, VoiceEmotion.Happy);
+
+        var invocation = Assert.Single(calls.TtsCalls);
+        Assert.Equal("Hello.", invocation.Parameters["text"]);
+        Assert.Equal("happy", invocation.Parameters["emotion"]);
+    }
+
     // ---- events ----
 
     [Fact(Timeout = 30_000)]

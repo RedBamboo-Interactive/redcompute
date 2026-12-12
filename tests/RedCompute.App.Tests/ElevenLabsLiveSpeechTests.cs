@@ -22,6 +22,7 @@ public sealed class ElevenLabsLiveSpeechTests
         using var response = await provider.OpenLiveSpeechAsync(new Dictionary<string, object?>
         {
             ["text"] = "Fixture speech.",
+            ["emotion"] = "happy",
             ["voice"] = "FixtureVoice",
         }, default);
         Assert.Equal(status, response.StatusCode);
@@ -33,6 +34,23 @@ public sealed class ElevenLabsLiveSpeechTests
             Assert.Equal(new byte[] { 1, 0, 2, 0 }, await response.Content.ReadAsByteArrayAsync());
         }
         Assert.Equal("audio/mpeg", provider.OutputSchema.ContentType);
+    }
+
+    [Fact]
+    public async Task Configured_tag_capable_model_gets_the_delivery_hint()
+    {
+        var handler = new LiveSpeechHandler("audio/pcm", "[happy] Fixture speech.");
+        var config = Config("https://api.elevenlabs.io:443");
+        config.Extra = new() { ["liveModel"] = "eleven_v4_turbo" };
+        await using var provider = new TtsElevenLabsProvider(config, "tts", _ => { }, new HttpClient(handler));
+        using var response = await provider.OpenLiveSpeechAsync(new Dictionary<string, object?>
+        {
+            ["voice"] = "FixtureVoice",
+            ["text"] = "Fixture speech.",
+            ["emotion"] = "happy",
+        }, default);
+        Assert.True(response.IsSuccessStatusCode);
+        Assert.Equal("eleven_v4_turbo", handler.Model);
     }
 
     [Fact]
@@ -53,7 +71,7 @@ public sealed class ElevenLabsLiveSpeechTests
         KeyBinding = new ProviderKeyBinding("fixture-key", destination),
     };
 
-    private sealed class LiveSpeechHandler(string contentType) : HttpMessageHandler
+    private sealed class LiveSpeechHandler(string contentType, string expectedText = "Fixture speech.") : HttpMessageHandler
     {
         public string? Path { get; private set; }
         public string? Model { get; private set; }
@@ -64,7 +82,7 @@ public sealed class ElevenLabsLiveSpeechTests
             Assert.Equal("fixture-key", Assert.Single(request.Headers.GetValues("xi-api-key")));
             Path = request.RequestUri.PathAndQuery;
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
-            Assert.Equal("Fixture speech.", body.RootElement.GetProperty("text").GetString());
+            Assert.Equal(expectedText, body.RootElement.GetProperty("text").GetString());
             Model = body.RootElement.GetProperty("model_id").GetString();
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
