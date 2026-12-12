@@ -18,7 +18,7 @@ public sealed class VoicePipelineBusyException(int limit)
 /// the user, delegates it to Nova, and says Nova's replies a sentence at a time. See the design note (v0.6) and
 /// <see cref="PipelineSession"/>.
 /// </summary>
-public sealed class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvider, IVoicePipelineOptions, IVoiceRelayProvider
+public sealed partial class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvider, IVoicePipelineOptions, IVoiceRelayProvider, IRoomSpeechProvider
 {
     public static string ProviderTypeName => "VoicePipeline";
 
