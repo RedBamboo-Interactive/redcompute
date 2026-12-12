@@ -698,17 +698,29 @@ public sealed partial class SessionInputQueueService
                 {
                     var payload = await BuildDeliveryPayloadAsync(steerBatch, ct);
                     var deliveredMessageUid = steerBatch[0].MessageUid;
+                    var workspaceTarget = WorkspaceSaveParticipation.TargetOf(steerBatch[0]);
                     var steerTargetUid = steerBatch[0].ExpectedSteerMessageUid;
-                    var result = steerTargetUid is null
-                        ? await provider.TrySteerInputAsync(sessionId, payload.Input,
-                            payload.AttachmentsJson, deliveredMessageUid, payload.DisplayContent)
-                        : await provider.TrySteerExactInputAsync(sessionId, steerTargetUid, payload.Input,
-                            deliveredMessageUid, payload.DisplayContent);
-                    if (steerTargetUid is not null && result.Status is not (SessionInputDeliveryStatus.Accepted or SessionInputDeliveryStatus.Busy))
+                    SessionInputDeliveryResult result;
+                    if (workspaceTarget is not null)
                     {
-                        await _store.DemoteSteerAsync(steerBatch, CancellationToken.None);
-                        await PublishAsync(sessionId, [steerBatch[0].Id], "cancelled", CancellationToken.None, errorCode: "steer_unavailable");
-                        return;
+                        result = await provider.TrySteerExactTurnAsync(sessionId, workspaceTarget.NativeTurnId, payload.Input,
+                            payload.AttachmentsJson, deliveredMessageUid, payload.DisplayContent);
+                    }
+                    else if (steerTargetUid is not null)
+                    {
+                        result = await provider.TrySteerExactInputAsync(sessionId, steerTargetUid, payload.Input,
+                            deliveredMessageUid, payload.DisplayContent);
+                        if (result.Status is not (SessionInputDeliveryStatus.Accepted or SessionInputDeliveryStatus.Busy))
+                        {
+                            await _store.DemoteSteerAsync(steerBatch, CancellationToken.None);
+                            await PublishAsync(sessionId, [steerBatch[0].Id], "cancelled", CancellationToken.None, errorCode: "steer_unavailable");
+                            return;
+                        }
+                    }
+                    else
+                    {
+                        result = await provider.TrySteerInputAsync(sessionId, payload.Input,
+                            payload.AttachmentsJson, deliveredMessageUid, payload.DisplayContent);
                     }
                     switch (result.Status)
                     {

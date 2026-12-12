@@ -685,6 +685,12 @@ public sealed partial class SessionInputQueueStore
             await transaction.CommitAsync(ct);
             return [];
         }
+        if (WorkspaceSaveParticipation.TargetOf(head) is not null)
+        {
+            await ExpireWorkspaceSaveNoticeAsync(connection, transaction, head, "Pending", now, ct);
+            await transaction.CommitAsync(ct);
+            return [];
+        }
         if (IsDeferred(head.NextAttemptAt, now)) return [];
 
         using var candidates = connection.CreateCommand();
@@ -702,7 +708,7 @@ public sealed partial class SessionInputQueueStore
         {
             // An overtaking batch carries the later interrupt-current inputs and passes over the
             // older inputs between them, which keep their place behind it.
-            if (item.IsControl || item.ExpectedSteerMessageUid is not null) break;
+            if (item.IsControl || item.ExpectedSteerMessageUid is not null || WorkspaceSaveParticipation.TargetOf(item) is not null) break;
             if (overtaking && item.DeliveryPolicy != SessionInputDeliveryPolicy.InterruptCurrent) continue;
             if (batch.Count > 0 && item.RequiresDedicatedTurn) break;
             if (!string.Equals(item.ProvenanceScope, head.ProvenanceScope, StringComparison.Ordinal)) break;
@@ -793,7 +799,16 @@ public sealed partial class SessionInputQueueStore
         headCommand.CommandText = SteerHeadSql;
         Add(headCommand, "$sessionId", sessionId);
         var head = (await ReadItemsAsync(headCommand, ct)).FirstOrDefault();
-        if (head is null || IsDeferred(head.NextAttemptAt, now)) return [];
+        if (head is null) return [];
+        var workspaceTarget = WorkspaceSaveParticipation.TargetOf(head);
+        var turnId = await OpenTurnIdAsync(connection, transaction, sessionId, ct);
+        if (workspaceTarget is not null && workspaceTarget.TurnId != turnId)
+        {
+            await ExpireWorkspaceSaveNoticeAsync(connection, transaction, head, "Pending", now, ct);
+            await transaction.CommitAsync(ct);
+            return [];
+        }
+        if (IsDeferred(head.NextAttemptAt, now)) return [];
 
         using var candidates = connection.CreateCommand();
         candidates.Transaction = transaction;
@@ -805,7 +820,8 @@ public sealed partial class SessionInputQueueStore
         foreach (var item in pending)
         {
             if (item.IsControl || item.DeliveryPolicy != SessionInputDeliveryPolicy.SteerCurrent) break;
-            if (batch.Count > 0 && (head.ExpectedSteerMessageUid is not null || item.ExpectedSteerMessageUid is not null)) break;
+            if (batch.Count > 0 && (head.ExpectedSteerMessageUid is not null || item.ExpectedSteerMessageUid is not null
+                || workspaceTarget is not null || WorkspaceSaveParticipation.TargetOf(item) is not null)) break;
             if (!string.Equals(item.ProvenanceScope, head.ProvenanceScope, StringComparison.Ordinal)) break;
             if (DeploymentVerificationTarget.FromMetadata(item.MetadataJson) != DeploymentVerificationTarget.FromMetadata(head.MetadataJson)) break;
             if (IsDeferred(item.NextAttemptAt, now)) break;
@@ -816,7 +832,6 @@ public sealed partial class SessionInputQueueStore
         // A steer joins the turn that is running: it shares that turn's id, so every input the turn
         // carried reports the same turn. A running turn RedCompute has no record of (one already
         // under way when this process started) is recorded now under the steer's own UID.
-        var turnId = await OpenTurnIdAsync(connection, transaction, sessionId, ct);
         if (turnId is null)
         {
             turnId = head.MessageUid;
@@ -899,16 +914,21 @@ public sealed partial class SessionInputQueueStore
         Add(select, "$sessionId", sessionId);
         var items = await ReadItemsAsync(select, ct);
         await DemoteSteerCoreAsync(items, "Pending", ct);
-        return items.Select(item => item.ExpectedSteerMessageUid is not null
-            ? item with { State = SessionInputQueueState.Cancelled, ErrorCode = "steer_unavailable", CompletedAt = DateTimeOffset.UtcNow }
-            : item with
+        return items.Select(item =>
         {
-            DeliveryPolicy = SessionInputDeliveryPolicy.AfterCurrent,
-            ErrorCode = "steer_unavailable",
-            ErrorMessage = "Steering was unavailable; the input will send after the current turn",
-            ErrorRetryable = false,
-            DeliveryReason = SessionInputDeliveryReasons.SteerUnavailable,
-            UpdatedAt = DateTimeOffset.UtcNow,
+            if (WorkspaceSaveParticipation.TargetOf(item) is not null)
+                return item with { State = SessionInputQueueState.Cancelled, ErrorCode = "workspace_turn_ended", CompletedAt = DateTimeOffset.UtcNow };
+            if (item.ExpectedSteerMessageUid is not null)
+                return item with { State = SessionInputQueueState.Cancelled, ErrorCode = "steer_unavailable", CompletedAt = DateTimeOffset.UtcNow };
+            return item with
+            {
+                DeliveryPolicy = SessionInputDeliveryPolicy.AfterCurrent,
+                ErrorCode = "steer_unavailable",
+                ErrorMessage = "Steering was unavailable; the input will send after the current turn",
+                ErrorRetryable = false,
+                DeliveryReason = SessionInputDeliveryReasons.SteerUnavailable,
+                UpdatedAt = DateTimeOffset.UtcNow,
+            };
         }).ToArray();
     }
 
@@ -920,6 +940,11 @@ public sealed partial class SessionInputQueueStore
         using var transaction = connection.BeginTransaction(deferred: false);
         foreach (var item in items)
         {
+            if (WorkspaceSaveParticipation.TargetOf(item) is not null)
+            {
+                await ExpireWorkspaceSaveNoticeAsync(connection, transaction, item, expectedState, now, ct);
+                continue;
+            }
             using var update = connection.CreateCommand();
             update.Transaction = transaction;
             update.CommandText = item.ExpectedSteerMessageUid is null
@@ -931,6 +956,25 @@ public sealed partial class SessionInputQueueStore
             await update.ExecuteNonQueryAsync(ct);
         }
         await transaction.CommitAsync(ct);
+    }
+
+    private static async Task ExpireWorkspaceSaveNoticeAsync(SqliteConnection connection, SqliteTransaction transaction,
+        SessionInputQueueItem item, string expectedState, DateTimeOffset now, CancellationToken ct)
+    {
+        using var update = connection.CreateCommand();
+        update.Transaction = transaction;
+        update.CommandText = """
+            UPDATE SessionQueuedInputs
+            SET State='Cancelled', UpdatedAt=$now, CompletedAt=$now,
+                LeaseOwner=NULL, LeaseExpiresAt=NULL, NextAttemptAt=NULL,
+                ErrorCode='workspace_turn_ended', ErrorMessage='The workspace notice could not reach its original running turn',
+                ErrorRetryable=0, DeliveredMessageUid=NULL, DeliveryOrdinal=NULL
+            WHERE Id=$id AND State=$state AND DeliveryPolicy='SteerCurrent'
+            """;
+        Add(update, "$now", now.ToString("O"));
+        Add(update, "$id", item.Id);
+        Add(update, "$state", expectedState);
+        await update.ExecuteNonQueryAsync(ct);
     }
 
     internal async Task<SessionInputQueueItem?> FindExistingInferenceChangeAsync(SessionInputQueueSubmission submission,
@@ -1628,6 +1672,15 @@ public sealed partial class SessionInputQueueStore
         clear.CommandText = "UPDATE SessionTurns SET InterruptSource=NULL, InterruptedByMessageUid=NULL, InterruptRequestedAt=NULL WHERE SessionId=$sessionId AND TurnId=$turnId AND EndedAt IS NULL";
         Add(clear, "$sessionId", sessionId); Add(clear, "$turnId", turnId);
         clear.ExecuteNonQuery();
+    }
+
+    internal SessionTurnRecord? GetOpenWorkspaceWriterTurn(string sessionId)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT * FROM SessionTurns WHERE SessionId=$sessionId AND EndedAt IS NULL ORDER BY OpenedAt DESC LIMIT 1";
+        Add(command, "$sessionId", sessionId);
+        return ReadTurns(command).FirstOrDefault();
     }
 
     internal SessionTurnRecord? GetTurn(string sessionId, string turnId)

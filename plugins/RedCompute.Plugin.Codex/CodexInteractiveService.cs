@@ -974,10 +974,14 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         }
     }
 
+    internal string? GetExactSteeringTurn(string sessionId)
+        => _sessions.TryGetValue(sessionId, out var session) && session.Info.Status == "Active"
+            ? session.ActiveTurnId : null;
+
     public async Task<SessionInputDeliveryResult> TrySteerInputAsync(
         string sessionId, IReadOnlyList<SessionInputPart> input,
         string? attachmentsJson = null, string? messageUid = null, string? displayContent = null,
-        string? expectedMessageUid = null)
+        string? expectedMessageUid = null, string? expectedTurn = null)
     {
         if (!_sessions.TryGetValue(sessionId, out var session))
             return SessionInputDeliveryResult.NotSteerable("session_not_active", "The session has no live active turn");
@@ -985,6 +989,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         var activeTurnId = session.ActiveTurnId;
         if (expectedMessageUid is not null && !string.Equals(session.InputMessageUid, expectedMessageUid, StringComparison.Ordinal))
             return SessionInputDeliveryResult.NotSteerable("turn_changed", "The targeted input no longer owns the active turn");
+        if (expectedTurn is not null && !string.Equals(expectedTurn, activeTurnId, StringComparison.Ordinal))
+            return SessionInputDeliveryResult.NotSteerable("turn_changed", "The workspace writer turn has ended");
         // Same refusal and code as Claude: a parked question holds the turn, and the queue waits
         // for the answer instead of steering past it. Checked first, since parking sets "Waiting".
         if (!session.Questions.IsEmpty)

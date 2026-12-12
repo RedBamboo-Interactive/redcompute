@@ -479,6 +479,7 @@ public class RelayServer
                 pair.Value && pair.Key.EndsWith($":{sessionId}", StringComparison.OrdinalIgnoreCase)),
             () => maintenance.IsDraining, redLeafReader.RecoverAuthorityAsync, maintenance.ReadVerificationTarget,
             _callbacks.ReconcileAsync) { BindingCommands = bindingCommands, BindingHistory = redLeafReader };
+        WorkspaceSaveNoticeEndpoint.Map(_app, _registry, inputQueue, LocalExecutionHost.Shared.Containment);
         var sessionIssuer = _app.Services.GetRequiredService<IExecutionTokenIssuer>();
         var sessionTokenLifetime = _app.Services.GetRequiredService<JwtOptions>().SessionExecutionTokenLifetime;
         inputQueue.RecoverNativeMcpAuthority = (session, item, renewCt) =>

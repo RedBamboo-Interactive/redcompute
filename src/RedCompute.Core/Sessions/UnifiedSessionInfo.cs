@@ -37,6 +37,7 @@ public class UnifiedSessionInfo
         view.ProviderEntity = active.ProviderEntity;
         view.ProviderSessionId = active.ProviderSessionId;
         view.NodeId = active.NodeId;
+        view.WorkspaceWriterRootPid = active.WorkspaceWriterRootPid;
         view.JobId = active.JobId;
         view.Model = active.Model;
         view.Effort = active.Effort;
@@ -121,6 +122,8 @@ public class UnifiedSessionInfo
     public string? UserName { get; set; }
     public string? UserAvatarUrl { get; set; }
     public string? OwnerAgentId { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int? WorkspaceWriterRootPid { get; set; }
     public bool Confidential { get; set; }
     // Hidden from default listings (archived); POST /ai-session/sessions/{id}/restore clears it.
     public bool Dismissed { get; set; }

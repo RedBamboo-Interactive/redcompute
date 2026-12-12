@@ -335,6 +335,13 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
         => _interactive.TrySteerInputAsync(sessionId, input, messageUid: messageUid, displayContent: displayContent,
             expectedMessageUid: expectedMessageUid);
 
+    public string? GetExactSteeringTurn(string sessionId) => _interactive.GetExactSteeringTurn(sessionId);
+
+    public Task<SessionInputDeliveryResult> TrySteerExactTurnAsync(string sessionId, string expectedTurn,
+        IReadOnlyList<SessionInputPart> input, string? attachmentsJson, string? messageUid, string? displayContent)
+        => _interactive.TrySteerInputAsync(sessionId, input, attachmentsJson, messageUid, displayContent,
+            expectedTurn: expectedTurn);
+
     public Task<bool> InjectMessageAsync(string sessionId, string role, string content,
         string? attachmentsJson = null, string? messageUid = null)
     {
@@ -608,6 +615,7 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
 
     private static UnifiedSessionInfo ToUnified(CodexSessionInfo s) => new()
     {
+        WorkspaceWriterRootPid = s.ProcessId,
         Id = s.Id,
         Provider = "codex",
         NativeDeveloperInstructions = s.DeveloperInstructions,

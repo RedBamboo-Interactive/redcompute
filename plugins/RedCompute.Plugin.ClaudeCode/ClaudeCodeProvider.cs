@@ -437,6 +437,7 @@ public class ClaudeCodeProvider : IPluginProvider, IPluginEventSource, IJobExten
 
     private static UnifiedSessionInfo ToUnified(ClaudeSessionInfo s) => new()
     {
+        WorkspaceWriterRootPid = s.ProcessId,
         Id = s.Id,
         Provider = "claude-code",
         NativeDeveloperInstructions = s.DeveloperInstructions,

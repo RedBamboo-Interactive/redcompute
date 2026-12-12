@@ -513,6 +513,57 @@ public sealed class SessionSteeringQueueTests
         Assert.NotEqual(first.ProvenanceScope, personal.ProvenanceScope);
     }
 
+    [Fact]
+    public async Task Workspace_save_notice_is_delivered_once_to_the_exact_running_turn()
+    {
+        using var f = new Fixture();
+        f.Store.MarkTurnActive("session");
+        var turn = Assert.IsType<SessionTurnRecord>(f.Store.GetOpenWorkspaceWriterTurn("session"));
+        var notice = new WorkspaceSaveNotice(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
+            DateTimeOffset.UtcNow, "workspace_save_unconfirmed");
+        var submission = WorkspaceSaveParticipation.Submission(notice, f.Runtime.Info, new(turn.TurnId, "native-1"));
+        var first = await f.Store.EnqueueAsync(submission);
+        var replay = await f.Store.EnqueueAsync(submission);
+        Assert.True(replay.Existing);
+        Assert.Equal(first.Item.Id, replay.Item.Id);
+
+        await f.Service().ProcessSessionAsync("session", default);
+
+        Assert.Equal("native-1", f.Runtime.LastExactTurn);
+        Assert.Equal(0, f.Runtime.Steers);
+        Assert.Equal(0, f.Runtime.Sends);
+        Assert.Contains(notice.OperationId.ToString("N"), f.Runtime.LastSteerText);
+        var delivered = await f.Store.GetAsync("session", first.Item.Id, "owner");
+        Assert.Equal(SessionInputQueueState.Delivered, delivered?.State);
+        Assert.Equal(turn.TurnId, delivered?.TurnId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Workspace_save_notice_expires_when_its_turn_has_ended(bool anotherTurnActive)
+    {
+        using var f = new Fixture();
+        f.Store.MarkTurnActive("session");
+        var turn = Assert.IsType<SessionTurnRecord>(f.Store.GetOpenWorkspaceWriterTurn("session"));
+        var notice = new WorkspaceSaveNotice(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
+            DateTimeOffset.UtcNow, "workspace_save_unconfirmed");
+        var submission = WorkspaceSaveParticipation.Submission(notice, f.Runtime.Info, new(turn.TurnId, "native-1"));
+        var item = await f.Store.EnqueueAsync(submission);
+        f.Store.CloseTurn("session", new("Idle", null, null, null, 0));
+        if (anotherTurnActive) f.Store.MarkTurnActive("session");
+        else f.Runtime.Info.Status = SessionStatus.Idle;
+
+        await f.Service().ProcessSessionAsync("session", default);
+
+        Assert.Null(f.Runtime.LastExactTurn);
+        Assert.Equal(0, f.Runtime.Steers);
+        Assert.Equal(0, f.Runtime.Sends);
+        var canceled = await f.Store.GetAsync("session", item.Item.Id, "owner");
+        Assert.Equal(SessionInputQueueState.Cancelled, canceled?.State);
+        Assert.Equal("workspace_turn_ended", canceled?.ErrorCode);
+    }
+
     private sealed class Fixture : IDisposable
     {
         internal readonly string Root = Path.Combine(Path.GetTempPath(), "redcompute-steering-tests", Guid.NewGuid().ToString("N"));
@@ -572,6 +623,7 @@ public sealed class SessionSteeringQueueTests
         internal int Sends;
         internal int Interrupts;
         internal string? LastSteerText;
+        internal string? LastExactTurn;
         internal List<UnifiedMessageRecord> Messages = [];
         internal SessionInputDeliveryResult SteerResult = SessionInputDeliveryResult.Accepted();
         internal Func<Task<SessionInputDeliveryResult>>? SteerOverride;
@@ -591,6 +643,10 @@ public sealed class SessionSteeringQueueTests
                 case nameof(ISessionProvider.GetSession):
                     Info.SupportsSteering = SupportsSteering;
                     return (Info, Messages.ToList());
+                case nameof(ISessionProvider.TrySteerExactTurnAsync):
+                    LastExactTurn = (string?)args![1];
+                    LastSteerText = SessionInputFormatting.UserText((IReadOnlyList<SessionInputPart>)args[2]!);
+                    return SteerOverride?.Invoke() ?? Task.FromResult(SteerResult);
                 case nameof(ISessionProvider.TrySteerInputAsync):
                     Steers++;
                     LastSteerText = SessionInputFormatting.UserText((IReadOnlyList<SessionInputPart>)args![1]!);

@@ -173,6 +173,14 @@ public interface ISessionProvider
         IReadOnlyList<SessionInputPart> input, string? messageUid, string? displayContent)
         => Task.FromResult(SessionInputDeliveryResult.Unsupported());
 
+    /// <summary>The provider-native identity of the live turn, for inputs which cannot become a later turn.</summary>
+    string? GetExactSteeringTurn(string sessionId) => null;
+
+    /// <summary>Participates in the specified live turn only. A provider with no turn fence declines.</summary>
+    Task<SessionInputDeliveryResult> TrySteerExactTurnAsync(string sessionId, string expectedTurn,
+        IReadOnlyList<SessionInputPart> input, string? attachmentsJson, string? messageUid, string? displayContent)
+        => Task.FromResult(SessionInputDeliveryResult.NotSteerable());
+
     // Provider API compatibility for callers that still construct {content, images}.
     // The public HTTP endpoint stages legacy images before it reaches providers;
     // this default exists for binary/source compatibility during the migration.
