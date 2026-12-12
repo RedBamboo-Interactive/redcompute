@@ -5,7 +5,7 @@ using RedCompute.PluginSdk.Hosting;
 namespace RedCompute.App.Services;
 
 internal sealed record WorkspaceSaveNotice(Guid OperationId, Guid AgentId, Guid WorkspaceId,
-    DateTimeOffset OccurredAt, string Reason)
+    DateTimeOffset OccurredAt, string Reason, string? RelativePath = null)
 {
     internal bool IsValid => OperationId != Guid.Empty && AgentId != Guid.Empty && WorkspaceId != Guid.Empty
         && Reason is "workspace_save_unconfirmed" or "workspace_save_failed" or "workspace_revision_conflict";
