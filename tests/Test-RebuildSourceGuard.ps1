@@ -8,7 +8,8 @@ $testRoot = Join-Path ([IO.Path]::GetFullPath($ScratchRoot)) ('source guard ' + 
 $main = Join-Path $testRoot 'redcompute'
 $packages = Join-Path $testRoot 'redbamboo-packages'
 $entries = @('rebuild.ps1', 'deploy-staged.ps1', 'handoff-staged.ps1')
-$sourceScripts = $entries + @('scripts/assert-deployment-source.ps1', 'scripts/prepared-stage-source.ps1')
+$sourceScripts = $entries + @('scripts/assert-deployment-source.ps1', 'scripts/prepared-stage-source.ps1',
+    'scripts/rebuild-stage-retention.ps1')
 
 function Invoke-Git {
     param([string[]]$Arguments)

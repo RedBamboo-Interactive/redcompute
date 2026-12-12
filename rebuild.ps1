@@ -77,6 +77,17 @@ if (-not (Test-Path -LiteralPath $desktopHelper)) {
 . $desktopHelper
 
 New-Item -ItemType Directory -Path $stageRoot, $backupRoot, $receiptRoot -Force | Out-Null
+
+# Bound the stages earlier rebuilds left behind (see scripts\rebuild-stage-retention.ps1 for the
+# rules). The current run is the stage root's child that holds this run's stage directory.
+. (Join-Path $PSScriptRoot 'scripts\rebuild-stage-retention.ps1')
+$currentStageRun = $stageDirectory.Substring($stageRootPrefix.Length).Split('\')[0]
+$leafReceiptRoot = [IO.Path]::GetFullPath(
+    (Join-Path $PSScriptRoot '..\redleaf\src\RedLeaf.App\bin\Release\.rebuild-receipts'))
+Invoke-RedComputeStageRetention -RepositoryRoot $PSScriptRoot -StageRoot $stageRoot `
+    -ComputeReceiptRoot $receiptRoot -LeafReceiptRoot $leafReceiptRoot `
+    -KeepRunIds @($currentStageRun) | Out-Null
+
 if (Test-Path -LiteralPath $stageRunDirectory) {
     Remove-Item -LiteralPath $stageRunDirectory -Recurse -Force
 }

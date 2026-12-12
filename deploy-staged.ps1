@@ -10,6 +10,7 @@ if (-not (Test-Path -LiteralPath $deploymentHelper)) {
     throw "Desktop deployment helper is missing: $deploymentHelper"
 }
 . $deploymentHelper
+. (Join-Path $PSScriptRoot 'scripts\rebuild-stage-retention.ps1')
 
 function Write-DeploymentReceipt {
     param(
@@ -286,6 +287,14 @@ try {
             Write-Host "  WARNING: verified backup cleanup failed: $($_.Exception.Message)" `
                 -ForegroundColor DarkYellow
         }
+    }
+    # The promoted stage is now the live output; only a failed or refused deployment keeps its stage.
+    try {
+        Remove-RedComputePromotedStage -RepositoryRoot $PSScriptRoot -StageRoot $stageRoot `
+            -StageDirectory $stageDirectory
+    } catch {
+        Write-Host "  WARNING: promoted stage cleanup failed: $($_.Exception.Message)" `
+            -ForegroundColor DarkYellow
     }
     exit 0
 } catch {
