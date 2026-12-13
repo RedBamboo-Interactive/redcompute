@@ -1,3 +1,4 @@
+using RedCompute.Core.Storage;
 using RedCompute.PluginSdk.Hosting;
 using RedCompute.PluginSdk.Hosting.Local;
 using Xunit;
@@ -7,14 +8,32 @@ namespace RedCompute.App.Tests;
 public sealed class ManagedScratchUseTests
 {
     [WindowsFact("Exercises Windows provider process containment")]
-    public async Task The_launched_provider_holds_the_lease_until_its_tree_is_reaped()
+    public Task The_launched_provider_holds_the_discussion_lease_until_its_tree_is_reaped()
+        => AssertProcessHoldsLeaseAsync(pairedNode: false);
+
+    [WindowsFact("Exercises Windows provider process containment")]
+    public Task The_launched_provider_holds_the_node_lease_until_its_tree_is_reaped()
+        => AssertProcessHoldsLeaseAsync(pairedNode: true);
+
+    private static async Task AssertProcessHoldsLeaseAsync(bool pairedNode)
     {
         var root = Directory.CreateTempSubdirectory("compute-provider-scratch-").FullName;
         try
         {
-            var locks = Path.Combine(root, ".redleaf-scratch-leases");
-            Directory.CreateDirectory(locks);
-            var scratch = Path.Combine(root, "Nova", "discussion");
+            string locks;
+            string scratch;
+            if (pairedNode)
+            {
+                var allocator = new LeafNodeScratch(Path.Combine(root, "node"));
+                scratch = allocator.Prepare("node", "runtime", "session", 0);
+                locks = Path.Combine(Path.GetDirectoryName(scratch)!, ".leaf-node-scratch-leases");
+            }
+            else
+            {
+                locks = Path.Combine(root, ".redleaf-scratch-leases");
+                Directory.CreateDirectory(locks);
+                scratch = Path.Combine(root, "Nova", "discussion");
+            }
             var host = LocalExecutionHost.Shared;
             var powerShell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
                 "WindowsPowerShell", "v1.0", "powershell.exe");

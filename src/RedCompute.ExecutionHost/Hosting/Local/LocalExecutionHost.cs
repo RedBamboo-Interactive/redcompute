@@ -124,16 +124,16 @@ public sealed class LocalExecutionHost : IExecutionHost
             return hook(ToStartInfo(spec), spec.Containment, spec.OwnerLabel);
         var scratch = spec.ScratchDirectory ?? spec.EnvironmentOverlay?.GetValueOrDefault("REDLEAF_SCRATCH_DIR")
             ?? LegacyAntigravityScratch(spec);
-        ManagedScratchUse? use = null;
-        ManagedScratchUse? workingDirectoryUse = null;
+        IDisposable? use = null;
+        IDisposable? workingDirectoryUse = null;
         WindowsSessionGitBash.Runtime? runtime = null;
         try
         {
             if (spec.Containment == ContainmentMode.Session)
             {
-                use = ManagedScratchUse.Acquire(scratch);
+                use = AcquireScratchUse(scratch, create: true);
                 if (spec.WorkingDirectory is { } workingDirectory)
-                    workingDirectoryUse = ManagedScratchUse.Acquire(workingDirectory.Value, create: false);
+                    workingDirectoryUse = AcquireScratchUse(workingDirectory.Value, create: false);
             }
             if (spec.Containment == ContainmentMode.Session && spec.EnvironmentOverlay is WindowsSessionGitBash.Request bash)
                 runtime = WindowsSessionGitBash.Prepare(this, bash);
@@ -161,6 +161,9 @@ public sealed class LocalExecutionHost : IExecutionHost
             }
         }
     }
+
+    private static IDisposable? AcquireScratchUse(string? directory, bool create)
+        => (IDisposable?)LeafNodeScratch.OpenProcessLease(directory) ?? ManagedScratchUse.Acquire(directory, create);
 
     private static string? LegacyAntigravityScratch(HostSpawnSpec spec)
     {

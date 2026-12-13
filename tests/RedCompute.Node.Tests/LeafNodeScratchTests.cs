@@ -44,5 +44,18 @@ public sealed class LeafNodeScratchTests : IDisposable
         Assert.Equal(root, scratch.Root);
     }
 
+    [Fact]
+    public void An_existing_allocation_does_not_gain_a_new_lease_retroactively()
+    {
+        var scratch = new LeafNodeScratch(_home.Paths.Data);
+        var directory = scratch.Prepare("node", "runtime", "session", 0);
+        var leaseDirectory = Path.Combine(Path.GetDirectoryName(directory)!, ".leaf-node-scratch-leases");
+        File.Delete(Assert.Single(Directory.GetFiles(leaseDirectory)));
+
+        Assert.Equal(directory, scratch.Prepare("node", "runtime", "session", 0));
+        Assert.Null(LeafNodeScratch.OpenProcessLease(directory));
+        Assert.Empty(Directory.GetFiles(leaseDirectory));
+    }
+
     public void Dispose() => _home.Dispose();
 }

@@ -57,7 +57,7 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
         Assert.Equal(201, accepted.Status);
         var thread = JsonSerializer.Deserialize<RemoteSessionLifecycleThread>(accepted.Body, Json)!;
         Assert.Equal(target, thread.LaunchTarget);
-        var first = Assert.Single(Directory.EnumerateDirectories(root));
+        var first = Assert.Single(Directory.EnumerateDirectories(root, "session-*"));
         Assert.Equal(first, probe.ScratchDirectory);
         Assert.Equal(first, probe.Info!.ProjectPath);
         using var client = new HttpClient();

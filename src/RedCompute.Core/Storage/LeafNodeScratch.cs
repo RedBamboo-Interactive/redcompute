@@ -8,6 +8,8 @@ namespace RedCompute.Core.Storage;
 /// <summary>Node-local scratch settings and allocation receipts shared by Leaf Node and its session runtime.</summary>
 public sealed class LeafNodeScratch(string nodeData)
 {
+    private const string SessionPrefix = "session-";
+    private const string ProcessLeaseDirectory = ".leaf-node-scratch-leases";
     private const UnixFileMode OwnerDirectory = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private string Settings => Path.Combine(nodeData, "scratch-location.json");
@@ -57,9 +59,16 @@ public sealed class LeafNodeScratch(string nodeData)
         CheckDirectoryTree(Path.GetDirectoryName(root)!);
         CreatePrivateDirectory(root);
         CheckDirectoryTree(root);
-        var directory = Path.Combine(root, "session-" + key);
+        var directory = Path.Combine(root, SessionPrefix + key);
         CreatePrivateDirectory(directory);
         CheckAvailable(directory);
+        var leases = Path.Combine(root, ProcessLeaseDirectory);
+        CreatePrivateDirectory(leases);
+        CheckDirectoryTree(leases);
+        var leasePath = Path.Combine(leases, key);
+        if (new FileInfo(leasePath).LinkTarget is not null)
+            throw new IOException("The scratch process lease is a link.");
+        using (File.Open(leasePath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite)) { }
         DurableFile.WriteAllText(receipt, JsonSerializer.Serialize(directory, Json), UnixFileMode.UserRead | UnixFileMode.UserWrite);
         return directory;
     }
@@ -71,6 +80,28 @@ public sealed class LeafNodeScratch(string nodeData)
         var directory = ReadAllocation(receipt);
         if (directory is not null) CheckAvailable(directory);
         return directory;
+    }
+
+    /// <summary>Holds an opted-in node allocation while its provider process is using it.</summary>
+    public static FileStream? OpenProcessLease(string? directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory) || !Path.IsPathFullyQualified(directory))
+            return null;
+        var path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+        var name = Path.GetFileName(path);
+        if (!name.StartsWith(SessionPrefix, StringComparison.Ordinal) || name.Length != SessionPrefix.Length + 64
+            || name.AsSpan(SessionPrefix.Length).ContainsAnyExcept("0123456789abcdef"))
+            return null;
+
+        var lease = Path.Combine(Path.GetDirectoryName(path)!, ProcessLeaseDirectory, name[SessionPrefix.Length..]);
+        try
+        {
+            return TransientFileLocks.Retry(
+                () => File.Open(lease, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite),
+                TransientFileLocks.SmallFile);
+        }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
     }
 
     private (string Key, string Receipt) Location(string nodeId, string runtimeId, string logicalId, long generation)
@@ -87,7 +118,7 @@ public sealed class LeafNodeScratch(string nodeData)
         catch (FileNotFoundException) { return null; }
         catch (DirectoryNotFoundException) { return null; }
         var directory = ValidateRoot(JsonSerializer.Deserialize<string>(json, Json));
-        if (Path.GetFileName(directory) != "session-" + Path.GetFileNameWithoutExtension(receipt))
+        if (Path.GetFileName(directory) != SessionPrefix + Path.GetFileNameWithoutExtension(receipt))
             throw new IOException("The scratch allocation receipt has an invalid directory.");
         return directory;
     }
