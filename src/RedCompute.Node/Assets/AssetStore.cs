@@ -27,6 +27,8 @@ public sealed record AssetStoreState
     public bool Enabled { get; init; }
     public long QuotaBytes { get; init; }
     public DateTimeOffset? ChangedAt { get; init; }
+    public string? AdoptedFiles { get; init; }
+    public string? AdoptionManifestSha256 { get; init; }
     public Dictionary<string, StoredAsset> Assets { get; init; } = new(StringComparer.Ordinal);
 
     [JsonIgnore]
@@ -45,8 +47,9 @@ public sealed record AssetStoreFigures(long QuotaBytes, long UsedBytes, long Fre
 /// read-modify-write of the state holds <c>store.lock</c> exclusively, so the owner's CLI and the agent never lose each
 /// other's change. Turning the store off refuses every operation and deletes nothing.
 /// </summary>
-public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
+public sealed partial class AssetStore(NodePaths paths, TimeProvider? time = null)
 {
+    internal const int AdoptedStateVersion = 3;
     public const string StateFileName = "store.json";
     public const string LockFileName = "store.lock";
     public const string FilesFolderName = "files";
@@ -64,7 +67,7 @@ public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
     private readonly TimeProvider _time = time ?? TimeProvider.System;
 
     public string Root(string nodeId) => paths.AssetRoot(CheckedNodeId(nodeId));
-    public string FilesFolder(string nodeId) => Path.Combine(Root(nodeId), FilesFolderName);
+    public string FilesFolder(string nodeId) => Load(nodeId).AdoptedFiles ?? PrivateFilesFolder(nodeId);
     public string BlocksFolder(string nodeId) => Path.Combine(Root(nodeId), BlocksFolderName);
     public string StateFile(string nodeId) => Path.Combine(Root(nodeId), StateFileName);
 
@@ -78,14 +81,27 @@ public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
     private static string[] BlocksBelow(string nodeId) => [NodePaths.AssetsFolderName, CheckedNodeId(nodeId), BlocksFolderName];
 
     /// <summary>Opens a stored file by handle, confined below the node's data folder (<see cref="ConfinedFile"/>).</summary>
-    public ConfinedFile OpenConfined(string nodeId, string assetId) => ConfinedFile.Open(paths.Data, Below(nodeId), assetId);
+    public ConfinedFile OpenConfined(string nodeId, string assetId) => OpenConfined(nodeId, assetId, Load(nodeId));
+
+    internal ConfinedFile OpenConfined(string nodeId, string assetId, AssetStoreState state)
+    {
+        var (trustedBase, below) = FilesLocation(nodeId, state);
+        return ConfinedFile.Open(trustedBase, below, assetId);
+    }
 
     /// <summary>A write's staged file (<see cref="AssetStoreHost.TemporaryName"/>), opened by handle with the files' confinement.</summary>
-    public ConfinedFile OpenStaged(string nodeId, string assetId, long generation) =>
-        ConfinedFile.OpenStaged(paths.Data, Below(nodeId), assetId, generation);
+    public ConfinedFile OpenStaged(string nodeId, string assetId, long generation)
+    {
+        var (trustedBase, below) = FilesLocation(nodeId, Load(nodeId));
+        return ConfinedFile.OpenStaged(trustedBase, below, assetId, generation);
+    }
 
     /// <summary>The pairing's <c>files</c> folder, held for writes (<see cref="ConfinedFolder"/>).</summary>
-    public ConfinedFolder OpenFolder(string nodeId) => ConfinedFolder.Open(paths.Data, Below(nodeId));
+    public ConfinedFolder OpenFolder(string nodeId)
+    {
+        var (trustedBase, below) = FilesLocation(nodeId, Load(nodeId));
+        return ConfinedFolder.Open(trustedBase, below);
+    }
 
     /// <summary>
     /// Opens the block list kept for <paramref name="assetId"/> by handle, with the confinement of the files
@@ -148,7 +164,9 @@ public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
         var text = TransientFileLocks.Retry(() => File.ReadAllText(file), TransientFileLocks.SmallFile);
         var state = JsonSerializer.Deserialize<AssetStoreState>(text, Json)
                     ?? throw new InvalidDataException($"{file} is empty.");
-        if (state.Version != 2) throw new InvalidDataException($"{file} is version {state.Version}, not 2.");
+        if (state is not ({ Version: 2, AdoptedFiles: null, AdoptionManifestSha256: null }
+                or { Version: AdoptedStateVersion, AdoptedFiles: not null, AdoptionManifestSha256: not null }))
+            throw new InvalidDataException($"{file} has an unsupported asset store format.");
         if (state.NodeId != nodeId) throw new InvalidDataException($"{file} belongs to {state.NodeId}.");
         return state with { Assets = new Dictionary<string, StoredAsset>(state.Assets ?? [], StringComparer.Ordinal) };
     }
@@ -263,7 +281,7 @@ public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
         files.Replace(temporary, assetId);
         try
         {
-            using (var published = OpenConfined(nodeId, assetId))
+            using (var published = OpenConfined(nodeId, assetId, state))
                 if (published.Length != asset.Size)
                     throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The published file is not the bytes written.");
             KeepBlockList(blocks, assetId, asset.Generation, hashList);
@@ -355,7 +373,15 @@ public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
     /// <summary>Free and total bytes of the volume that holds the pairing's root (the longest mount point containing it).</summary>
     public (long Free, long Total) Volume(string nodeId)
     {
-        var root = Path.GetFullPath(Root(nodeId));
+        try { return VolumeAt(Load(nodeId).AdoptedFiles ?? Path.GetFullPath(Root(nodeId))); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
+        {
+            return (0, 0);
+        }
+    }
+
+    private (long Free, long Total) VolumeAt(string root)
+    {
         if (VolumeOverride is { } fake) return fake(root);
         try
         {
@@ -380,7 +406,7 @@ public sealed class AssetStore(NodePaths paths, TimeProvider? time = null)
     {
         var root = Root(nodeId);
         Directory.CreateDirectory(Path.GetDirectoryName(root)!);
-        foreach (var folder in new[] { root, FilesFolder(nodeId), BlocksFolder(nodeId) })
+        foreach (var folder in new[] { root, PrivateFilesFolder(nodeId), BlocksFolder(nodeId) })
         {
             var existing = new DirectoryInfo(folder);
             if (existing.Exists && (existing.LinkTarget is not null || (existing.Attributes & FileAttributes.ReparsePoint) != 0))

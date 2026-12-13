@@ -124,7 +124,7 @@ internal sealed class NodeAssetSnapshotWorker(NodePaths paths, AssetStore store,
             var id = Path.GetFileName(file.Value);
             if (!state.Assets.TryGetValue(id, out var asset) || !AssetIds.IsAssetId(id))
                 throw new InvalidDataException("The asset folder contains a file outside the enrolled inventory.");
-            using var original = store.OpenConfined(nodeId, id);
+            using var original = store.OpenConfined(nodeId, id, state);
             if (original.Length != asset.Size)
                 throw new InvalidDataException("A file's current size does not match the enrolled inventory.");
             discovered++;

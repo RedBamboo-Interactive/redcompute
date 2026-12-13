@@ -1,0 +1,69 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using RedCompute.Node;
+using RedCompute.Node.Assets;
+using Xunit;
+
+namespace RedCompute.Node.Tests;
+
+public sealed class AssetStoreAdoptionTests : IDisposable
+{
+    private const string NodeId = "node_01JD0000000000000000000001";
+    private static readonly string InstallationId = new('a', 32);
+    private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("node-adopt-");
+
+    [Fact]
+    public async Task Adoption_serves_existing_files_from_the_original_folder_and_only_writes_private_metadata()
+    {
+        var paths = Paths();
+        var store = new AssetStore(paths);
+        var originals = _root.CreateSubdirectory("existing-assets").FullName;
+        byte[] sample = [1, 3, 6, 10];
+        var asset = Path.Combine(originals, "fixture.bin");
+        File.WriteAllBytes(asset, sample);
+        var (manifest, digest) = Manifest("fixture.bin", sample);
+        var state = await store.AdoptAsync(NodeId, InstallationId, originals, manifest, digest, 1024, default);
+        Assert.True(state.Enabled);
+        Assert.Equal(AssetStore.AdoptedStateVersion, store.Load(NodeId).Version);
+        Assert.Equal(originals, state.AdoptedFiles);
+        Assert.Equal(digest, state.AdoptionManifestSha256);
+        Assert.Equal(2, state.Assets["fixture.bin"].Generation);
+        Assert.Equal(sample, File.ReadAllBytes(asset));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(store.Root(NodeId), AssetStore.FilesFolderName)));
+        Assert.True(File.Exists(Path.Combine(store.BlocksFolder(NodeId), "fixture.bin")));
+        using var opened = store.OpenConfined(NodeId, "fixture.bin");
+        var contents = new byte[sample.Length];
+        Assert.Equal(sample.Length, opened.ReadAt(contents, 0));
+        Assert.Equal(sample, contents);
+    }
+
+    [Fact]
+    public async Task Adoption_refuses_a_changed_file_and_exposes_no_existing_directory_to_the_pairing()
+    {
+        var store = new AssetStore(Paths());
+        var originals = _root.CreateSubdirectory("existing-assets").FullName;
+        byte[] changed = [1, 3, 6, 11];
+        File.WriteAllBytes(Path.Combine(originals, "fixture.bin"), changed);
+        var (manifest, digest) = Manifest("fixture.bin", [1, 3, 6, 10]);
+        await Assert.ThrowsAsync<InvalidDataException>(() => store.AdoptAsync(NodeId, InstallationId,
+            originals, manifest, digest, null, default));
+        Assert.False(store.Load(NodeId).Enabled);
+        Assert.Null(store.Load(NodeId).AdoptedFiles);
+        Assert.Equal(changed, File.ReadAllBytes(Path.Combine(originals, "fixture.bin")));
+    }
+
+    private NodePaths Paths() => NodePaths.Resolve(name => name == NodePaths.HomeVariable ? Path.Combine(_root.FullName, "private") : null,
+        _ => _root.FullName, OperatingSystem.IsWindows());
+
+    private (string Manifest, string Digest) Manifest(string id, byte[] bytes)
+    {
+        var value = new AssetAdoptionManifest(1, NodeId, InstallationId,
+            [new(id, 2, bytes.Length, Convert.ToHexStringLower(SHA256.HashData(bytes)))]);
+        var data = JsonSerializer.SerializeToUtf8Bytes(value, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        var manifest = Path.Combine(_root.FullName, "inventory.json");
+        File.WriteAllBytes(manifest, data);
+        return (manifest, Convert.ToHexStringLower(SHA256.HashData(data)));
+    }
+
+    public void Dispose() => _root.Delete(recursive: true);
+}

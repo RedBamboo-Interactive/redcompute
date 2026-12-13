@@ -38,6 +38,28 @@ public sealed partial class NodeCommands
                 await NotifyAssetsAsync(ct);
                 return NodeExitCodes.Ok;
             }
+            case "adopt":
+            {
+                if (pairing.LinkPin is null || pairing.ServerInstallId is not { } installation)
+                    throw new NodeCommandException("adoption_requires_pinned_pairing", "Adoption needs a pinned Leaf pairing.", NodeExitCodes.Refused);
+                var quota = options.TryGetValue("quota", out var size) ? ParseSize(size) : (long?)null;
+                AssetStoreState adopted;
+                try
+                {
+                    adopted = await store.AdoptAsync(pairing.NodeId, installation, Require(options, "folder"),
+                        Require(options, "inventory"), Require(options, "sha256"), quota, ct);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException
+                                              or System.Text.Json.JsonException or AssetRefusedException or ArgumentException)
+                {
+                    throw new NodeCommandException("asset_adoption_refused", error.Message, NodeExitCodes.Refused);
+                }
+                env.Audit.Record("local", "asset-store-adopt", "done", $"{adopted.Assets.Count} files enrolled");
+                output.WriteLine($"Enrolled {adopted.Assets.Count} files ({Size(adopted.UsedBytes)}) at {adopted.AdoptedFiles}.");
+                output.WriteLine($"Inventory SHA-256 {adopted.AdoptionManifestSha256}");
+                await NotifyAssetsAsync(ct);
+                return NodeExitCodes.Ok;
+            }
             case "disable":
             {
                 var state = store.Disable(pairing.NodeId);

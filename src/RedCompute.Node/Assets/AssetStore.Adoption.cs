@@ -1,0 +1,133 @@
+using System.Buffers;
+using System.Security.Cryptography;
+using System.Text.Json;
+using RedCompute.NodeLink.Assets;
+
+namespace RedCompute.Node.Assets;
+
+internal sealed record AssetAdoptionMember(string AssetId, long Generation, long Size, string Sha256);
+internal sealed record AssetAdoptionManifest(int Version, string NodeId, string LeafInstallId, List<AssetAdoptionMember> Assets);
+
+public sealed partial class AssetStore
+{
+    private string PrivateFilesFolder(string nodeId) => Path.Combine(Root(nodeId), FilesFolderName);
+
+    private (string Base, string[] Below) FilesLocation(string nodeId, AssetStoreState state)
+    {
+        if (state.NodeId != nodeId) throw new InvalidDataException("The enrolled asset store belongs to another pairing.");
+        if (state.AdoptedFiles is not { } adopted) return (paths.Data, Below(nodeId));
+        return AdoptedLocation(adopted);
+    }
+
+    private static (string Base, string[] Below) AdoptedLocation(string path)
+    {
+        if (!Path.IsPathFullyQualified(path) || Path.GetDirectoryName(path) is not { Length: > 0 } parent
+            || !ConfinedFile.IsPlainName(Path.GetFileName(path)) || Path.GetFullPath(path) != path)
+            throw new AssetRefusedException(AssetErrors.UnsafePath, "The adopted asset folder must be a named absolute directory.");
+        return (parent, [Path.GetFileName(path)]);
+    }
+
+    /// <summary>
+    /// Locally authorized enrollment of existing bytes. The asset payload stays at its original path. Only metadata and block hashes
+    /// are written into the pairing's private store. A failed scan does not expose the folder through the pairing.
+    /// </summary>
+    internal async Task<AssetStoreState> AdoptAsync(string nodeId, string installId, string folder, string manifestFile,
+        string manifestSha256, long? quota, CancellationToken ct)
+    {
+        if (!AssetIds.IsSha256(manifestSha256) || quota is <= 0)
+            throw new InvalidDataException("Adoption needs the signed inventory SHA-256 and a positive quota.");
+        var path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        var (trustedBase, below) = AdoptedLocation(path);
+        var privateRoot = Path.GetFullPath(Root(nodeId));
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (privateRoot.Equals(path, comparison) || privateRoot.StartsWith(path + Path.DirectorySeparatorChar, comparison)
+            || path.StartsWith(privateRoot + Path.DirectorySeparatorChar, comparison))
+            throw new InvalidDataException("Adoption needs the original asset folder outside the node's private store.");
+
+        await using var input = new FileStream(manifestFile, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (input.Length > 512L * 1024 * 1024)
+            throw new InvalidDataException("The adoption inventory is larger than supported.");
+        var actual = await SHA256.HashDataAsync(input, ct);
+        if (!CryptographicOperations.FixedTimeEquals(actual, Convert.FromHexString(manifestSha256)))
+            throw new InvalidDataException("The adoption inventory SHA-256 does not match the move manifest.");
+        input.Position = 0;
+        var manifest = await JsonSerializer.DeserializeAsync<AssetAdoptionManifest>(input, Json, ct);
+        if (manifest is not { Version: 1, Assets.Count: > 0 } || manifest.NodeId != nodeId || manifest.LeafInstallId != installId)
+            throw new InvalidDataException("The adoption inventory names a different pairing or protocol version.");
+
+        var enrolled = new Dictionary<string, AssetAdoptionMember>(manifest.Assets.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var member in manifest.Assets)
+            if (!AssetIds.IsAssetId(member.AssetId) || !AssetIds.IsSha256(member.Sha256)
+                || member.Generation <= 0 || member.Size < 0 || !enrolled.TryAdd(member.AssetId, member))
+                throw new InvalidDataException("The adoption inventory includes a malformed, duplicate or case-colliding asset.");
+
+        EnsurePrivateRoot(nodeId);
+        using var held = Lock(Path.Combine(privateRoot, LockFileName));
+        var current = Load(nodeId);
+        if (current.AdoptedFiles == path && current.AdoptionManifestSha256 == manifestSha256) return current;
+        if (current.Enabled || current.Assets.Count != 0 || current.AdoptedFiles is not null)
+            throw new InvalidDataException("Adoption requires an unused, disabled store for this pairing.");
+
+        using var original = ConfinedFolder.Open(trustedBase, below);
+        using var blocks = OpenBlocksFolder(nodeId);
+        var entries = new Dictionary<string, StoredAsset>(enrolled.Count, StringComparer.Ordinal);
+        var buffer = ArrayPool<byte>.Shared.Rent(AssetBlocks.BlockSize);
+        try
+        {
+            foreach (var file in Directory.EnumerateFileSystemEntries(path))
+            {
+                ct.ThrowIfCancellationRequested();
+                var name = Path.GetFileName(file);
+                if (!enrolled.TryGetValue(name, out var member) || member.AssetId != name)
+                    throw new InvalidDataException("The existing asset folder does not match the enrolled inventory exactly.");
+                using var opened = ConfinedFile.Open(trustedBase, below, name);
+                if (opened.Length != member.Size)
+                    throw new InvalidDataException($"The size of asset {name} differs from its signed inventory.");
+                var hashes = VerifyAdoptedFile(opened, member, buffer, ct);
+                var root = AssetBlocks.Root(AssetBlocks.BlockSize, member.Size, hashes);
+                KeepBlockList(blocks, name, member.Generation, hashes);
+                entries.Add(name, new StoredAsset(member.Generation, member.Size, member.Sha256, _time.GetUtcNow(), AssetBlocks.BlockSize, root));
+            }
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
+        if (entries.Count != enrolled.Count)
+            throw new InvalidDataException("The existing asset folder is missing enrolled files.");
+
+        var used = entries.Values.Sum(asset => asset.Size);
+        var allowed = quota ?? checked(used + VolumeAt(path).Free / 4);
+        if (allowed < used)
+            throw new InvalidDataException("The quota is smaller than the existing enrolled asset set.");
+        var adopted = current with
+        {
+            Version = AdoptedStateVersion, Enabled = true, QuotaBytes = allowed, ChangedAt = _time.GetUtcNow(), Assets = entries,
+            AdoptedFiles = path, AdoptionManifestSha256 = manifestSha256,
+        };
+        Save(adopted);
+        return adopted;
+    }
+
+    private static byte[] VerifyAdoptedFile(ConfinedFile opened, AssetAdoptionMember expected, byte[] buffer, CancellationToken ct)
+    {
+        using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var hashes = new byte[checked((int)AssetBlocks.ListBytes(expected.Size))];
+        var offset = 0L;
+        for (var index = 0; offset < expected.Size; index++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var size = (int)Math.Min(AssetBlocks.BlockSize, expected.Size - offset);
+            var block = buffer.AsSpan(0, size);
+            for (var read = 0; read < size;)
+            {
+                var next = opened.ReadAt(block[read..], offset + read);
+                if (next <= 0) throw new EndOfStreamException("An enrolled asset changed during adoption.");
+                read += next;
+            }
+            digest.AppendData(block);
+            SHA256.HashData(block, hashes.AsSpan(index * AssetBlocks.HashBytes, AssetBlocks.HashBytes));
+            offset += size;
+        }
+        if (!CryptographicOperations.FixedTimeEquals(digest.GetHashAndReset(), Convert.FromHexString(expected.Sha256)))
+            throw new InvalidDataException($"The SHA-256 of asset {expected.AssetId} differs from its signed inventory.");
+        return hashes;
+    }
+}
