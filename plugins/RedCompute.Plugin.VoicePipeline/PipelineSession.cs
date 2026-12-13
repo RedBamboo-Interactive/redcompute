@@ -130,7 +130,7 @@ internal sealed class PipelineSession
     private readonly HashSet<string> _seenBackendUpdates = new(StringComparer.Ordinal);
     private int _seq, _captionSeq, _delegationSeq, _epoch, _busy, _queuedItems, _turnBusy, _closeStarted;
     private int _sttFailStreak, _ttsFailStreak;
-    // Hybrid calls: recognition runs per turn, and Luna decides from the floor of committed turns.
+    // Hybrid calls: recognition runs per turn, and the speaking session decides from the floor of committed turns.
     private sealed record CommittedTurn(TurnJob Job, string Text);
     private enum DirectOutcome { Handled, Requeue, Delegate }
     private static readonly TimeSpan NewerTurnWait = TimeSpan.FromMilliseconds(1_500);
@@ -552,7 +552,7 @@ internal sealed class PipelineSession
             current = _current;
             foreach (var item in _pendingCaptions)
             {
-                // Hybrid calls only: Sol and Luna need to know exactly where Nova was cut off.
+                // Hybrid calls only: both sessions need the exact point where speech was cut off.
                 if (_conversation is not null && reason == "barge_in" && ReferenceEquals(item, current)
                     && item.HeardPartial is { } heard && heard.Trim().Contains(' '))
                     EmitHeardPartial(item, heard);
@@ -718,8 +718,8 @@ internal sealed class PipelineSession
     }
 
     /// <summary>
-    /// Luna's side of a hybrid call. Committed turns wait on the floor while the person is still speaking, or
-    /// briefly for a newer turn that is being recognized, then Luna decides once for all of them with the newest
+    /// The speaking path of a hybrid call. Committed turns wait on the floor while the person is still speaking, or
+    /// briefly for a newer turn that is being recognized, then the speaking session decides once for all of them with the newest
     /// first. An older turn that is still being recognized never holds a newer one.
     /// </summary>
     private async Task DialogueLoopAsync()
@@ -1113,7 +1113,7 @@ internal sealed class PipelineSession
             if (!_seenBackendUpdates.Add(update.UpdateId)) return true;
             if (update.Mode == VoiceBackendUpdateModes.Activity)
             {
-                // What Sol is doing now: Luna's view changes at once, and a quiet moment may let her react.
+                // The speaking session sees new work activity immediately and may mention it in a quiet moment.
                 _conversation?.NoteActivity(update.Content);
                 _lastActivityMs = _clock.ElapsedMilliseconds;
                 Mark("sol_activity");
@@ -1423,7 +1423,7 @@ internal sealed class PipelineSession
                         Mark("answer_deferred_for_user", delegation.UtteranceId, delegationId: delegation.Id);
                     }
                     else if (delivered is null)
-                        // Luna judged the conversation has moved on. The written answer is already in the discussion.
+                        // The conversation has moved on. The written answer is already in the discussion.
                         Emit("session.notice", delegationId: delegation.Id, errorCode: "answer_in_chat",
                             errorMessage: "Your answer is in chat.");
                     else EnqueueAnswer(delegation, delivered, emotion);
@@ -1435,8 +1435,8 @@ internal sealed class PipelineSession
         }
     }
 
-    // Called by the backend loop. Sol reported new activity, it has settled for a moment, the person is waiting
-    // on a task and nobody is talking: Luna may remark on it, or stay quiet.
+    // Called by the backend loop. New work activity has settled for a moment, the person is waiting
+    // on a task and nobody is talking: the agent may comment or stay quiet.
     private bool ReactionDue()
     {
         if (_conversation is null || !_conversation.HasUnseenActivity) return false;
@@ -1461,7 +1461,7 @@ internal sealed class PipelineSession
             if (IsClosing || _routing is not null || !UserQuiet() || IsSpeaking()) return;
             delegation = _hybridDelegations.Values.Where(d => !d.Answered).MaxBy(d => d.Turn);
             if (delegation is null) return;
-            _routing = routing; // fresh speech cancels it, and Luna's interactive slot preempts it
+            _routing = routing; // fresh speech cancels it, and interactive speech preempts it
             epoch = _epoch;
         }
         try

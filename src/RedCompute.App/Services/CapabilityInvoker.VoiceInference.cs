@@ -17,7 +17,7 @@ public sealed partial class CapabilityInvoker
         delivery for the words you wrote. This line is metadata and is never read aloud.
         """;
     private const int MaxDeliveryChars = 640;
-    // Luna's prompt carries the persona (up to 3,000 characters), her role, and the live view of the call.
+    // The speaking prompt carries the persona (up to 3,000 characters) and the live call context.
     internal const int MaxVoiceSystemChars = 8_000;
     private static readonly ResponseSchema VoiceDecisionSchema = CreateVoiceDecisionSchema(240);
     private static readonly ResponseSchema VoiceDeliverySchema = CreateVoiceDecisionSchema(MaxDeliveryChars);
@@ -28,9 +28,8 @@ public sealed partial class CapabilityInvoker
         A request to remember, save, or recall information about the person is work, even if you could guess
         or give general advice. A greeting or social aside does not change the work route.
         If the request requires work, write __LEAF_DELEGATE__ on the first line and one short, natural
-        acknowledgment on the second line. Make it specific to the request. The deep session handles the work
-        while the acknowledgment is spoken. Acknowledge the intent without stating a result, inventing progress,
-        or making an external commitment. Never read the handoff marker aloud.
+        acknowledgment on the second line. Make it specific to the request. Your work proceeds while the acknowledgment is spoken. Acknowledge the intent in the first person and keep
+        internal session details out of speech. Avoid unverified results, invented progress, or external commitments.
         If the words were addressed to someone else, are an unfinished thought, or need no reply at all,
         write exactly __LEAF_LISTEN__ and nothing else. You keep listening and nobody hears anything.
         """;
@@ -137,7 +136,7 @@ public sealed partial class CapabilityInvoker
         bool plainSpeech = target.Provider == "codex";
         var schema = plainSpeech ? null : delivery ? VoiceDeliverySchema : VoiceDecisionSchema;
         var outputInstructions = schema?.PromptInstruction() ?? (delivery
-            ? $"Write the complete spoken reply in one paragraph, up to {MaxDeliveryChars} characters. Use no handoff marker.\n{CodexDeliveryListen}"
+            ? $"Write the complete spoken reply in one paragraph, up to {MaxDeliveryChars} characters. Return only the words to speak.\n{CodexDeliveryListen}"
             : CodexVoiceOutput);
         if (plainSpeech) outputInstructions += "\n\n" + CodexEmotionOutput;
         return new(target.Model, system + "\n\n" + outputInstructions,

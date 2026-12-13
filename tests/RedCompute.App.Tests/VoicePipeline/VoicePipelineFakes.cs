@@ -118,7 +118,7 @@ internal sealed class FakeCalls : IVoiceCapabilityCalls
     public Task<IVoiceConversationModel?> OpenVoiceConversationAsync(VoiceCallAuthorization authorization, CancellationToken ct)
         => Task.FromResult(WarmModel);
 
-    /// <summary>The system prompts Luna was given, in order.</summary>
+    /// <summary>The system prompts presented to the model, in order.</summary>
     public List<string> Systems { get; } = new();
 
     public Task<VoiceConversationDecision?> DecideVoiceTurnAsync(VoiceCallAuthorization authorization, string system,

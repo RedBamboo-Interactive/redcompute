@@ -111,7 +111,7 @@ public sealed class VoicePipelineConversationTests
         };
         calls.Compose = (system, history, ct) =>
         {
-            if (system.StartsWith("You are Luna, the immediate", StringComparison.Ordinal)) return calls.Decide(history, ct);
+            if (system.StartsWith("Speak as yourself using", StringComparison.Ordinal)) return calls.Decide(history, ct);
             var speech = system.StartsWith("Classify only", StringComparison.Ordinal)
                 ? history[^1].Content switch { "1. " + task => "start 1", "1. " + scope => "steer 1", _ => "none" }
                 : final;
@@ -191,7 +191,7 @@ public sealed class VoicePipelineConversationTests
     }
 
     [Fact(Timeout = 30_000)]
-    public async Task Parallel_greeting_still_plays_when_Luna_returns_no_decision()
+    public async Task Parallel_greeting_still_plays_when_the_speaking_model_returns_no_decision()
     {
         using var peer = new FakePeer(manualPlayback: true);
         var log = new EventLog();
@@ -796,7 +796,7 @@ public sealed class VoicePipelineConversationTests
 
             if (cancelInFlightRoute)
             {
-                // The request's decision was cut by fresh speech: Luna decides once for both, the newest first.
+                // The request's decision was cut by fresh speech: the speaking session decides once for both, the newest first.
                 var delegation = await log.WaitForType("session.delegation.created");
                 var inputs = log.Of("session.input_transcript.delta");
                 Assert.Equal([task, greeting], inputs.Select(e => e.Delta));
@@ -807,7 +807,7 @@ public sealed class VoicePipelineConversationTests
             }
             else
             {
-                // The greeting is answered while the request is still being recognized, and the request still reaches Sol.
+                // The greeting is answered while the request is still being recognized, and the request still reaches the work session.
                 var caption = await log.WaitForType("session.output_transcript.delta");
                 Assert.Equal(direct + " ", caption.Delta);
                 Assert.Empty(log.Of("session.delegation.created"));
@@ -830,7 +830,7 @@ public sealed class VoicePipelineConversationTests
     /// <summary>
     /// The 12 December call: a long question stalls final recognition, then "Did you hear me or not?", an aside and
     /// a correction about who was being addressed. The short check gets a prompt reply while the long one is still
-    /// decoding, the aside's stale answer never takes the floor, and the long question still reaches Sol once.
+    /// decoding, the aside's stale answer never takes the floor, and the work session still receives the long question once.
     /// </summary>
     [Fact]
     public async Task Replay_of_the_stalled_call_keeps_the_newest_exchange_responsive()
@@ -909,7 +909,7 @@ public sealed class VoicePipelineConversationTests
             await log.WaitAsync(e => e.Type == "session.input_transcript.delta" && e.Delta == correction, deadline.Token);
             await correctionHeard.Task.WaitAsync(deadline.Token);
 
-            // Sol answers the aside after the correction: Luna leaves it in the discussion.
+            // The answer to the aside arrives after the correction and stays in the discussion.
             await provider.SendDelegationUpdateAsync(id, asideTask.DelegationId!, Update("aside-result", "commentary", staleAnswer), deadline.Token);
             var notice = await log.WaitAsync(e => e.Type == "session.notice" && e.DelegationId == asideTask.DelegationId, deadline.Token);
             Assert.Equal("answer_in_chat", notice.ErrorCode);
@@ -975,20 +975,20 @@ public sealed class VoicePipelineConversationTests
     }
 
     [Fact(Timeout = 30_000)]
-    public async Task Luna_can_react_to_Sol_activity_while_the_person_waits_and_otherwise_stays_quiet()
+    public async Task The_speaking_session_can_react_to_work_activity_when_the_person_is_waiting()
     {
-        const string remark = "He's pulling up your calendar now.";
+        const string remark = "I'm pulling up your calendar now.";
         var reactions = new System.Collections.Concurrent.ConcurrentQueue<string>();
         bool speak = true;
         var calls = new FakeCalls { SttDefaultText = "What's on Friday?" };
         calls.Decide = (history, _) =>
         {
             var last = history[^1].Content;
-            if (last.StartsWith("Sol's latest work steps", StringComparison.Ordinal))
+            if (last.StartsWith("Latest work steps", StringComparison.Ordinal))
             {
                 reactions.Enqueue(last);
                 Assert.DoesNotContain(history, m => m.Content.Contains("Reading calendar", StringComparison.Ordinal)
-                    && !m.Content.StartsWith("Sol's latest work steps", StringComparison.Ordinal));
+                    && !m.Content.StartsWith("Latest work steps", StringComparison.Ordinal));
                 return Task.FromResult<VoiceConversationDecision?>(Volatile.Read(ref speak)
                     ? new(remark) : new(null) { Listen = true });
             }
@@ -1086,12 +1086,12 @@ public sealed class VoicePipelineConversationTests
         => Assert.False(RedCompute.Plugin.VoicePipeline.PipelineConversation.FaithfulParaphrase(speech, result, result));
 
     [Fact(Timeout = 30_000)]
-    public async Task Luna_prompt_fits_the_model_boundary_with_a_full_persona_and_live_view()
+    public async Task The_voice_prompt_fits_the_model_boundary_with_a_full_persona_and_live_view()
     {
         var calls = new FakeCalls
         {
-            SttDefaultText = "What is Sol doing?",
-            Decide = (_, _) => Task.FromResult<VoiceConversationDecision?>(new("He is still on it.")),
+            SttDefaultText = "What are you checking?",
+            Decide = (_, _) => Task.FromResult<VoiceConversationDecision?>(new("I'm still on it.")),
         };
         var peer = new FakePeer();
         var log = new EventLog();
