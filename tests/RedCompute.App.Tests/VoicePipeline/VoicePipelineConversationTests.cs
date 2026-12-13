@@ -706,9 +706,10 @@ public sealed class VoicePipelineConversationTests
     /// a correction about who was being addressed. The short check gets a prompt reply while the long one is still
     /// decoding, the aside's stale answer never takes the floor, and the long question still reaches Sol once.
     /// </summary>
-    [Fact(Timeout = 30_000)]
+    [Fact]
     public async Task Replay_of_the_stalled_call_keeps_the_newest_exchange_responsive()
     {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         const string longQuestion = "Why was the avatar setting fixed, and which controls should change live during a call?";
         const string check = "Did you hear me or not?";
         const string aside = "It's a bad idea, it's a bad idea.";
@@ -718,14 +719,19 @@ public sealed class VoicePipelineConversationTests
         string[] script = [longQuestion, check, aside, correction];
         var order = new System.Collections.Concurrent.ConcurrentDictionary<EphemeralInvocation, int>();
         int sttStarts = 0;
+        var longStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseLong = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var correctionHeard = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var deliveries = new System.Collections.Concurrent.ConcurrentQueue<string>();
         var calls = new FakeCalls { TtsDurationMs = 120 };
         calls.BeforeStt = async (invocation, ct) =>
         {
             // The first final recognition stalls, like the 29.39 s pass on the real call.
             if (order.GetOrAdd(invocation, _ => Interlocked.Increment(ref sttStarts)) == 1)
+            {
+                longStarted.TrySetResult();
                 await releaseLong.Task.WaitAsync(ct);
+            }
         };
         calls.SttText = invocation => script[order[invocation] - 1];
         calls.Decide = (history, ct) =>
@@ -745,46 +751,48 @@ public sealed class VoicePipelineConversationTests
                 _ => new(null) { Acknowledgment = "Let me check why." },
             });
         };
-        var stages = new System.Collections.Concurrent.ConcurrentQueue<string>();
         var peer = new FakePeer();
         var log = new EventLog();
         var provider = NewProvider(Config(options =>
         {
             Enable(options);
             options["conversationTimeoutMs"] = 3_000;
-        }), stages.Enqueue, calls, _ => peer);
+        }), stage =>
+        {
+            if (stage.Contains("stage=model_listen ", StringComparison.Ordinal)) correctionHeard.TrySetResult();
+        }, calls, _ => peer);
         await provider.StartAsync();
-        var created = await provider.CreateVoiceSessionAsync(Request(), log.Sink, default);
+        var created = await provider.CreateVoiceSessionAsync(Request(), log.Sink, deadline.Token);
         string id = created.ProviderSessionId;
         try
         {
-            await log.WaitForType("session.started");
+            await log.WaitAsync(e => e.Type == "session.started", deadline.Token);
             peer.Say(voiceMs: 900);
-            Assert.True(await UntilAsync(() => Volatile.Read(ref sttStarts) == 1));
+            await longStarted.Task.WaitAsync(deadline.Token);
 
-            var asked = Environment.TickCount64;
             peer.Say();
             // The reply is two sentences: the first one heard is the reaction.
-            var reply = await log.WaitAsync(e => e.Type == "session.output_transcript.delta" && heard.StartsWith(e.Delta!.Trim()));
-            Assert.True(Environment.TickCount64 - asked < 3_000, "the short check waited behind the stalled recognition");
+            var reply = await log.WaitAsync(e => e.Type == "session.output_transcript.delta" && e.Delta == "Yes, I heard you. ",
+                deadline.Token);
             Assert.False(releaseLong.Task.IsCompleted);
             Assert.Contains(calls.SystemPrompts, system => system.Contains("still being recognized"));
 
             peer.Say(voiceMs: 500);
-            var asideTask = await log.WaitAsync(e => e.Type == "session.delegation.created");
+            var asideTask = await log.WaitAsync(e => e.Type == "session.delegation.created", deadline.Token);
             peer.Say(voiceMs: 600);
-            await log.WaitAsync(e => e.Type == "session.input_transcript.delta" && e.Delta == correction);
-            Assert.True(await UntilAsync(() => stages.Any(line => line.Contains("stage=model_listen "))));
+            await log.WaitAsync(e => e.Type == "session.input_transcript.delta" && e.Delta == correction, deadline.Token);
+            await correctionHeard.Task.WaitAsync(deadline.Token);
 
             // Sol answers the aside after the correction: Luna leaves it in the discussion.
-            await provider.SendDelegationUpdateAsync(id, asideTask.DelegationId!, Update("aside-result", "commentary", staleAnswer), default);
-            var notice = await log.WaitAsync(e => e.Type == "session.notice" && e.DelegationId == asideTask.DelegationId);
+            await provider.SendDelegationUpdateAsync(id, asideTask.DelegationId!, Update("aside-result", "commentary", staleAnswer), deadline.Token);
+            var notice = await log.WaitAsync(e => e.Type == "session.notice" && e.DelegationId == asideTask.DelegationId, deadline.Token);
             Assert.Equal("answer_in_chat", notice.ErrorCode);
             Assert.DoesNotContain(staleAnswer, calls.SpokenTexts);
             Assert.Single(deliveries);
 
             releaseLong.TrySetResult();
-            var longTask = await log.WaitAsync(e => e.Type == "session.delegation.created" && e.DelegationId != asideTask.DelegationId);
+            var longTask = await log.WaitAsync(e => e.Type == "session.delegation.created" && e.DelegationId != asideTask.DelegationId,
+                deadline.Token);
             var inputs = log.Of("session.input_transcript.delta");
             Assert.Equal([check, aside, correction, longQuestion], inputs.Select(e => e.Delta));
             Assert.Equal(inputs[3].UtteranceId, longTask.UtteranceId);
@@ -792,7 +800,11 @@ public sealed class VoicePipelineConversationTests
             Assert.Equal(2, log.Of("session.delegation.created").Length);
             Assert.Equal(reply.UtteranceId, inputs[0].UtteranceId);
         }
-        finally { await provider.CloseVoiceSessionAsync(id, default); }
+        finally
+        {
+            releaseLong.TrySetResult();
+            await provider.CloseVoiceSessionAsync(id, default);
+        }
     }
 
     [Fact(Timeout = 30_000)]

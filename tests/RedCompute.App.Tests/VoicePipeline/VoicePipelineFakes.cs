@@ -44,6 +44,7 @@ internal sealed class FakePeer : IVoicePeer, IDisposable
     public Action<short[]>? OnAudioFrame { get; set; }
     public Action? OnOpened { get; set; }
     public Action<string>? OnFailed { get; set; }
+    public Action<string>? OnTextSent { get; set; }
     public int DisposeCount => Volatile.Read(ref _disposeCount);
     public Func<string, Task<string>>? Negotiate { get; set; }
     public bool OpenOnNegotiate { get; set; } = true;
@@ -55,7 +56,12 @@ internal sealed class FakePeer : IVoicePeer, IDisposable
         return answer;
     }
 
-    public bool SendText(string json) { lock (_sent) _sent.Add(json); return true; }
+    public bool SendText(string json)
+    {
+        lock (_sent) _sent.Add(json);
+        OnTextSent?.Invoke(json);
+        return true;
+    }
     public string[] Sent { get { lock (_sent) return _sent.ToArray(); } }
 
     public void Dispose()
@@ -202,11 +208,17 @@ internal sealed class FakeCalls : IVoiceCapabilityCalls
 internal sealed class EventLog
 {
     private readonly List<VoiceProviderEvent> _events = new();
+    private TaskCompletionSource _added = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public Func<VoiceProviderEvent, Task>? Behind { get; set; }
 
     public Func<VoiceProviderEvent, Task> Sink => async evt =>
     {
-        lock (_events) _events.Add(evt);
+        lock (_events)
+        {
+            _events.Add(evt);
+            _added.TrySetResult();
+            _added = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
         if (Behind != null) await Behind(evt);
     };
 
@@ -227,6 +239,20 @@ internal sealed class EventLog
     }
 
     public Task<VoiceProviderEvent> WaitForType(string type, int timeoutMs = 5000) => WaitAsync(e => e.Type == type, timeoutMs);
+
+    public async Task<VoiceProviderEvent> WaitAsync(Func<VoiceProviderEvent, bool> predicate, CancellationToken ct)
+    {
+        while (true)
+        {
+            Task added;
+            lock (_events)
+            {
+                if (_events.FirstOrDefault(predicate) is { } found) return found;
+                added = _added.Task;
+            }
+            await added.WaitAsync(ct);
+        }
+    }
 }
 
 internal static class VoicePipelineTestKit
@@ -263,14 +289,28 @@ internal static class VoicePipelineTestKit
 
     public static async Task<(VoicePipelineProvider Provider, string SessionId)> OpenAsync(FakeCalls calls, FakePeer peer, EventLog log,
         Action<Dictionary<string, object?>>? tweak = null, string voice = "tts-test/Serena",
-        bool acceptsExactTurnResults = true)
+        bool acceptsExactTurnResults = true, CancellationToken ct = default)
     {
         var provider = VoicePipelineTestKit.NewProvider(Config(tweak), _ => { }, calls, _ => peer);
         await provider.StartAsync();
         var created = await provider.CreateVoiceSessionAsync(Request(voice, acceptsExactTurnResults: acceptsExactTurnResults),
-            log.Sink, CancellationToken.None);
-        await log.WaitForType("session.started");
+            log.Sink, ct);
+        if (ct.CanBeCanceled) await log.WaitAsync(e => e.Type == "session.started", ct);
+        else await log.WaitForType("session.started");
         return (provider, created.ProviderSessionId);
+    }
+
+    public static async Task DrainToCaptionAsync(FakePeer peer, EventLog log, string text, CancellationToken ct)
+    {
+        var caption = log.WaitAsync(e => e.Type == "session.output_transcript.delta" && e.Delta == text + " ", ct);
+        var frame = new short[PlaybackBuffer.FrameSamples];
+        while (!caption.IsCompleted)
+        {
+            ct.ThrowIfCancellationRequested();
+            while (!caption.IsCompleted && peer.TakeFrame(frame)) { }
+            if (!caption.IsCompleted) await Task.WhenAny(caption, Task.Delay(1, ct));
+        }
+        await caption;
     }
 
     /// <summary>One user turn: voice, then enough silence to end it.</summary>

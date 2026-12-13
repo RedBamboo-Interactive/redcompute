@@ -118,43 +118,57 @@ public sealed class VoicePipelineProviderTests
         await provider.CloseVoiceSessionAsync(id, default);
     }
 
-    [Fact(Timeout = 30_000)]
+    [Fact]
     public async Task Several_commentary_are_all_spoken_in_order_and_each_is_acknowledged()
     {
-        var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
-        var (provider, id) = await OpenAsync(calls, peer, log);
-        peer.Say();
-        var d = (await log.WaitForType("session.delegation.created")).DelegationId!;
-
-        const string first = "Première partie de la réponse pour Nova.";
-        const string second = "Deuxième phrase prononcée sans interruption.";
-        await provider.SendDelegationUpdateAsync(id, d, Update("c1", "commentary", $"{first} {second}"), default);
-        await provider.SendDelegationUpdateAsync(id, d, Update("c2", "commentary", "Autre commentaire."), default);
-        await provider.SendDelegationUpdateAsync(id, d, Update("c3", "commentary", "Troisième."), default);
-
-        await log.WaitAsync(e => e.Type == "session.output_transcript.delta" && e.Delta == "Troisième. ");
-        Assert.Equal(["c1", "c2", "c3"], log.Of("session.delegation.update.accepted").Select(e => e.ClientEventId));
-        Assert.Equal($"{first} {second} Autre commentaire. Troisième. ",
-            string.Concat(log.Of("session.output_transcript.delta").Select(e => e.Delta)));
-        var browserCaptions = peer.Sent.Select(json => JsonSerializer.Deserialize<JsonElement>(json))
-            .Where(e => e.GetProperty("type").GetString() == "session.output_transcript.delta").ToArray();
-        Assert.Equal(4, browserCaptions.Length);
-        Assert.Equal(browserCaptions[0].GetProperty("caption_id").GetString(), browserCaptions[1].GetProperty("caption_id").GetString());
-        Assert.False(browserCaptions[0].TryGetProperty("caption_final", out _));
-        Assert.True(browserCaptions[1].GetProperty("caption_final").GetBoolean());
-        Assert.NotEqual(browserCaptions[1].GetProperty("caption_id").GetString(), browserCaptions[2].GetProperty("caption_id").GetString());
-        // The first reply uses two TTS calls and one caption group.
-        Assert.Equal([first, second, "Autre commentaire.", "Troisième."], calls.SpokenTexts);
-        Assert.All(calls.TtsCalls, c =>
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var calls = new FakeCalls();
+        using var peer = new FakePeer(manualPlayback: true);
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, ct: deadline.Token);
+        try
         {
-            Assert.Equal("tts-test", c.ProviderName);
-            Assert.Equal("Serena", c.Parameters["voice"]);
-            Assert.Equal("French", c.Parameters["language"]);
-            Assert.Equal(true, c.Parameters["stream"]);
-        });
-        var ids = log.All.Select(e => e.EventId).ToArray();
-        Assert.Equal(ids.Length, ids.Distinct().Count());
-        await provider.CloseVoiceSessionAsync(id, default);
+            peer.Say();
+            var d = (await log.WaitAsync(e => e.Type == "session.delegation.created", deadline.Token)).DelegationId!;
+
+            const string first = "Première partie de la réponse pour Nova.";
+            const string second = "Deuxième phrase prononcée sans interruption.";
+            await provider.SendDelegationUpdateAsync(id, d, Update("c1", "commentary", $"{first} {second}"), deadline.Token);
+            await provider.SendDelegationUpdateAsync(id, d, Update("c2", "commentary", "Autre commentaire."), deadline.Token);
+            await provider.SendDelegationUpdateAsync(id, d, Update("c3", "commentary", "Troisième."), deadline.Token);
+
+            Task<VoiceProviderEvent> Acknowledged(string eventId)
+                => log.WaitAsync(e => e.Type == "session.delegation.update.accepted" && e.ClientEventId == eventId, deadline.Token);
+            await Acknowledged("c1");
+            await DrainToCaptionAsync(peer, log, first, deadline.Token);
+            await DrainToCaptionAsync(peer, log, second, deadline.Token);
+            await Acknowledged("c2");
+            await DrainToCaptionAsync(peer, log, "Autre commentaire.", deadline.Token);
+            await Acknowledged("c3");
+            await DrainToCaptionAsync(peer, log, "Troisième.", deadline.Token);
+            Assert.Equal(["c1", "c2", "c3"], log.Of("session.delegation.update.accepted").Select(e => e.ClientEventId));
+            Assert.Equal($"{first} {second} Autre commentaire. Troisième. ",
+                string.Concat(log.Of("session.output_transcript.delta").Select(e => e.Delta)));
+            var browserCaptions = peer.Sent.Select(json => JsonSerializer.Deserialize<JsonElement>(json))
+                .Where(e => e.GetProperty("type").GetString() == "session.output_transcript.delta").ToArray();
+            Assert.Equal(4, browserCaptions.Length);
+            Assert.Equal(browserCaptions[0].GetProperty("caption_id").GetString(), browserCaptions[1].GetProperty("caption_id").GetString());
+            Assert.False(browserCaptions[0].TryGetProperty("caption_final", out _));
+            Assert.True(browserCaptions[1].GetProperty("caption_final").GetBoolean());
+            Assert.NotEqual(browserCaptions[1].GetProperty("caption_id").GetString(), browserCaptions[2].GetProperty("caption_id").GetString());
+            // The first reply uses two TTS calls and one caption group.
+            Assert.Equal([first, second, "Autre commentaire.", "Troisième."], calls.SpokenTexts);
+            Assert.All(calls.TtsCalls, c =>
+            {
+                Assert.Equal("tts-test", c.ProviderName);
+                Assert.Equal("Serena", c.Parameters["voice"]);
+                Assert.Equal("French", c.Parameters["language"]);
+                Assert.Equal(true, c.Parameters["stream"]);
+            });
+            var ids = log.All.Select(e => e.EventId).ToArray();
+            Assert.Equal(ids.Length, ids.Distinct().Count());
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
     }
 
     [Fact(Timeout = 30_000)]
@@ -585,29 +599,52 @@ public sealed class VoicePipelineProviderTests
         Assert.Single(calls.SttCalls);
     }
 
-    [Fact(Timeout = 10_000)]
+    [Fact]
     public async Task A_short_open_turn_gets_a_preview_before_silence_and_commits_once()
     {
-        var calls = new FakeCalls { SttDefaultText = "Good morning" };
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var recognitionStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRecognition = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var previewSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new FakeCalls
+        {
+            SttDefaultText = "Good morning",
+            BeforeStt = (_, ct) =>
+            {
+                recognitionStarted.TrySetResult();
+                return releaseRecognition.Task.WaitAsync(ct);
+            },
+        };
         using var peer = new FakePeer();
+        peer.OnTextSent = json =>
+        {
+            if (JsonSerializer.Deserialize<JsonElement>(json).GetProperty("type").GetString() == "session.input_transcript.preview")
+                previewSent.TrySetResult();
+        };
         var log = new EventLog();
-        var (provider, id) = await OpenAsync(calls, peer, log, c => c["sttProvider"] = "stt-local");
+        var (provider, id) = await OpenAsync(calls, peer, log, c => c["sttProvider"] = "stt-local", ct: deadline.Token);
         JsonElement[] Events(string type) => peer.Sent.Select(json => JsonSerializer.Deserialize<JsonElement>(json))
             .Where(evt => evt.GetProperty("type").GetString() == type).ToArray();
         try
         {
             peer.Voice(680);
-            Assert.True(await UntilAsync(() => calls.SttCalls.Count > 0, timeoutMs: 1_000),
-                "Short speech has to start recognition while the microphone turn is open.");
-            peer.Voice(320);
-            Assert.True(await UntilAsync(() => Events("session.input_transcript.preview").Length == 1, timeoutMs: 1_000));
+            await recognitionStarted.Task.WaitAsync(deadline.Token);
+            releaseRecognition.TrySetResult();
+            // Recognition may finish between frames. Keep the turn open until the browser actually sees it.
+            while (!previewSent.Task.IsCompleted)
+            {
+                deadline.Token.ThrowIfCancellationRequested();
+                peer.Voice(20);
+                await Task.WhenAny(previewSent.Task, Task.Delay(20, deadline.Token));
+            }
+            Assert.Single(Events("session.input_transcript.preview"));
             Assert.Empty(Events("session.input_transcript.committed"));
             Assert.Empty(log.Of("session.input_transcript.preview"));
             Assert.Empty(log.Of("session.delegation.created"));
 
             calls.SttDefaultText = "Good morning, Nova.";
             peer.Silence(500);
-            var delegated = await log.WaitForType("session.delegation.created");
+            var delegated = await log.WaitAsync(e => e.Type == "session.delegation.created", deadline.Token);
             var preview = Assert.Single(Events("session.input_transcript.preview"));
             var final = Assert.Single(Events("session.input_transcript.committed"));
             Assert.Equal(delegated.UtteranceId, preview.GetProperty("utterance_id").GetString());
@@ -616,7 +653,11 @@ public sealed class VoicePipelineProviderTests
             Assert.Single(log.Of("session.input_transcript.delta"));
             Assert.Single(log.Of("session.delegation.created"));
         }
-        finally { await provider.CloseVoiceSessionAsync(id, default); }
+        finally
+        {
+            releaseRecognition.TrySetResult();
+            await provider.CloseVoiceSessionAsync(id, default);
+        }
     }
 
     // ---- barge-in and half-duplex ----
