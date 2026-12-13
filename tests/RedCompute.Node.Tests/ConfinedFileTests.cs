@@ -54,6 +54,7 @@ public sealed class ConfinedFileTests : IDisposable
     }
 
     private string Data => Path.Combine(_top, "data");
+    private string LinkedData => Path.Combine(_top, "linked-data");
     private string Assets => Path.Combine(Data, "assets");
     private string PairingRoot => Path.Combine(Assets, NodeId);
     private string Files => Path.Combine(PairingRoot, "files");
@@ -66,9 +67,9 @@ public sealed class ConfinedFileTests : IDisposable
 
     private ConfinedFile Open(Walk walk, string? trustedBase = null) => ConfinedFile.Open(trustedBase ?? Data, Below, AssetId, walk);
 
-    private void AssertRefused(Walk walk, string code = AssetErrors.UnsafePath)
+    private void AssertRefused(Walk walk, string code = AssetErrors.UnsafePath, string? trustedBase = null)
     {
-        var refused = Assert.Throws<AssetRefusedException>(() => Open(walk).Dispose());
+        var refused = Assert.Throws<AssetRefusedException>(() => Open(walk, trustedBase).Dispose());
         Assert.Equal(code, refused.Code);
     }
 
@@ -78,20 +79,21 @@ public sealed class ConfinedFileTests : IDisposable
         Assert.Equal(_bytes, file.ReadAll(_bytes.Length));
     }
 
-    /// <summary>Moves <paramref name="folder"/> aside, links its name to an identical copy, runs the check, then puts it back.</summary>
-    private void WithLinkedCopy(string folder, string copy, Action check)
+    // Build the linked tree separately. Renaming the populated source immediately after
+    // copying it can fail on Windows before the confinement check even starts.
+    private void WithLinkedCopy(string folder, string copy, Action<string> check)
     {
+        var link = Path.Combine(LinkedData, Path.GetRelativePath(Data, folder));
+        Directory.CreateDirectory(Path.GetDirectoryName(link)!);
         AssetStoreTests.CopyTree(folder, copy);
-        Directory.Move(folder, folder + ".aside");
-        AssetStoreTests.LinkFolder(folder, copy);
+        AssetStoreTests.LinkFolder(link, copy);
         try
         {
-            check();
+            check(LinkedData);
         }
         finally
         {
-            Directory.Delete(folder); // the link, never its target
-            Directory.Move(folder + ".aside", folder);
+            Directory.Delete(link); // the link, never its target
         }
     }
 
@@ -119,26 +121,26 @@ public sealed class ConfinedFileTests : IDisposable
     [InlineData(false)]
     [InlineData(true)]
     public void A_link_at_the_pairing_root_is_refused(bool componentWalk) =>
-        WithLinkedCopy(PairingRoot, Path.Combine(Outside, "root-copy"), () => AssertRefused(Way(componentWalk)));
+        WithLinkedCopy(PairingRoot, Path.Combine(Outside, "root-copy"), root => AssertRefused(Way(componentWalk), trustedBase: root));
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void A_link_at_the_assets_folder_is_refused(bool componentWalk) =>
-        WithLinkedCopy(Assets, Path.Combine(Outside, "assets-copy"), () => AssertRefused(Way(componentWalk)));
+        WithLinkedCopy(Assets, Path.Combine(Outside, "assets-copy"), root => AssertRefused(Way(componentWalk), trustedBase: root));
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void A_link_at_the_files_folder_is_refused(bool componentWalk) =>
-        WithLinkedCopy(Files, Path.Combine(Outside, "files-copy"), () => AssertRefused(Way(componentWalk)));
+        WithLinkedCopy(Files, Path.Combine(Outside, "files-copy"), root => AssertRefused(Way(componentWalk), trustedBase: root));
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void A_link_to_a_copy_inside_the_data_folder_is_refused_too(bool componentWalk) =>
         // Not an escape at all: any link below the base is refused, wherever it points.
-        WithLinkedCopy(PairingRoot, Path.Combine(Data, "elsewhere"), () => AssertRefused(Way(componentWalk)));
+        WithLinkedCopy(PairingRoot, Path.Combine(LinkedData, "elsewhere"), root => AssertRefused(Way(componentWalk), trustedBase: root));
 
     [Theory]
     [InlineData(false)]
@@ -255,8 +257,8 @@ public sealed class ConfinedFileTests : IDisposable
     public void A_folder_behind_a_link_is_refused(string where)
     {
         var folder = where switch { "assets" => Assets, "root" => PairingRoot, _ => Files };
-        WithLinkedCopy(folder, Path.Combine(Outside, where + "-copy"), () =>
-            Assert.Equal(AssetErrors.UnsafePath, Assert.Throws<AssetRefusedException>(() => Folder().Dispose()).Code));
+        WithLinkedCopy(folder, Path.Combine(Outside, where + "-copy"), root =>
+            Assert.Equal(AssetErrors.UnsafePath, Assert.Throws<AssetRefusedException>(() => ConfinedFolder.Open(root, Below).Dispose()).Code));
     }
 
     [Fact]
