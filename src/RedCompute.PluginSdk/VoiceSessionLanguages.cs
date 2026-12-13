@@ -6,6 +6,9 @@ public static class VoiceSessionLanguages
     {
         "en" => "English",
         "fr" => "French",
+        "de" => "German",
+        "es" => "Spanish",
+        "it" => "Italian",
         "zh" => "Chinese",
         "ja" => "Japanese",
         "ko" => "Korean",

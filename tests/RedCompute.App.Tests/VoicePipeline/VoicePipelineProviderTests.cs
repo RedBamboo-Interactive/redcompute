@@ -34,14 +34,18 @@ public sealed class VoicePipelineProviderTests
 
     // ---- events ----
 
-    [Fact(Timeout = 30_000)]
-    public async Task Call_languages_send_auto_to_transcription_and_English_to_synthesis()
+    [Theory(Timeout = 30_000)]
+    [InlineData("auto", "en", "English")]
+    [InlineData("de", "de", "German")]
+    [InlineData("es", "es", "Spanish")]
+    [InlineData("it", "it", "Italian")]
+    public async Task Call_languages_reach_transcription_and_synthesis(string listening, string reply, string language)
     {
         var calls = new FakeCalls(); var peer = new FakePeer(); var log = new EventLog();
         var provider = NewProvider(Config(null), _ => { }, calls, _ => peer);
         await provider.StartAsync();
         var created = await provider.CreateVoiceSessionAsync(
-            Request() with { ListeningLanguage = "auto", ReplyLanguage = "en" }, log.Sink, CancellationToken.None);
+            Request() with { ListeningLanguage = listening, ReplyLanguage = reply }, log.Sink, CancellationToken.None);
         try
         {
             await log.WaitForType("session.started");
@@ -50,8 +54,8 @@ public sealed class VoicePipelineProviderTests
             await provider.SendDelegationUpdateAsync(created.ProviderSessionId, delegation.DelegationId!,
                 Update("english", "commentary", "I heard you."), default);
             await log.WaitForType("session.output_transcript.delta");
-            Assert.Equal("auto", Assert.Single(calls.SttCalls).Parameters["language"]);
-            Assert.Equal("English", calls.TtsCalls.Single(call => Equals(call.Parameters["text"], "I heard you.")).Parameters["language"]);
+            Assert.Equal(listening, Assert.Single(calls.SttCalls).Parameters["language"]);
+            Assert.Equal(language, calls.TtsCalls.Single(call => Equals(call.Parameters["text"], "I heard you.")).Parameters["language"]);
         }
         finally { await provider.CloseVoiceSessionAsync(created.ProviderSessionId, default); }
     }
