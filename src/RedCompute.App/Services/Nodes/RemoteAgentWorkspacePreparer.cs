@@ -9,7 +9,7 @@ namespace RedCompute.App.Services.Nodes;
 
 /// <summary>The managed runtime asks the same-user Leaf Node for its authorized WinFsp mount.</summary>
 internal sealed class RemoteAgentWorkspacePreparer(
-    Func<WorkspaceMountControlRequest, CancellationToken, Task<WorkspaceMountControlReply?>> exchange)
+    Func<WorkspaceMountControlRequest, CancellationToken, Task<WorkspaceMountControlReply?>> exchange) : IRemoteSessionWorkspacePreparer
 {
     internal RemoteAgentWorkspacePreparer(string pipeName)
         : this((request, ct) => ExchangeWithNodeAsync(pipeName, request, ct))

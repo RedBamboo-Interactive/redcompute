@@ -7,6 +7,7 @@ using RedCompute.App.Services;
 using RedCompute.App.Services.Nodes;
 using RedCompute.Core.Configuration;
 using RedCompute.NodeLink;
+using RedCompute.NodeLink.Workspaces;
 using Xunit;
 
 namespace RedCompute.App.Tests;
@@ -178,6 +179,34 @@ public sealed class ControllerRemoteSessionsTests : IDisposable
         await store.MarkDeliveredAsync([claimed], first.MessageUid);
         Assert.False(await store.HasUnsettledControllerRemoteDispatchAsync(scope.LogicalSessionId, default));
         Assert.Equal(next.Id, (await store.GetHeadAsync(scope.LogicalSessionId))!.Id);
+    }
+
+    [Fact]
+    public async Task Workspace_authority_requires_the_exact_reserved_or_active_binding()
+    {
+        var store = Queue();
+        var agent = Guid.NewGuid();
+        var reference = $"workspace:{agent:D}";
+        var placement = Placement with { Workspace = reference, LaunchTarget = new(new(agent), null) };
+        var preview = Preview with { Workspace = reference };
+        var scope = new SessionRuntimeScope(placement.NodeId, placement.RuntimeId, "remote-workspace", 0, "owner", reference);
+        var binding = new WorkspaceMountBinding(scope, agent);
+        Assert.Null(await store.ReadRemoteWorkspaceBindingAsync(binding, scope.NodeId, default));
+
+        await store.ReserveControllerRemoteStartAsync(scope, placement, preview, default);
+        Assert.Equal(binding, await store.ReadRemoteWorkspaceBindingAsync(binding, scope.NodeId, default));
+        Assert.Null(await store.ReadRemoteWorkspaceBindingAsync(binding, "wrong-peer", default));
+        Assert.Null(await store.ReadRemoteWorkspaceBindingAsync(binding with { Scope = scope with { Generation = 1 } }, scope.NodeId, default));
+        Assert.Null(await store.ReadRemoteWorkspaceBindingAsync(binding with { Scope = scope with { OwnerId = "other-owner" } }, scope.NodeId, default));
+        Assert.Null(await store.ReadRemoteWorkspaceBindingAsync(binding with { Scope = scope with { RuntimeId = "other-runtime" } }, scope.NodeId, default));
+        var other = Guid.NewGuid();
+        var otherBinding = new WorkspaceMountBinding(scope with { AccessScope = $"workspace:{other:D}" }, other);
+        Assert.Null(await store.ReadRemoteWorkspaceBindingAsync(otherBinding, scope.NodeId, default));
+
+        await store.CommitControllerRemoteStartAsync(new(scope, placement, preview, Thread), default);
+        var reopened = Queue();
+        Assert.Equal(binding, await reopened.ReadRemoteWorkspaceBindingAsync(binding, scope.NodeId, default));
+        Assert.Null(await reopened.ReadRemoteWorkspaceBindingAsync(otherBinding, scope.NodeId, default));
     }
 
     private SessionInputQueueStore Queue()

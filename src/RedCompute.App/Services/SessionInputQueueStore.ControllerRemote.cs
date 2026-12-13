@@ -3,6 +3,7 @@ using RedCompute.App.Services.Nodes;
 using RedCompute.App.Services.SessionBindings;
 using RedCompute.Core.Sessions;
 using RedCompute.NodeLink;
+using RedCompute.NodeLink.Workspaces;
 
 namespace RedCompute.App.Services;
 
@@ -120,6 +121,37 @@ public sealed partial class SessionInputQueueStore
         Add(update, "$now", now.ToString("O"));
         Add(update, "$next", now.AddSeconds(30).ToString("O"));
         await update.ExecuteNonQueryAsync(ct);
+    }
+
+    internal async Task<WorkspaceMountBinding?> ReadRemoteWorkspaceBindingAsync(WorkspaceMountBinding requested,
+        string authenticatedNodeId, CancellationToken ct)
+    {
+        if (!requested.Matches(authenticatedNodeId)) return null;
+
+        var scope = requested.Scope;
+        await using var connection = Open();
+        await using var transaction = connection.BeginTransaction(deferred: true);
+        var snapshot = await ReadBindingSnapshotAsync(connection, transaction, scope.LogicalSessionId, ct);
+        if (snapshot is not null)
+        {
+            return snapshot.Active.Generation == scope.Generation && snapshot.Active.Native.Remote is { } active
+                ? MatchWorkspaceBinding(active.Scope, active.Placement) : null;
+        }
+
+        // A signed start prepares the mount after reserving generation zero and before committing the active thread.
+        if (scope.Generation != 0) return null;
+        await using var read = connection.CreateCommand();
+        read.Transaction = transaction;
+        read.CommandText = "SELECT RequestJson FROM ControllerRemoteSessionStarts WHERE SessionId=$id";
+        Add(read, "$id", scope.LogicalSessionId);
+        var raw = await read.ExecuteScalarAsync(ct) as string;
+        return raw is not null && JsonSerializer.Deserialize<ControllerRemoteStart>(raw, JsonOptions) is { } pending
+            ? MatchWorkspaceBinding(pending.Scope, pending.Placement) : null;
+
+        WorkspaceMountBinding? MatchWorkspaceBinding(SessionRuntimeScope saved, RemoteSessionPlacement placement)
+            => saved == scope && placement.NodeId == saved.NodeId && placement.RuntimeId == saved.RuntimeId
+                && placement.LaunchTarget is { Repository: null, Workspace: { } workspace } && workspace.AgentId == requested.AgentId
+                    ? new(saved, workspace.AgentId) : null;
     }
 
     private const string ControllerRemoteLease = "remote-session-runtime";
