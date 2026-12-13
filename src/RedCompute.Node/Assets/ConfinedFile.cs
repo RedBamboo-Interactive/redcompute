@@ -279,6 +279,18 @@ public sealed class ConfinedFile : IDisposable
         }
     }
 
+    internal readonly record struct WindowsFileRevision(uint Volume, ulong FileId, ulong Created, ulong Written, ulong Bytes);
+
+    internal static WindowsFileRevision? WindowsRevision(SafeFileHandle handle)
+    {
+        if (!GetFileInformationByHandle(handle, out var info) || info.Links != 1
+            || (info.IndexHigh == 0 && info.IndexLow == 0)) return null;
+        return new(info.VolumeSerial, Join(info.IndexHigh, info.IndexLow), Join(info.CreationHigh, info.CreationLow),
+            Join(info.WriteHigh, info.WriteLow), Join(info.SizeHigh, info.SizeLow));
+
+        static ulong Join(uint high, uint low) => (ulong)high << 32 | low;
+    }
+
     private static HandleInformation Information(SafeFileHandle handle, string what)
     {
         if (!GetFileInformationByHandle(handle, out var info))

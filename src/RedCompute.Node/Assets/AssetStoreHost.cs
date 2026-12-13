@@ -414,7 +414,7 @@ public sealed class AssetStoreHost
                 throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The grant's size or SHA-256 is not the stored one's.");
             ct.ThrowIfCancellationRequested();
 
-            file = Host._store.OpenConfined(NodeId, Open.AssetId);
+            file = Host._store.OpenConfined(NodeId, Open.AssetId, state);
             if (file.Length != stored.Size)
                 throw new AssetRefusedException(AssetErrors.IntegrityMismatch, $"The file has {file.Length} bytes, the store {stored.Size}.");
             if (file.ComputeSha256(ct) != stored.Sha256)
@@ -549,7 +549,7 @@ public sealed class AssetStoreHost
                 throw new AssetRefusedException(AssetErrors.IntegrityMismatch, "The kept block list does not hash to the stored root.");
             ct.ThrowIfCancellationRequested();
 
-            file = Host._store.OpenConfined(NodeId, Open.AssetId);
+            file = Host._store.OpenConfined(NodeId, Open.AssetId, state);
             if (file.Length != stored.Size)
                 throw new AssetRefusedException(AssetErrors.IntegrityMismatch, $"The file has {file.Length} bytes, the store {stored.Size}.");
             return (stored, list);

@@ -78,6 +78,37 @@ public sealed class AssetStoreAdoptionTests : IDisposable
         Assert.False(store.Load(NodeId).Enabled);
     }
 
+    [Fact]
+    public async Task Adopted_index_observes_another_processes_same_size_and_mtime_replacement()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var paths = Paths();
+        var store = new AssetStore(paths);
+        var originals = _root.CreateSubdirectory("existing-assets").FullName;
+        byte[] sample = [1, 3, 6, 10];
+        File.WriteAllBytes(Path.Combine(originals, "fixture.bin"), sample);
+        var (manifest, digest) = Manifest("fixture.bin", sample);
+        await store.AdoptAsync(NodeId, InstallationId, originals, manifest, digest, null, default);
+        var first = store.Load(NodeId);
+        Assert.Same(first, store.Load(NodeId));
+        Assert.True(first.Enabled);
+        var path = store.StateFile(NodeId);
+        var stamp = File.GetLastWriteTimeUtc(path);
+        var contents = File.ReadAllText(path);
+        var replacement = contents.Replace(""" "enabled": true""", """ "enabled":false""", StringComparison.Ordinal);
+        Assert.NotEqual(contents, replacement);
+        Assert.Equal(contents.Length, replacement.Length);
+        var temporary = path + ".external";
+        File.WriteAllText(temporary, replacement);
+        File.SetCreationTimeUtc(temporary, File.GetCreationTimeUtc(path));
+        File.SetLastWriteTimeUtc(temporary, stamp);
+        File.Move(temporary, path, overwrite: true);
+
+        Assert.False(store.Load(NodeId).Enabled);
+        Assert.True(new AssetStore(paths).Enable(NodeId, null).Enabled);
+        Assert.True(store.Load(NodeId).Enabled);
+    }
+
     private NodePaths Paths() => NodePaths.Resolve(name => name == NodePaths.HomeVariable ? Path.Combine(_root.FullName, "private") : null,
         _ => _root.FullName, OperatingSystem.IsWindows());
 

@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.Json;
@@ -29,7 +30,7 @@ public sealed record AssetStoreState
     public DateTimeOffset? ChangedAt { get; init; }
     public string? AdoptedFiles { get; init; }
     public string? AdoptionManifestSha256 { get; init; }
-    public Dictionary<string, StoredAsset> Assets { get; init; } = new(StringComparer.Ordinal);
+    public IReadOnlyDictionary<string, StoredAsset> Assets { get; init; } = new Dictionary<string, StoredAsset>(StringComparer.Ordinal);
 
     [JsonIgnore]
     public long UsedBytes => Assets.Values.Sum(asset => asset.Size);
@@ -65,6 +66,8 @@ public sealed partial class AssetStore(NodePaths paths, TimeProvider? time = nul
     };
 
     private readonly TimeProvider _time = time ?? TimeProvider.System;
+    private readonly object _indexGate = new();
+    private (ConfinedFile.WindowsFileRevision Revision, AssetStoreState State)? _adoptedIndex;
 
     public string Root(string nodeId) => paths.AssetRoot(CheckedNodeId(nodeId));
     public string FilesFolder(string nodeId) => Load(nodeId).AdoptedFiles ?? PrivateFilesFolder(nodeId);
@@ -160,15 +163,45 @@ public sealed partial class AssetStore(NodePaths paths, TimeProvider? time = nul
     public AssetStoreState Load(string nodeId)
     {
         var file = StateFile(nodeId);
-        if (!File.Exists(file)) return new AssetStoreState { NodeId = nodeId };
-        var text = TransientFileLocks.Retry(() => File.ReadAllText(file), TransientFileLocks.SmallFile);
-        var state = JsonSerializer.Deserialize<AssetStoreState>(text, Json)
+        lock (_indexGate)
+        {
+            if (!File.Exists(file))
+            {
+                _adoptedIndex = null;
+                return new AssetStoreState { NodeId = nodeId };
+            }
+
+            return TransientFileLocks.Retry(() =>
+            {
+                ConfinedFile.WindowsFileRevision? revision;
+                byte[] bytes;
+                using (var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    // The CLI and agent replace this file atomically. Check the exact opened NTFS object on each
+                    // request, so a same-length replacement with an unchanged mtime cannot reuse stale permission.
+                    revision = OperatingSystem.IsWindows() ? ConfinedFile.WindowsRevision(stream.SafeFileHandle) : null;
+                    if (revision is { } current && _adoptedIndex is { } cached && cached.Revision == current && cached.State.NodeId == nodeId)
+                        return cached.State;
+
+                    bytes = new byte[checked((int)stream.Length)];
+                    stream.ReadExactly(bytes);
+                }
+
+                _adoptedIndex = null;
+                var state = JsonSerializer.Deserialize<AssetStoreState>(bytes, Json)
                     ?? throw new InvalidDataException($"{file} is empty.");
-        if (state is not ({ Version: 2, AdoptedFiles: null, AdoptionManifestSha256: null }
-                or { Version: AdoptedStateVersion, AdoptedFiles: not null, AdoptionManifestSha256: not null }))
-            throw new InvalidDataException($"{file} has an unsupported asset store format.");
-        if (state.NodeId != nodeId) throw new InvalidDataException($"{file} belongs to {state.NodeId}.");
-        return state with { Assets = new Dictionary<string, StoredAsset>(state.Assets ?? [], StringComparer.Ordinal) };
+                if (state is not ({ Version: 2, AdoptedFiles: null, AdoptionManifestSha256: null }
+                        or { Version: AdoptedStateVersion, AdoptedFiles: not null, AdoptionManifestSha256: not null }))
+                    throw new InvalidDataException($"{file} has an unsupported asset store format.");
+                if (state.NodeId != nodeId) throw new InvalidDataException($"{file} belongs to {state.NodeId}.");
+
+                var entries = state.Assets as Dictionary<string, StoredAsset>
+                    ?? new Dictionary<string, StoredAsset>(state.Assets ?? new Dictionary<string, StoredAsset>(), StringComparer.Ordinal);
+                state = state with { Assets = new ReadOnlyDictionary<string, StoredAsset>(entries) };
+                if (state.Version == AdoptedStateVersion && revision is { } stamp) _adoptedIndex = (stamp, state);
+                return state;
+            }, TransientFileLocks.SmallFile);
+        }
     }
 
     /// <summary>True only while the owner allowed this Leaf's files here; any doubt (unreadable state) is false.</summary>
@@ -367,7 +400,17 @@ public sealed partial class AssetStore(NodePaths paths, TimeProvider? time = nul
     private void Save(AssetStoreState state)
     {
         EnsurePrivateRoot(state.NodeId);
-        DurableFile.WriteAllText(StateFile(state.NodeId), JsonSerializer.Serialize(state, Json), UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        var path = StateFile(state.NodeId);
+        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
+        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        try
+        {
+            using (var stream = new FileStream(temporary, options))
+                JsonSerializer.Serialize(stream, state, Json);
+            DurableFile.Commit(temporary, path);
+        }
+        finally { File.Delete(temporary); }
     }
 
     /// <summary>Free and total bytes of the volume that holds the pairing's root (the longest mount point containing it).</summary>
