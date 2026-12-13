@@ -271,7 +271,7 @@ public sealed record NodeAssetRangeDescriptor(string AssetId, string NodeId, lon
 /// of the asset's bytes. Mapped on the app, outside the endpoint registry: never in <c>/discover</c> or OpenAPI. The
 /// kernel's public <c>/compute</c> proxy blocks <c>/compute/nodes/internal</c> and below.
 /// </summary>
-public sealed class NodeAssetStoreRoutes
+public sealed partial class NodeAssetStoreRoutes
 {
     public const string StorageRoute = "/nodes/internal/asset-storage";
     public const string NodesRoute = "/nodes/internal/asset-storage/nodes";
@@ -378,6 +378,7 @@ public sealed class NodeAssetStoreRoutes
         app.MapPost(WriteRoute, routes.HandleWriteAsync).ExcludeFromDescription();
         app.MapPost(DeleteRoute, routes.HandleDeleteAsync).ExcludeFromDescription();
         app.MapPost(RangeRoute, routes.HandleRangeAsync).ExcludeFromDescription();
+        app.MapGet(SnapshotRoute, routes.HandleAssetSnapshotAsync).ExcludeFromDescription();
     }
 
     // ================================================================= the switch and the machines
@@ -495,6 +496,7 @@ public sealed class NodeAssetStoreRoutes
                     linkEncrypted = session is { PeerStaticKey: not null, ControllerKeyId: not null } && _registry.LinkSecurity(node.Id).E2eRequired,
                     assetStore = session?.HasFeature(LinkFeatures.AssetStoreV1) == true,
                     assetRange = session?.HasFeature(LinkFeatures.AssetStoreRangeV1) == true,
+                    snapshotLinkId = session?.HasFeature(AssetSnapshotLink.Feature) == true ? session.LinkSessionId : null,
                     // Files over 64 MiB (M5): only with the store and range negotiated as well.
                     assetLarge = session is not null && session.HasFeature(LinkFeatures.AssetStoreV1)
                                  && session.HasFeature(LinkFeatures.AssetStoreRangeV1) && session.HasFeature(LinkFeatures.AssetStoreLargeV1),

@@ -89,9 +89,21 @@ public sealed class NodeAssetStoreRouteTests : NodeAssetRouteRig
             ("/nodes/internal/asset-storage", "GET"), ("/nodes/internal/asset-storage", "PUT"), ("/nodes/internal/asset-storage/nodes", "GET"),
             ("/nodes/internal/asset-read", "POST"), ("/nodes/internal/asset-write", "POST"), ("/nodes/internal/asset-delete", "POST"),
             ("/nodes/internal/asset-range", "POST"),
+            (NodeAssetStoreRoutes.SnapshotRoute, "GET"),
         };
         Assert.Equal(expected.Order(), endpoints.Select(e => (e.RoutePattern.RawText!, Assert.Single(e.Metadata.GetMetadata<IHttpMethodMetadata>()!.HttpMethods))).Order());
         Assert.All(endpoints, e => Assert.NotNull(e.Metadata.GetMetadata<IExcludeFromDescriptionMetadata>()));
+    }
+
+    [Fact]
+    public async Task An_older_paired_node_without_the_snapshot_feature_cannot_open_the_snapshot_relay()
+    {
+        await LinkAsync();
+        var answer = await SendAsync(Routes(), NodeAssetStoreRoutes.SnapshotRoute, "GET");
+
+        Assert.Equal(409, answer.Status);
+        Assert.Equal("feature_not_negotiated", answer.Error);
+        AssertNoAssetBytes(answer);
     }
 
     // ================================================================= who may ask
@@ -105,7 +117,7 @@ public sealed class NodeAssetStoreRouteTests : NodeAssetRouteRig
                      "node ingress identity", "redleaf subject from another client", "kernel with X-Forwarded-For", "kernel with Forwarded",
                      "kernel through a proxy header", "kernel from a remote peer",
                  })
-            foreach (var route in new[] { "GET storage", "PUT storage", "GET nodes", "POST read", "POST write", "POST delete", "POST range" })
+            foreach (var route in new[] { "GET storage", "PUT storage", "GET nodes", "POST read", "POST write", "POST delete", "POST range", "GET snapshot" })
                 data.Add(caller, route);
         return data;
     }
@@ -141,6 +153,7 @@ public sealed class NodeAssetStoreRouteTests : NodeAssetRouteRig
             "GET storage" => (NodeAssetStoreRoutes.StorageRoute, "GET", Array.Empty<byte>(), (string?)null),
             "PUT storage" => (NodeAssetStoreRoutes.StorageRoute, "PUT", Encoding.UTF8.GetBytes("""{"enabled":false}"""), null),
             "GET nodes" => (NodeAssetStoreRoutes.NodesRoute, "GET", [], null),
+            "GET snapshot" => (NodeAssetStoreRoutes.SnapshotRoute, "GET", [], null),
             "POST read" => (NodeAssetStoreRoutes.ReadRoute, "POST", Encoding.UTF8.GetBytes(Descriptor()), null),
             "POST write" => (NodeAssetStoreRoutes.WriteRoute, "POST", Body(other), Query(other, generation: 2)),
             "POST delete" => (NodeAssetStoreRoutes.DeleteRoute, "POST", Encoding.UTF8.GetBytes(DeleteBody(1)), null),

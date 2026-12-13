@@ -210,6 +210,7 @@ public abstract class NodeAssetRouteRig : IAsyncLifetime
             .Single(e => e.RoutePattern.RawText == route && e.Metadata.GetMetadata<IHttpMethodMetadata>()!.HttpMethods.Contains(method));
         var context = new DefaultHttpContext { RequestServices = app.Services, User = user ?? RedLeafService(_jwt) };
         context.Request.Method = method;
+        if (route == NodeAssetStoreRoutes.SnapshotRoute) context.Request.RouteValues["nodeId"] = _node;
         context.Connection.RemoteIpAddress = peer ?? IPAddress.Loopback;
         if (header is { } h) context.Request.Headers[h.Name] = h.Value;
         if (abort is not null) context.RequestAborted = abort.Token;

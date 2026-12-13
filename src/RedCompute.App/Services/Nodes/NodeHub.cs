@@ -153,7 +153,7 @@ public sealed partial class NodeHub : IAsyncDisposable
             HandlerFactory = nodeId => new HubLinkHandler(this, nodeId),
             Features = Features,
             CurrentFeatures = () => _options.AssetStore?.Invoke() == true
-                ? [.. Features, LinkFeatures.AssetStoreV1, LinkFeatures.AssetStoreRangeV1, LinkFeatures.AssetStoreLargeV1]
+                ? [.. Features, LinkFeatures.AssetStoreV1, LinkFeatures.AssetStoreRangeV1, LinkFeatures.AssetStoreLargeV1, AssetSnapshotLink.Feature]
                 : Features,
             AgentPolicy = _options.AgentPolicy,
             Link = _options.Link,
