@@ -342,12 +342,28 @@ internal sealed class ProbeHarness : IDisposable
 
     private IEnumerable<ProbeLaunch> NewLaunches()
     {
+        const int sharingViolation = unchecked((int)0x80070020);
+        const int lockViolation = unchecked((int)0x80070021);
         var captures = Path.Combine(CliDirectory, "captures");
         if (!System.IO.Directory.Exists(captures)) yield break;
         foreach (var file in System.IO.Directory.EnumerateFiles(captures, "*.json").OrderBy(File.GetCreationTimeUtc))
         {
-            if (!_seen.Add(file)) continue;
-            var node = JsonNode.Parse(File.ReadAllText(file))!.AsObject();
+            if (_seen.Contains(file)) continue;
+            string capture;
+            try
+            {
+                // The probe publishes by rename. Windows may still hold the rename handle when the name first appears.
+                using var stream = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+                using var reader = new StreamReader(stream);
+                capture = reader.ReadToEnd();
+            }
+            catch (IOException ex) when (OperatingSystem.IsWindows()
+                && ex.HResult is sharingViolation or lockViolation)
+            {
+                // Leave the capture pending for RunAsync's next poll and existing deadline.
+                break;
+            }
+            var node = JsonNode.Parse(capture)!.AsObject();
             var env = node["environment"]!.AsObject()
                 .ToDictionary(pair => pair.Key, pair => pair.Value?.GetValue<string>());
             var launch = new ProbeLaunch(
@@ -358,6 +374,7 @@ internal sealed class ProbeHarness : IDisposable
                 node["cwd"]!.GetValue<string>(),
                 env);
             _launches.Add(launch);
+            _seen.Add(file);
             yield return launch;
         }
     }
