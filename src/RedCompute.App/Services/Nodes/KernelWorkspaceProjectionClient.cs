@@ -7,7 +7,7 @@ using RedCompute.NodeLink.Workspaces;
 
 namespace RedCompute.App.Services.Nodes;
 
-/// <summary>Forwards bounded workspace reads from a paired peer to the authoritative kernel.</summary>
+/// <summary>Forwards scoped workspace operations from a paired peer to the authoritative kernel.</summary>
 internal sealed class KernelWorkspaceProjectionClient(SessionInputQueueStore queue, HttpClient kernel) : IDisposable
 {
     private const int MaximumProbeBytes = 4096;
@@ -31,40 +31,48 @@ internal sealed class KernelWorkspaceProjectionClient(SessionInputQueueStore que
     {
         if (!request.IsValid(authenticatedNodeId))
             return WorkspaceProjectionReply.Error(422, "workspace_request_invalid");
-        if (request.Operation is WorkspaceProjectionOperation.Commit or WorkspaceProjectionOperation.Receipt || !bytes.IsEmpty)
-            return WorkspaceProjectionReply.Error(403, "workspace_read_only");
+        var mutation = request.Operation is WorkspaceProjectionOperation.Commit or WorkspaceProjectionOperation.Receipt;
+        if (bytes.Length != (request.Operation == WorkspaceProjectionOperation.Commit ? request.Length : 0))
+            return WorkspaceProjectionReply.Error(422, "workspace_request_invalid");
 
-        if (await queue.ReadRemoteWorkspaceBindingAsync(request.Binding, authenticatedNodeId, ct) is not { } binding)
+        // Generation zero can prepare its mount before start. Save authority begins with the active binding.
+        if (await queue.ReadRemoteWorkspaceBindingAsync(request.Binding, authenticatedNodeId, ct,
+                allowPendingStart: !mutation) is not { } binding)
             return WorkspaceProjectionReply.Error(403, "workspace_binding_refused");
 
-        var scope = new
-        {
-            binding.Scope.NodeId,
-            binding.Scope.RuntimeId,
-            SessionId = binding.Scope.LogicalSessionId,
-            binding.Scope.Generation,
-            binding.Scope.OwnerId,
-            binding.AgentId,
-        };
+        var scope = new KernelScope(binding.Scope.NodeId, binding.Scope.RuntimeId, binding.Scope.LogicalSessionId,
+            binding.Scope.Generation, binding.Scope.OwnerId, binding.AgentId);
         var probe = request.Operation == WorkspaceProjectionOperation.Probe;
-        using var message = probe
-            ? new HttpRequestMessage(HttpMethod.Post, "api/compute/workspaces/probe") { Content = JsonContent.Create(scope) }
-            : new HttpRequestMessage(HttpMethod.Post, "api/compute/workspaces/read")
+        using var message = request.Operation switch
+        {
+            WorkspaceProjectionOperation.Probe => Post("probe", scope),
+            WorkspaceProjectionOperation.Commit => Post("commit", new
             {
-                Content = JsonContent.Create(new
-                {
-                    Scope = scope,
-                    request.WorkspaceId,
-                    Operation = request.Operation.ToString().ToLowerInvariant(),
-                    request.Path,
-                    request.Offset,
-                    request.Length,
-                }),
-            };
+                Scope = scope,
+                request.WorkspaceId,
+                request.OperationId,
+                request.PageId,
+                request.BaseRevision,
+                request.Path,
+                Content = bytes.ToArray(),
+            }),
+            WorkspaceProjectionOperation.Receipt => Post("receipt", new { Scope = scope, request.WorkspaceId, request.OperationId }),
+            _ => Post("read", new
+            {
+                Scope = scope,
+                request.WorkspaceId,
+                Operation = request.Operation.ToString().ToLowerInvariant(),
+                request.Path,
+                request.Offset,
+                request.Length,
+            }),
+        };
 
         try
         {
             using var response = await kernel.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (mutation)
+                return await ReadMutationReplyAsync(response, request.WorkspaceId!.Value, ct);
             if (!response.IsSuccessStatusCode)
             {
                 var code = (int)response.StatusCode;
@@ -96,6 +104,38 @@ internal sealed class KernelWorkspaceProjectionClient(SessionInputQueueStore que
         }
     }
 
+    private static HttpRequestMessage Post<T>(string operation, T body)
+        => new(HttpMethod.Post, "api/compute/workspaces/" + operation) { Content = JsonContent.Create(body) };
+
+    private static async Task<WorkspaceProjectionReply> ReadMutationReplyAsync(HttpResponseMessage response,
+        Guid workspaceId, CancellationToken ct)
+    {
+        var body = await ReadBoundedAsync(response.Content, MaximumProbeBytes, ct);
+        if (response.IsSuccessStatusCode)
+        {
+            var receipt = body is null ? null : JsonSerializer.Deserialize<ReceiptReply>(body, Json);
+            return (int)response.StatusCode == 200 && receipt is { Revision: > 0 }
+                ? new(new(200, Revision: receipt.Revision, WorkspaceId: workspaceId), [])
+                : WorkspaceProjectionReply.Error(502, "workspace_response_invalid");
+        }
+
+        var failure = body is null || body.Length == 0 ? null : JsonSerializer.Deserialize<MutationError>(body, Json);
+        var code = (int)response.StatusCode;
+        var failureCode = failure?.Error ?? "";
+        return (code, failureCode) switch
+        {
+            (403, "workspace_read_only") => WorkspaceProjectionReply.Error(403, "workspace_read_only"),
+            (401 or 403, _) => WorkspaceProjectionReply.Error(403, "workspace_binding_refused"),
+            (404, "workspace_entry_unavailable" or "workspace_receipt_unavailable") =>
+                WorkspaceProjectionReply.Error(404, failureCode),
+            (409, "workspace_revision_conflict" or "workspace_operation_conflict") =>
+                WorkspaceProjectionReply.Error(409, failureCode),
+            (413, _) => WorkspaceProjectionReply.Error(413, "workspace_response_too_large"),
+            (422, _) => WorkspaceProjectionReply.Error(422, "workspace_request_invalid"),
+            _ => WorkspaceProjectionReply.Error(503, "workspace_unavailable"),
+        };
+    }
+
     private static async Task<byte[]?> ReadBoundedAsync(HttpContent content, int maximum, CancellationToken ct)
     {
         if (content.Headers.ContentLength > maximum) return null;
@@ -113,5 +153,9 @@ internal sealed class KernelWorkspaceProjectionClient(SessionInputQueueStore que
 
     public void Dispose() => kernel.Dispose();
 
+    private sealed record KernelScope(string NodeId, string RuntimeId, string SessionId, long Generation, string OwnerId,
+        Guid AgentId);
     private sealed record ProbeReply(Guid WorkspaceId);
+    private sealed record ReceiptReply(uint Revision);
+    private sealed record MutationError(string Error);
 }

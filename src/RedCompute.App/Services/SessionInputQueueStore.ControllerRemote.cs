@@ -124,7 +124,7 @@ public sealed partial class SessionInputQueueStore
     }
 
     internal async Task<WorkspaceMountBinding?> ReadRemoteWorkspaceBindingAsync(WorkspaceMountBinding requested,
-        string authenticatedNodeId, CancellationToken ct)
+        string authenticatedNodeId, CancellationToken ct, bool allowPendingStart = true)
     {
         if (!requested.Matches(authenticatedNodeId)) return null;
 
@@ -139,7 +139,7 @@ public sealed partial class SessionInputQueueStore
         }
 
         // A signed start prepares the mount after reserving generation zero and before committing the active thread.
-        if (scope.Generation != 0) return null;
+        if (!allowPendingStart || scope.Generation != 0) return null;
         await using var read = connection.CreateCommand();
         read.Transaction = transaction;
         read.CommandText = "SELECT RequestJson FROM ControllerRemoteSessionStarts WHERE SessionId=$id";

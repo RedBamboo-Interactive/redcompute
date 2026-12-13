@@ -256,14 +256,72 @@ public sealed class ControllerRemoteSessionsTests : IDisposable
         var reply = await projection.ProjectAsync(scope.NodeId, read, default, default);
         Assert.Equal(200, reply.Status.StatusCode);
         Assert.Equal("bytes"u8.ToArray(), reply.Body);
-        var commit = read with
-        {
-            Operation = WorkspaceProjectionOperation.Commit, OperationId = Guid.NewGuid(),
-            PageId = Guid.NewGuid(), BaseRevision = 1,
-        };
-        Assert.Equal("workspace_read_only",
-            (await projection.ProjectAsync(scope.NodeId, commit, "bytes"u8.ToArray(), default)).Status.Error);
         Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task Workspace_mutation_relays_require_an_active_binding_and_preserve_revision_conflicts_and_receipts()
+    {
+        var store = Queue();
+        var agent = Guid.NewGuid();
+        var workspace = Guid.NewGuid();
+        var reference = $"workspace:{agent:D}";
+        var placement = Placement with { Workspace = reference, LaunchTarget = new(new(agent), null) };
+        var preview = Preview with { Workspace = reference };
+        var scope = new SessionRuntimeScope(placement.NodeId, placement.RuntimeId, "remote-workspace-save", 0, "owner", reference);
+        var content = "fixture é"u8.ToArray();
+        var operation = Guid.NewGuid();
+        var page = Guid.NewGuid();
+        var commit = new WorkspaceProjectionRequest(new(scope, agent), WorkspaceProjectionOperation.Commit, "memory/Fixture.md",
+            Length: content.Length, OperationId: operation, PageId: page, BaseRevision: 2, WorkspaceId: workspace);
+        var receipt = new WorkspaceProjectionRequest(commit.Binding, WorkspaceProjectionOperation.Receipt,
+            OperationId: operation, WorkspaceId: workspace);
+        var calls = 0;
+        using var http = new HttpClient(new WorkspaceKernelHandler(async (message, ct) =>
+        {
+            calls++;
+            using var body = JsonDocument.Parse(await message.Content!.ReadAsByteArrayAsync(ct));
+            var root = body.RootElement;
+            var binding = root.GetProperty("scope");
+            Assert.Equal(scope.LogicalSessionId, binding.GetProperty("sessionId").GetString());
+            Assert.Equal(scope.OwnerId, binding.GetProperty("ownerId").GetString());
+            Assert.Equal(scope.Generation, binding.GetProperty("generation").GetInt64());
+            Assert.Equal(agent, binding.GetProperty("agentId").GetGuid());
+            Assert.Equal(workspace, root.GetProperty("workspaceId").GetGuid());
+            Assert.Equal(operation, root.GetProperty("operationId").GetGuid());
+            if (message.RequestUri!.AbsolutePath == "/api/compute/workspaces/commit")
+            {
+                Assert.Equal(content, root.GetProperty("content").GetBytesFromBase64());
+                Assert.Equal(page, root.GetProperty("pageId").GetGuid());
+                Assert.Equal(commit.Path, root.GetProperty("path").GetString());
+                Assert.Equal(2u, root.GetProperty("baseRevision").GetUInt32());
+                if (calls == 1)
+                    return new(HttpStatusCode.Conflict) { Content = new StringContent("""{"error":"workspace_revision_conflict"}""") };
+            }
+            else
+            {
+                Assert.Equal("/api/compute/workspaces/receipt", message.RequestUri.AbsolutePath);
+            }
+            return new(HttpStatusCode.OK) { Content = new StringContent("""{"revision":3}""") };
+        })) { BaseAddress = new Uri("http://127.0.0.1:18804") };
+        using var projection = new KernelWorkspaceProjectionClient(store, http);
+
+        await store.ReserveControllerRemoteStartAsync(scope, placement, preview, default);
+        Assert.Equal("workspace_binding_refused", (await projection.ProjectAsync(scope.NodeId, commit, content, default)).Status.Error);
+        Assert.Equal(0, calls);
+
+        await store.CommitControllerRemoteStartAsync(new(scope, placement, preview, Thread), default);
+        Assert.Equal("workspace_request_invalid", (await projection.ProjectAsync(scope.NodeId, commit, default, default)).Status.Error);
+        Assert.Equal(0, calls);
+        Assert.Equal(WorkspaceProjectionReply.Error(409, "workspace_revision_conflict").Status,
+            (await projection.ProjectAsync(scope.NodeId, commit, content, default)).Status);
+        var saved = await projection.ProjectAsync(scope.NodeId, commit, content, default);
+        var replay = await projection.ProjectAsync(scope.NodeId, receipt, default, default);
+        Assert.Equal(new WorkspaceProjectionStatus(200, Revision: 3, WorkspaceId: workspace), saved.Status);
+        Assert.Equal(saved.Status, replay.Status);
+        Assert.Empty(saved.Body);
+        Assert.Empty(replay.Body);
+        Assert.Equal(3, calls);
     }
 
     private sealed class WorkspaceKernelHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send)
