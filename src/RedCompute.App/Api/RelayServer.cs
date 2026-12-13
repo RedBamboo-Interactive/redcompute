@@ -69,6 +69,7 @@ public class RelayServer
     private readonly ConcurrentDictionary<string, bool> _confidentialSessions = new(StringComparer.OrdinalIgnoreCase);
     private SessionTitleStore? _titles;
     private NodeHub? _nodeHub;
+    private KernelWorkspaceProjectionClient? _workspaceProjection;
     private NodeHistoryRecorder? _nodeHistory;
     private KernelNodeSync? _nodeSync;
     private NodeEvents? _nodeEvents;
@@ -437,7 +438,7 @@ public class RelayServer
         StorageEndpoints.Map(registry);
         HardwareEndpoints.Map(registry, _hardwareMonitor);
         if (_nodes is not null)
-            MapNodes(registry, _nodes, jwt, _app.Services.GetRequiredService<WebSocketBroadcaster>());
+            MapNodes(registry, _nodes, jwt, _app.Services.GetRequiredService<WebSocketBroadcaster>(), inputQueueStore);
         SettingsEndpoints.Map(registry, _configManager, _registry, _providerConfig, _nodes);
 
         SuiteTelemetryEndpoints.Map(registry);
@@ -629,7 +630,9 @@ public class RelayServer
                 var runtime = new RemoteSessionLifecycleRuntime(inputQueueStore, configuration.CurrentPairing,
                     configuration.ResolveAsync, TimeProvider.System, inputQueue.Signal, configuration.ResolveConfigured,
                     localHost, configuration.ListMoveWorkspacesAsync,
-                    new LeafNodeScratch(Path.GetDirectoryName(runtimeConfig.PairingStatePath)!));
+                    new LeafNodeScratch(Path.GetDirectoryName(runtimeConfig.PairingStatePath)!),
+                    OperatingSystem.IsWindows() && runtimeConfig.WorkspaceControlPipe is { } pipe
+                        ? new RemoteAgentWorkspacePreparer(pipe) : null);
                 inputQueue.RemoteRuntimeLookup = runtime.FindLocalSession;
                 _remoteSessionRuntime = await RemoteSessionRuntimeHost.StartAsync(runtime, configuration.IsReady,
                     runtimeConfig.Port, ct);
@@ -653,7 +656,8 @@ public class RelayServer
     /// registry: it is the kernel's internal hop, hidden from <c>/discover</c> and OpenAPI. With no paired
     /// node nothing here changes what node zero does.
     /// </summary>
-    private void MapNodes(EndpointRegistry registry, NodeRegistry nodes, JwtService jwt, WebSocketBroadcaster broadcaster)
+    private void MapNodes(EndpointRegistry registry, NodeRegistry nodes, JwtService jwt, WebSocketBroadcaster broadcaster,
+        SessionInputQueueStore inputQueueStore)
     {
         var sync = _nodeSync = new KernelNodeSync(nodes, new KernelNodeClient(_config.RedLeafUrl, jwt), message => _log(message, null));
         var linkKeys = new NodeLinkKeyStore(ComputeStorage.Current.NodeLinkKey, message => _log(message, null));
@@ -661,11 +665,13 @@ public class RelayServer
         var recorder = _nodeHistory = new NodeHistoryRecorder(history, _hardwareMonitor, message => _log(message, null));
         // S8: the owner's node storage switch as the kernel last set it (off until it does).
         var storage = NodeAssetStorage.Load(ComputeStorage.Current.NodeAssetStorage, message => _log(message, null));
+        var projection = _workspaceProjection = KernelWorkspaceProjectionClient.ForLoopback(_config.RedLeafUrl, jwt, inputQueueStore);
         var hub = _nodeHub = new NodeHub(nodes, message => _log(message, null),
             new NodeHubOptions
             {
                 Resync = sync.RefreshAsync, LinkKeys = linkKeys, RecordHardware = recorder.ObserveRemote,
                 AssetStore = () => storage.Armed,
+                ProjectWorkspace = projection is null ? null : projection.ProjectAsync,
             });
         if (RemoteProviders is not null)
             _nodeProviders = new NodeProviderManager(_registry, nodes, hub.RemoteHost, RemoteProviders, AcceleratorAdmission,
@@ -1036,6 +1042,8 @@ public class RelayServer
             catch (Exception error) { _log($"[NodeHub] Shutdown: {error.Message}", null); }
             _nodeHub = null;
         }
+        _workspaceProjection?.Dispose();
+        _workspaceProjection = null;
         if (_nodeHistory is not null)
         {
             await _nodeHistory.DisposeAsync();

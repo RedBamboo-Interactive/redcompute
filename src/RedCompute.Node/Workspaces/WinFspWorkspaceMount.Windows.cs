@@ -239,7 +239,7 @@ internal sealed class RemoteWorkspaceFileSystem(
     }
 
     private static bool ValidEntry(WorkspaceProjectionEntry entry)
-        => entry.Size >= 0 && entry.Created.Year >= 1601 && entry.Updated.Year >= 1601;
+        => entry.FileId > 0 && entry.Size >= 0 && entry.Created.Year >= 1601 && entry.Updated.Year >= 1601;
 
     private static string Relative(string nativePath) => nativePath.Trim('\\').Replace('\\', '/');
 
@@ -256,6 +256,7 @@ internal sealed class RemoteWorkspaceFileSystem(
             LastWriteTime = updated,
             LastAccessTime = updated,
             ChangeTime = updated,
+            IndexNumber = entry.FileId,
         };
     }
 

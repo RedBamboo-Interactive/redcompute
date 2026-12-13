@@ -84,6 +84,6 @@ public sealed record WorkspaceProjectionReply(WorkspaceProjectionStatus Status, 
 }
 
 public sealed record WorkspaceProjectionEntry(string Name, bool Directory, long Size, DateTimeOffset Created, DateTimeOffset Updated,
-    Guid? PageId = null, uint? Revision = null, bool Writable = false);
+    Guid? PageId = null, uint? Revision = null, bool Writable = false, ulong FileId = 0);
 
 public sealed record WorkspaceProjectionDirectory(WorkspaceProjectionEntry[] Entries, long? NextOffset);

@@ -74,7 +74,7 @@ public sealed class NodeHubOptions
     /// </summary>
     public Func<bool>? AssetStore { get; init; }
 
-    internal Func<WorkspaceProjectionRequest, ReadOnlyMemory<byte>, CancellationToken, Task<WorkspaceProjectionReply>>? ProjectWorkspace { get; init; }
+    internal Func<string, WorkspaceProjectionRequest, ReadOnlyMemory<byte>, CancellationToken, Task<WorkspaceProjectionReply>>? ProjectWorkspace { get; init; }
 
     internal Action<HardwareSnapshot>? RecordHardware { get; init; }
 }
@@ -779,7 +779,7 @@ public sealed partial class NodeHub : IAsyncDisposable
                 return node is { Kind: NodeKind.Remote, Status: NodeStatus.Online, Confirmed: true, E2eRequired: true }
                     && node.OwnerUserId == request.Binding.Scope.OwnerId
                     && node.Link is { Encrypted: true } && node.Link.LinkSessionId == session.LinkSessionId
-                    ? project(request, bytes, ct)
+                    ? project(nodeId, request, bytes, ct)
                     : Task.FromResult(WorkspaceProjectionReply.Error(403, "workspace_binding_refused"));
             });
         }

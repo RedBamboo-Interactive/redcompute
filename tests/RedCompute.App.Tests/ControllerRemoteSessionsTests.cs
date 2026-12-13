@@ -209,6 +209,70 @@ public sealed class ControllerRemoteSessionsTests : IDisposable
         Assert.Null(await reopened.ReadRemoteWorkspaceBindingAsync(otherBinding, scope.NodeId, default));
     }
 
+    [Fact]
+    public async Task Remote_workspace_reads_reach_the_kernel_only_after_exact_binding_authorization()
+    {
+        var store = Queue();
+        var agent = Guid.NewGuid();
+        var workspace = Guid.NewGuid();
+        var reference = $"workspace:{agent:D}";
+        var placement = Placement with { Workspace = reference, LaunchTarget = new(new(agent), null) };
+        var preview = Preview with { Workspace = reference };
+        var scope = new SessionRuntimeScope(placement.NodeId, placement.RuntimeId, "remote-workspace-read", 0, "owner", reference);
+        var binding = new WorkspaceMountBinding(scope, agent);
+        var calls = 0;
+        using var http = new HttpClient(new WorkspaceKernelHandler(async (message, ct) =>
+        {
+            calls++;
+            Assert.Equal(HttpMethod.Post, message.Method);
+            using var body = JsonDocument.Parse(await message.Content!.ReadAsByteArrayAsync(ct));
+            var root = body.RootElement;
+            if (message.RequestUri!.AbsolutePath == "/api/compute/workspaces/probe")
+            {
+                Assert.Equal(scope.LogicalSessionId, root.GetProperty("sessionId").GetString());
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new { workspaceId = workspace })),
+                };
+            }
+
+            Assert.Equal("/api/compute/workspaces/read", message.RequestUri.AbsolutePath);
+            Assert.Equal(scope.OwnerId, root.GetProperty("scope").GetProperty("ownerId").GetString());
+            Assert.Equal(workspace, root.GetProperty("workspaceId").GetGuid());
+            Assert.Equal("memory/Fixture.md", root.GetProperty("path").GetString());
+            Assert.Equal(5, root.GetProperty("length").GetInt32());
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent("bytes"u8.ToArray()) };
+        })) { BaseAddress = new Uri("http://127.0.0.1:18804") };
+        using var projection = new KernelWorkspaceProjectionClient(store, http);
+        var probe = new WorkspaceProjectionRequest(binding, WorkspaceProjectionOperation.Probe);
+        Assert.Equal(403, (await projection.ProjectAsync(scope.NodeId, probe, default, default)).Status.StatusCode);
+        Assert.Equal(0, calls);
+
+        await store.ReserveControllerRemoteStartAsync(scope, placement, preview, default);
+        Assert.Equal(422, (await projection.ProjectAsync("other-peer", probe, default, default)).Status.StatusCode);
+        Assert.Equal(workspace, (await projection.ProjectAsync(scope.NodeId, probe, default, default)).Status.WorkspaceId);
+        var read = new WorkspaceProjectionRequest(binding, WorkspaceProjectionOperation.Read, "memory/Fixture.md",
+            Length: 5, WorkspaceId: workspace);
+        var reply = await projection.ProjectAsync(scope.NodeId, read, default, default);
+        Assert.Equal(200, reply.Status.StatusCode);
+        Assert.Equal("bytes"u8.ToArray(), reply.Body);
+        var commit = read with
+        {
+            Operation = WorkspaceProjectionOperation.Commit, OperationId = Guid.NewGuid(),
+            PageId = Guid.NewGuid(), BaseRevision = 1,
+        };
+        Assert.Equal("workspace_read_only",
+            (await projection.ProjectAsync(scope.NodeId, commit, "bytes"u8.ToArray(), default)).Status.Error);
+        Assert.Equal(2, calls);
+    }
+
+    private sealed class WorkspaceKernelHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send)
+        : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            => send(request, ct);
+    }
+
     private SessionInputQueueStore Queue()
     {
         Directory.CreateDirectory(_root);
