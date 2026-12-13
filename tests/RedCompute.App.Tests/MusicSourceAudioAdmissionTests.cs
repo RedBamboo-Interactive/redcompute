@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -7,7 +8,6 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
-using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using RedBamboo.AppHost.Auth;
 using RedBamboo.AppHost.Discovery;
@@ -147,11 +147,36 @@ public sealed class MusicSourceAudioAdmissionTests : IAsyncLifetime
         _client = new HttpClient { BaseAddress = new Uri(_app.Urls.Single()) };
     }
 
+    private async Task StopComputeAsync()
+    {
+        _client?.Dispose();
+        if (_app is not null)
+        {
+            try
+            {
+                await _app.StopAsync();
+                // The progress endpoint can report completion before RecordJobCost closes its context.
+                Guid[] jobIds;
+                using (var db = OpenDb()) jobIds = db.Jobs.Select(job => job.Id).ToArray();
+                var elapsed = Stopwatch.StartNew();
+                while (jobIds.Any(_jobs.HasActiveExecution))
+                {
+                    if (elapsed.Elapsed >= TimeSpan.FromSeconds(10))
+                        throw new TimeoutException($"Music job workers still active: {string.Join(", ", jobIds.Where(_jobs.HasActiveExecution))}");
+                    await Task.Delay(20);
+                }
+            }
+            finally
+            {
+                await _app.DisposeAsync();
+            }
+        }
+        if (_provider is not null) await _provider.DisposeAsync();
+    }
+
     private async Task RestartComputeAsync()
     {
-        _client.Dispose();
-        await _app.DisposeAsync();
-        await _provider.DisposeAsync();
+        await StopComputeAsync();
         _jobs = new JobTrackingService(OpenDb);
         Assert.Equal(1, _jobs.RecoverOrphanedJobs());
         await StartComputeAsync();
@@ -680,15 +705,12 @@ public sealed class MusicSourceAudioAdmissionTests : IAsyncLifetime
 
     public async Task DisposeAsync()
     {
-        _client?.Dispose();
-        if (_app is not null) await _app.DisposeAsync();
+        await StopComputeAsync();
         if (_leaf is not null) await _leaf.DisposeAsync();
-        if (_provider is not null) await _provider.DisposeAsync();
         _providerHttp?.Dispose();
         _outputHttp?.Dispose();
         _assetHttp?.Dispose();
-        SqliteConnection.ClearAllPools();
-        Directory.Delete(_root, recursive: true);
+        ScratchDirectory.Delete(_root);
     }
 
     private sealed class Handler(Func<HttpRequestMessage, Task<HttpResponseMessage>> respond) : HttpMessageHandler
