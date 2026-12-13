@@ -12,7 +12,7 @@ public sealed partial class CapabilityInvoker
     private const string VoiceEmotionPrefix = "__LEAF_EMOTION__:";
     private static readonly string[] VoiceEmotions = Enum.GetNames<VoiceEmotion>().Select(name => name.ToLowerInvariant()).ToArray();
     private const string CodexEmotionOutput = """
-        On the final line write __LEAF_EMOTION__: followed immediately by one of neutral,
+        On a separate final line write __LEAF_EMOTION__: followed by one of neutral,
         excited, happy, sad, angry, sarcastic, curious, or confident. Choose the emotional
         delivery for the words you wrote. This line is metadata and is never read aloud.
         """;
@@ -217,11 +217,17 @@ public sealed partial class CapabilityInvoker
     {
         var text = raw?.Trim();
         if (text is null) return (null, VoiceEmotion.Neutral);
-        int end = text.LastIndexOf('\n');
-        var last = text[(end + 1)..];
-        return last.StartsWith(VoiceEmotionPrefix, StringComparison.Ordinal)
-            ? (text[..(end + 1)].TrimEnd(), ParseVoiceEmotion(last[VoiceEmotionPrefix.Length..].Trim()))
-            : (text, VoiceEmotion.Neutral);
+
+        int marker = text.LastIndexOf(VoiceEmotionPrefix, StringComparison.Ordinal);
+        if (marker < 0 || (marker > 0 && !char.IsWhiteSpace(text[marker - 1])))
+            return (text, VoiceEmotion.Neutral);
+
+        var value = text[(marker + VoiceEmotionPrefix.Length)..].Trim();
+        // An inline marker is metadata only when it ends in a recognized emotion.
+        if (marker > 0 && text[marker - 1] != '\n' && Array.IndexOf(VoiceEmotions, value) < 0)
+            return (text, VoiceEmotion.Neutral);
+
+        return (text[..marker].TrimEnd(), ParseVoiceEmotion(value));
     }
 
     private static VoiceEmotion ParseVoiceEmotion(string? value)

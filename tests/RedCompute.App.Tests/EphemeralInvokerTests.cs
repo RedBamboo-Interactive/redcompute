@@ -41,6 +41,8 @@ public sealed class EphemeralInvokerTests
     [InlineData("{\"route\":\"speak\",\"text\":\"hello\"}")]
     [InlineData("__LEAF_DELEGATE__ Hang on.")]
     [InlineData("Look at https://example.test")]
+    [InlineData("Hi there. __LEAF_EMOTION__: happy and healthy")]
+    [InlineData("Hi there.__LEAF_EMOTION__: happy")]
     public void Codex_voice_rejects_invalid_or_mixed_output(string raw)
     {
         Assert.Null(CapabilityInvoker.ReadCodexVoiceDecision(raw));
@@ -61,6 +63,8 @@ public sealed class EphemeralInvokerTests
 
     [Theory]
     [InlineData("Hi there.\n__LEAF_EMOTION__:happy", "Hi there.", null, VoiceEmotion.Happy)]
+    [InlineData("Glad to hear it. __LEAF_EMOTION__: happy", "Glad to hear it.", null, VoiceEmotion.Happy)]
+    [InlineData("I hear you. __LEAF_EMOTION__: neutral", "I hear you.", null, VoiceEmotion.Neutral)]
     [InlineData("__LEAF_DELEGATE__\r\nI’ll check.\r\n__LEAF_EMOTION__:curious", null, "I’ll check.", VoiceEmotion.Curious)]
     [InlineData("Hi there.\n__LEAF_EMOTION__:unsupported", "Hi there.", null, VoiceEmotion.Neutral)]
     public void Codex_voice_keeps_emotion_separate_from_spoken_words(string raw, string? speech,
