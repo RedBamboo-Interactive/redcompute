@@ -976,13 +976,15 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
 
     public async Task<SessionInputDeliveryResult> TrySteerInputAsync(
         string sessionId, IReadOnlyList<SessionInputPart> input,
-        string? attachmentsJson = null, string? messageUid = null, string? displayContent = null)
+        string? attachmentsJson = null, string? messageUid = null, string? displayContent = null,
+        string? expectedMessageUid = null)
     {
         if (!_sessions.TryGetValue(sessionId, out var session))
             return SessionInputDeliveryResult.NotSteerable("session_not_active", "The session has no live active turn");
-        RetireOwnerDraft(session);
         var info = session.Info;
         var activeTurnId = session.ActiveTurnId;
+        if (expectedMessageUid is not null && !string.Equals(session.InputMessageUid, expectedMessageUid, StringComparison.Ordinal))
+            return SessionInputDeliveryResult.NotSteerable("turn_changed", "The targeted input no longer owns the active turn");
         // Same refusal and code as Claude: a parked question holds the turn, and the queue waits
         // for the answer instead of steering past it. Checked first, since parking sets "Waiting".
         if (!session.Questions.IsEmpty)
@@ -1005,6 +1007,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         var turnInput = BuildTurnInput(input);
         if (turnInput.Length == 0)
             return SessionInputDeliveryResult.Rejected("missing_content", "Steering input was empty");
+        RetireOwnerDraft(session);
         var uid = messageUid ?? Guid.NewGuid().ToString("N");
         var pending = new PendingSteer
         {

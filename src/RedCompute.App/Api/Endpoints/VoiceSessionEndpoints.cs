@@ -125,7 +125,16 @@ public static partial class VoiceSessionEndpoints
                     History(body), callbackAccessToken, listeningLanguage, replyLanguage,
                     body.TryGetProperty("acceptsExactTurnResults", out var acceptsExact)
                         && acceptsExact.ValueKind == JsonValueKind.True)
-                    { RelayIceServer = relay, TalkInferenceTarget = talkTarget, AvatarMode = avatarMode },
+                    {
+                        RelayIceServer = relay,
+                        TalkInferenceTarget = talkTarget,
+                        AvatarMode = avatarMode,
+                        TalkPersona = String(body, "talkPersona"),
+                        TalkMood = String(body, "talkMood"),
+                        TalkContinuity = History(body, "talkContinuity"),
+                        AcceptsParallelConversation = body.TryGetProperty("acceptsParallelConversation", out var parallel)
+                            && parallel.ValueKind == JsonValueKind.True,
+                    },
                     ctx.RequestAborted, supportsExactResults);
                 return Results.Json(new
                 {
@@ -136,6 +145,7 @@ public static partial class VoiceSessionEndpoints
                     state = admission.Session.State,
                     supportsDelegationCancellation = provider.SupportsDelegationCancellation,
                     supportsExactTurnResults = admission.SupportsExactTurnResults,
+                    parallelConversation = admission.ParallelConversation,
                     answerSdp = admission.AnswerSdp,
                 }, statusCode: StatusCodes.Status201Created);
             }
@@ -325,9 +335,9 @@ public static partial class VoiceSessionEndpoints
         => element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value)
             && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
-    private static IReadOnlyList<VoiceHistoryMessage> History(JsonElement body)
+    private static IReadOnlyList<VoiceHistoryMessage> History(JsonElement body, string property = "history")
     {
-        if (!body.TryGetProperty("history", out var history) || history.ValueKind != JsonValueKind.Array)
+        if (!body.TryGetProperty(property, out var history) || history.ValueKind != JsonValueKind.Array)
             return [];
         var result = new List<VoiceHistoryMessage>();
         var characters = 0;

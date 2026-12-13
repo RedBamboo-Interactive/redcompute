@@ -112,6 +112,7 @@ internal sealed class FakeCalls : IVoiceCapabilityCalls
     public Func<EphemeralInvocation, Stream?>? TtsBody { get; set; }
     public Func<IReadOnlyList<VoiceHistoryMessage>, CancellationToken, Task<VoiceConversationDecision?>>? Decide { get; set; }
 
+    public Func<string, IReadOnlyList<VoiceHistoryMessage>, CancellationToken, Task<VoiceConversationDecision?>>? Compose { get; set; }
     public IVoiceConversationModel? WarmModel { get; set; }
 
     public Task<IVoiceConversationModel?> OpenVoiceConversationAsync(VoiceCallAuthorization authorization, CancellationToken ct)
@@ -126,6 +127,10 @@ internal sealed class FakeCalls : IVoiceCapabilityCalls
         lock (_lock) Systems.Add(system);
         return Decide?.Invoke(messages, ct) ?? Task.FromResult<VoiceConversationDecision?>(null);
     }
+
+    public Task<VoiceConversationDecision?> ComposeVoiceDeliveryAsync(VoiceCallAuthorization authorization, string system,
+        IReadOnlyList<VoiceHistoryMessage> messages, CancellationToken ct)
+        => Compose?.Invoke(system, messages, ct) ?? DecideVoiceTurnAsync(authorization, system, messages, ct);
 
     public string[] SystemPrompts { get { lock (_lock) return Systems.ToArray(); } }
 
@@ -280,20 +285,21 @@ internal static class VoicePipelineTestKit
     }
 
     public static VoiceSessionCreateRequest Request(string voice = "tts-test/Serena", string offer = "offer-sdp",
-        bool acceptsExactTurnResults = true)
+        bool acceptsExactTurnResults = true, bool parallelConversation = false)
         => new("vs_test", offer, "pipeline", voice, "Be Nova.", null!)
         {
             CallAuthorization = new FakeAuthorization(),
             AcceptsExactTurnResults = acceptsExactTurnResults,
+            ParallelConversation = parallelConversation,
         };
 
     public static async Task<(VoicePipelineProvider Provider, string SessionId)> OpenAsync(FakeCalls calls, FakePeer peer, EventLog log,
         Action<Dictionary<string, object?>>? tweak = null, string voice = "tts-test/Serena",
-        bool acceptsExactTurnResults = true, CancellationToken ct = default)
+        bool acceptsExactTurnResults = true, CancellationToken ct = default, bool parallelConversation = false)
     {
         var provider = VoicePipelineTestKit.NewProvider(Config(tweak), _ => { }, calls, _ => peer);
         await provider.StartAsync();
-        var created = await provider.CreateVoiceSessionAsync(Request(voice, acceptsExactTurnResults: acceptsExactTurnResults),
+        var created = await provider.CreateVoiceSessionAsync(Request(voice, acceptsExactTurnResults: acceptsExactTurnResults, parallelConversation: parallelConversation),
             log.Sink, ct);
         if (ct.CanBeCanceled) await log.WaitAsync(e => e.Type == "session.started", ct);
         else await log.WaitForType("session.started");

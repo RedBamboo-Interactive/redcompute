@@ -1874,6 +1874,19 @@ public static partial class UnifiedSessionEndpoints
                         : string.Join("\n", inputSpec.Where(part => part.Type == "text").Select(part => part.Value));
                 var metadataJson = body.TryGetProperty("metadata", out var metadata)
                     && metadata.ValueKind == JsonValueKind.Object ? metadata.GetRawText() : null;
+                if (metadata.ValueKind == JsonValueKind.Object && metadata.TryGetProperty(SessionInputQueueItem.ExpectedSteerField, out _))
+                    return Error(400, "invalid_metadata", "Use the typed expectedSteerMessageUid admission field");
+                if (body.TryGetProperty(SessionInputQueueItem.ExpectedSteerField, out var expectedSteer))
+                {
+                    if (deliveryPolicy != SessionInputDeliveryPolicy.SteerCurrent || attachmentIds.Count != 0
+                        || expectedSteer.ValueKind != JsonValueKind.String || expectedSteer.GetString() is not { Length: > 0 and <= 256 } targetUid)
+                        return Error(400, "invalid_steer_target", "Exact steering requires steer-current, a target UID and text input");
+                    if (!provider.SupportsExactSteering)
+                        return Error(422, "exact_steer_unavailable", "This provider cannot steer an exact turn");
+                    var scopedMetadata = metadataJson is null ? new JsonObject() : JsonNode.Parse(metadataJson)!.AsObject();
+                    scopedMetadata[SessionInputQueueItem.ExpectedSteerField] = targetUid;
+                    metadataJson = scopedMetadata.ToJsonString();
+                }
                 if (metadataJson is not null && DeploymentVerificationTarget.FromMetadata(metadataJson) is not null)
                     return Error(400, "invalid_metadata", "Use the typed deploymentVerificationTarget admission field");
                 if (body.TryGetProperty("deploymentVerificationTarget", out var targetElement))
@@ -1966,6 +1979,7 @@ public static partial class UnifiedSessionEndpoints
                     deploymentVerificationTarget = DeploymentVerificationTargetSchema,
                     displayContent = new { type = "string", description = "Human-readable draft shown in queue views when provider input contains an enriched context envelope" },
                     delivery = new { type = "string", @enum = new[] { "after-current", "steer-current", "interrupt-current" }, @default = "after-current", description = "Durable delivery policy. steer-current injects into a supported active turn without interruption; it demotes to after-current when steering is unavailable (deliveryReason steer_unavailable) and runs as the next turn when no turn is running (deliveryReason no_active_turn). interrupt-current interrupts the running turn (interruptResult, turnInterrupted) and is delivered next, ahead of older queued input, which keeps its order behind it; nothing overtakes an input in flight or failed." },
+                    expectedSteerMessageUid = new { type = "string", description = "Optional exact active input for steer-current. If that turn cannot consume the update, the queue cancels it without starting another turn." },
                     waitForDelivery = new { type = "boolean", @default = true, description = "Set false with steer-current to acknowledge durable admission before provider delivery. Read input-queue/{itemId} for the final state." },
                     messageUid = new { type = "string", description = "Stable message identity to persist with the message. Supply it when the same logical message is also stored elsewhere (cross-stream dedup); minted server-side when omitted. Returned in the response." },
                 },

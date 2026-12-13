@@ -328,6 +328,13 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
         => _interactive.TrySteerInputAsync(
             sessionId, input, attachmentsJson, messageUid, displayContent);
 
+    public bool SupportsExactSteering => true;
+
+    public Task<SessionInputDeliveryResult> TrySteerExactInputAsync(string sessionId, string expectedMessageUid,
+        IReadOnlyList<SessionInputPart> input, string? messageUid, string? displayContent)
+        => _interactive.TrySteerInputAsync(sessionId, input, messageUid: messageUid, displayContent: displayContent,
+            expectedMessageUid: expectedMessageUid);
+
     public Task<bool> InjectMessageAsync(string sessionId, string role, string content,
         string? attachmentsJson = null, string? messageUid = null)
     {

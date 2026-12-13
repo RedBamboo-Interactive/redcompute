@@ -166,6 +166,13 @@ public interface ISessionProvider
         string? attachmentsJson = null, string? messageUid = null, string? displayContent = null)
         => Task.FromResult(SessionInputDeliveryResult.Unsupported());
 
+    bool SupportsExactSteering => false;
+
+    /// <summary>Steer a specific active input, and refuse if that turn no longer owns the provider.</summary>
+    Task<SessionInputDeliveryResult> TrySteerExactInputAsync(string sessionId, string expectedMessageUid,
+        IReadOnlyList<SessionInputPart> input, string? messageUid, string? displayContent)
+        => Task.FromResult(SessionInputDeliveryResult.Unsupported());
+
     // Provider API compatibility for callers that still construct {content, images}.
     // The public HTTP endpoint stages legacy images before it reaches providers;
     // this default exists for binary/source compatibility during the migration.

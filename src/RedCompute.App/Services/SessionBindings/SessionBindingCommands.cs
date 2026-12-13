@@ -178,6 +178,10 @@ internal sealed class SessionBindingCommands(CapabilityRegistry registry, Sessio
         public Task<SessionInputDeliveryResult> TrySteerInputAsync(string sessionId, IReadOnlyList<SessionInputPart> input,
             string? attachmentsJson = null, string? messageUid = null, string? displayContent = null)
             => native.TrySteerInputAsync(RuntimeId, input, attachmentsJson, messageUid, displayContent);
+        public bool SupportsExactSteering => native.SupportsExactSteering;
+        public Task<SessionInputDeliveryResult> TrySteerExactInputAsync(string sessionId, string expectedMessageUid,
+            IReadOnlyList<SessionInputPart> input, string? messageUid, string? displayContent)
+            => native.TrySteerExactInputAsync(RuntimeId, expectedMessageUid, input, messageUid, displayContent);
         public Task<bool> InjectMessageAsync(string sessionId, string role, string content, string? attachmentsJson = null, string? messageUid = null)
             => native.InjectMessageAsync(RuntimeId, role, content, attachmentsJson, messageUid);
         public bool SendAnswer(string sessionId, string answer) => native.SendAnswer(RuntimeId, answer);

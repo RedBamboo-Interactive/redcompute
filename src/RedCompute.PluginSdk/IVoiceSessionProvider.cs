@@ -21,7 +21,11 @@ public sealed record VoiceSessionCreateRequest(
     public string? ListeningLanguage { get; init; }
     public string? ReplyLanguage { get; init; }
     public string? AvatarMode { get; init; }
+    public string? TalkPersona { get; init; }
+    public string? TalkMood { get; init; }
+    public IReadOnlyList<VoiceHistoryMessage>? TalkContinuity { get; init; }
     public bool AcceptsExactTurnResults { get; init; }
+    public bool ParallelConversation { get; init; }
     public VoiceIceServer? RelayIceServer { get; init; }
 }
 

@@ -26,7 +26,8 @@ public sealed record VoiceSessionSnapshot(
 public sealed record VoiceSessionAdmission(
     VoiceSessionSnapshot Session,
     string AnswerSdp,
-    bool SupportsExactTurnResults = false);
+    bool SupportsExactTurnResults = false,
+    bool ParallelConversation = false);
 
 public sealed record VoiceSessionStart(
     string OfferSdp,
@@ -44,6 +45,10 @@ public sealed record VoiceSessionStart(
 {
     internal VoiceIceServer? RelayIceServer { get; init; }
     internal string? AvatarMode { get; init; }
+    internal string? TalkPersona { get; init; }
+    internal string? TalkMood { get; init; }
+    internal IReadOnlyList<VoiceHistoryMessage>? TalkContinuity { get; init; }
+    internal bool AcceptsParallelConversation { get; init; }
     internal VoiceInferenceTarget? TalkInferenceTarget { get; init; }
 }
 
@@ -139,6 +144,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         /// <summary>The authorization handed to the provider; only this object opens ephemeral calls for the session.</summary>
         public required SessionCallAuthorization CallAuthorization { get; init; }
         public VoiceInferenceTarget? InferenceTarget { get; init; }
+        public bool ParallelConversation { get; init; }
     }
 
     public event Action<string>? SessionEnded;
@@ -233,6 +239,9 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         var now = _utcNow();
         bool supportsExactResults = provider.SupportsExactTurnResults && boundSessionSupportsExactTurnResults;
         bool exactResults = supportsExactResults && request.AcceptsExactTurnResults;
+        var inferenceTarget = exactResults ? request.TalkInferenceTarget ?? provider.InferenceTarget : null;
+        var parallelConversation = request.AcceptsParallelConversation && inferenceTarget is not null
+            && provider is IVoicePipelineOptions;
         var state = new SessionState
         {
             Id = id,
@@ -245,7 +254,8 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
             Provenance = request.Provenance,
             CallbackAccessToken = request.CallbackAccessToken,
             CallAuthorization = new SessionCallAuthorization(id),
-            InferenceTarget = exactResults ? request.TalkInferenceTarget ?? provider.InferenceTarget : null,
+            InferenceTarget = inferenceTarget,
+            ParallelConversation = parallelConversation,
             PendingSolHandoffs = exactResults ? new(StringComparer.Ordinal) : null,
             CreatedAt = now,
             LastActivityAt = now,
@@ -262,13 +272,17 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                     ListeningLanguage = request.ListeningLanguage,
                     ReplyLanguage = request.ReplyLanguage,
                     AvatarMode = request.AvatarMode,
+                    TalkPersona = request.TalkPersona,
+                    TalkMood = request.TalkMood,
+                    TalkContinuity = parallelConversation ? request.TalkContinuity : null,
                     AcceptsExactTurnResults = exactResults,
+                    ParallelConversation = parallelConversation,
                     RelayIceServer = request.RelayIceServer,
                 },
                 evt => HandleProviderEventAsync(state, evt), ct);
             state.ProviderSessionId = created.ProviderSessionId;
             _ = DetachedWork.Start(() => WatchSessionLifetimeAsync(state));
-            return new(Snapshot(state), created.AnswerSdp, supportsExactResults);
+            return new(Snapshot(state), created.AnswerSdp, supportsExactResults, parallelConversation);
         }
         catch
         {
@@ -659,7 +673,16 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                             delegationId = evt.DelegationId,
                             utteranceId = evt.UtteranceId,
                             offsetMs = evt.OffsetMs,
+                            content = state.ParallelConversation ? evt.Delta : null,
                         }, CancellationToken.None);
+                    break;
+                case "session.delegation.steer" when state.ParallelConversation && state.Status == "connected":
+                    await NotifyAsync(state, "voice.delegation.steer", evt.EventId!, new
+                    {
+                        delegationId = evt.DelegationId,
+                        utteranceId = evt.UtteranceId,
+                        content = evt.Delta,
+                    }, CancellationToken.None);
                     break;
                 case "session.delegation.cancelled":
                     if (string.IsNullOrWhiteSpace(evt.DelegationId)

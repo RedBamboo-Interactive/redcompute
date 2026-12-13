@@ -70,11 +70,13 @@ public sealed partial class CapabilityInvoker
         if (await backend.GetStatusAsync(start.Token).ConfigureAwait(false) != BackendStatus.Running)
             return null;
         var runtime = await provider.OpenToolFreeCompletionAsync(target.Model, start.Token).ConfigureAwait(false);
-        return runtime is null ? null : new ReusableVoiceConversation(runtime, target, grant.SessionToken);
+        LogVoiceInference(grant, target, runtime is null ? "warm_unavailable" : "warm_ready");
+        return runtime is null ? null : new ReusableVoiceConversation(runtime, target, grant.SessionToken,
+            stage => LogVoiceInference(grant, target, stage));
     }
 
     private sealed class ReusableVoiceConversation(IReusableToolFreeCompletion runtime, VoiceInferenceTarget target,
-        CancellationToken sessionToken) : IVoiceConversationModel
+        CancellationToken sessionToken, Action<string> report) : IVoiceConversationModel
     {
         public Task<VoiceConversationDecision?> DecideAsync(string system,
             IReadOnlyList<VoiceHistoryMessage> messages, CancellationToken ct)
@@ -87,17 +89,41 @@ public sealed partial class CapabilityInvoker
         private async Task<VoiceConversationDecision?> GenerateAsync(string system,
             IReadOnlyList<VoiceHistoryMessage> messages, CancellationToken ct, bool delivery)
         {
-            if (!ValidVoicePrompt(system, messages, delivery)) return null;
+            if (!ValidVoicePrompt(system, messages, delivery))
+            {
+                report("invalid_prompt");
+                return null;
+            }
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct, sessionToken);
             budget.CancelAfter(TimeSpan.FromSeconds(5));
             var result = await runtime.GenerateAsync(VoiceGenerateRequest(target, system, messages, delivery), budget.Token)
                 .ConfigureAwait(false);
             budget.Token.ThrowIfCancellationRequested();
-            return result.Success && result.Isolation == SessionIsolation.VerifiedToolFree
-                ? ReadVoiceDecision(target, result.Text, delivery) : null;
+            return CompleteVoiceDecision(target, result, delivery, report);
         }
 
         public ValueTask DisposeAsync() => runtime.DisposeAsync();
+    }
+
+    private void LogVoiceInference(VoiceCallGrant grant, VoiceInferenceTarget target, string stage)
+        => _log($"[voice-inference] {grant.SessionId}: stage={stage} provider={target.Provider} model={target.Model} effort={target.Effort}", null);
+
+    private static VoiceConversationDecision? CompleteVoiceDecision(VoiceInferenceTarget target,
+        SessionGenerateResult result, bool delivery, Action<string> report)
+    {
+        if (!result.Success)
+        {
+            report("provider_failed");
+            return null;
+        }
+        if (result.Isolation != SessionIsolation.VerifiedToolFree)
+        {
+            report("isolation_rejected");
+            return null;
+        }
+        var decision = ReadVoiceDecision(target, result.Text, delivery);
+        if (decision is null) report(string.IsNullOrWhiteSpace(result.Text) ? "empty_reply" : "invalid_reply");
+        return decision;
     }
 
     private static bool ValidVoicePrompt(string system, IReadOnlyList<VoiceHistoryMessage> messages, bool delivery)
@@ -157,12 +183,17 @@ public sealed partial class CapabilityInvoker
             var request = VoiceGenerateRequest(target, system, messages, delivery);
             var result = await provider.GenerateAsync(request, call.Token).ConfigureAwait(false);
             call.Token.ThrowIfCancellationRequested();
-            return result.Success && result.Isolation == SessionIsolation.VerifiedToolFree
-                ? ReadVoiceDecision(target, result.Text, delivery) : null;
+            return CompleteVoiceDecision(target, result, delivery, stage => LogVoiceInference(grant, target, stage));
+        }
+        catch (OperationCanceledException)
+        {
+            LogVoiceInference(grant, target, "cancelled_or_timed_out");
+            return null;
         }
         catch (Exception)
         {
-            // Provider errors can include model input. The pipeline records only a content-free fallback stage.
+            // Provider errors can include model input.
+            LogVoiceInference(grant, target, "provider_exception");
             return null;
         }
     }

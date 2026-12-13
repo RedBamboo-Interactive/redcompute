@@ -85,6 +85,106 @@ public sealed class VoicePipelineConversationTests
         finally { await provider.CloseVoiceSessionAsync(id, default); }
     }
 
+    [Theory(Timeout = 30_000)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Parallel_work_starts_before_Luna_and_receives_scoped_updates_while_she_keeps_talking(bool accepted)
+    {
+        const string task = "Find the storage option.";
+        const string first = "What's the main tradeoff?";
+        const string second = "That makes sense.";
+        const string scope = "Only check the VPS.";
+        const string final = "The VPS has the smallest setup.";
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new FakeCalls { SttDefaultText = task };
+        calls.Decide = async (history, ct) =>
+        {
+            if (history[^1].Content == task) await release.Task.WaitAsync(ct);
+            return new(history[^1].Content switch
+            {
+                task => "Storage is the thing to pin down.",
+                first => "Setup time versus control.",
+                second => "Exactly.",
+                scope => "VPS only.",
+                _ => "I hear you.",
+            });
+        };
+        calls.Compose = (system, history, ct) =>
+        {
+            if (system.StartsWith("You are Luna, the immediate", StringComparison.Ordinal)) return calls.Decide(history, ct);
+            var speech = system.StartsWith("Classify only", StringComparison.Ordinal)
+                ? history[^1].Content switch { "1. " + task => "start 1", "1. " + scope => "steer 1", _ => "none" }
+                : final;
+            return Task.FromResult<VoiceConversationDecision?>(new(speech));
+        };
+        using var peer = new FakePeer(manualPlayback: true);
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, options =>
+        {
+            Enable(options);
+            options["conversationTimeoutMs"] = 5_000;
+        }, parallelConversation: true);
+        try
+        {
+            peer.Say();
+            var work = await log.WaitForType("session.delegation.created");
+            Assert.Empty(log.Of("session.output_transcript.delta"));
+            Assert.Equal(task, work.Delta);
+            var user = Assert.Single(log.Of("session.input_transcript.delta"));
+            Assert.Equal(work.UtteranceId, user.UtteranceId);
+            Assert.Null(user.DelegationId);
+            release.SetResult();
+            await DrainItemAsync(peer, log, "Storage is the thing to pin down.");
+
+            calls.SttDefaultText = first;
+            peer.Say();
+            await DrainItemAsync(peer, log, "Setup time versus control.");
+            calls.SttDefaultText = second;
+            peer.Say();
+            await DrainItemAsync(peer, log, "Exactly.");
+            calls.SttDefaultText = scope;
+            peer.Say();
+            var steer = await log.WaitForType("session.delegation.steer");
+            Assert.Equal(work.DelegationId, steer.DelegationId);
+            Assert.Equal(scope, steer.Delta);
+            await DrainItemAsync(peer, log, "VPS only.");
+            Assert.Equal(4, log.Of("session.input_transcript.delta").Length);
+            Assert.Single(log.Of("session.delegation.created"));
+
+            await provider.SendDelegationUpdateAsync(id, work.DelegationId!,
+                Update("scope", accepted ? "steered" : "steer_unavailable", steer.UtteranceId!), default);
+            await provider.SendDelegationUpdateAsync(id, work.DelegationId!, Update("final", "commentary", final), default);
+            if (accepted) await DrainItemAsync(peer, log, final);
+            else
+            {
+                await log.WaitAsync(e => e.Type == "session.notice" && e.ErrorCode == "answer_in_chat");
+                Assert.DoesNotContain(final, calls.SpokenTexts);
+            }
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task Parallel_greeting_still_plays_when_Luna_returns_no_decision()
+    {
+        using var peer = new FakePeer(manualPlayback: true);
+        var log = new EventLog();
+        var calls = new FakeCalls { SttDefaultText = "Hello Nova, how are you?" };
+        var (provider, id) = await OpenAsync(calls, peer, log, options =>
+        {
+            Enable(options);
+            options["language"] = "en";
+        }, parallelConversation: true);
+        try
+        {
+            peer.Say();
+            await DrainItemAsync(peer, log, "Hey, I'm here.");
+            Assert.Single(log.Of("session.input_transcript.delta"));
+            Assert.Empty(log.Of("session.delegation.created"));
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
     [Fact(Timeout = 30_000)]
     public async Task Direct_turn_has_its_own_identity_and_the_exact_result_waits_for_the_floor()
     {

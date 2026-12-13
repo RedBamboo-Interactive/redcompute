@@ -520,6 +520,24 @@ public sealed class SessionInputQueueStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task Scoped_steer_cannot_be_claimed_as_an_idle_turn_and_refusal_does_not_block_the_queue()
+    {
+        var (_, queue) = Stores();
+        var steer = await queue.EnqueueAsync(Submission("Change the VPS scope", policy: SessionInputDeliveryPolicy.SteerCurrent)
+            with { MetadataJson = """{"expectedSteerMessageUid":"voice:exact-task"}""" });
+        var regular = await queue.EnqueueAsync(Submission("Keep the ordinary steer", policy: SessionInputDeliveryPolicy.SteerCurrent));
+
+        Assert.Empty(await queue.ClaimBatchAsync("session-a", "worker", TimeSpan.FromMinutes(1)));
+        var claimed = await queue.ClaimSteerBatchAsync("session-a", "worker", TimeSpan.FromMinutes(1));
+        Assert.Equal(steer.Item.Id, Assert.Single(claimed).Id);
+        await queue.DemoteSteerAsync(claimed);
+        var refused = await queue.GetAsync("session-a", steer.Item.Id, "owner-a");
+        Assert.Equal(SessionInputQueueState.Cancelled, refused!.State);
+        Assert.Equal("steer_unavailable", refused.ErrorCode);
+        Assert.Equal(regular.Item.Id, Assert.Single(await queue.ClaimBatchAsync("session-a", "worker", TimeSpan.FromMinutes(1))).Id);
+    }
+
+    [Fact]
     public async Task SteerPolicySurvivesRestartAndIdempotentReplay()
     {
         var (_, queue) = Stores();

@@ -67,6 +67,19 @@ public sealed record SessionInputQueueItem(
     QueuedInferenceChange? InferenceChange = null,
     QueuedBindingChange? BindingChange = null)
 {
+    internal const string ExpectedSteerField = "expectedSteerMessageUid";
+    internal string? ExpectedSteerMessageUid
+    {
+        get
+        {
+            if (MetadataJson is null) return null;
+            using var metadata = JsonDocument.Parse(MetadataJson);
+            return metadata.RootElement.ValueKind == JsonValueKind.Object
+                && metadata.RootElement.TryGetProperty(ExpectedSteerField, out var value)
+                && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        }
+    }
+
     internal SessionBindingMove? BindingMove { get; init; }
     internal bool IsControl => InferenceChange is not null || BindingChange is not null;
     internal bool RequiresDedicatedTurn
@@ -689,7 +702,7 @@ public sealed partial class SessionInputQueueStore
         {
             // An overtaking batch carries the later interrupt-current inputs and passes over the
             // older inputs between them, which keep their place behind it.
-            if (item.IsControl) break;
+            if (item.IsControl || item.ExpectedSteerMessageUid is not null) break;
             if (overtaking && item.DeliveryPolicy != SessionInputDeliveryPolicy.InterruptCurrent) continue;
             if (batch.Count > 0 && item.RequiresDedicatedTurn) break;
             if (!string.Equals(item.ProvenanceScope, head.ProvenanceScope, StringComparison.Ordinal)) break;
@@ -792,6 +805,7 @@ public sealed partial class SessionInputQueueStore
         foreach (var item in pending)
         {
             if (item.IsControl || item.DeliveryPolicy != SessionInputDeliveryPolicy.SteerCurrent) break;
+            if (batch.Count > 0 && (head.ExpectedSteerMessageUid is not null || item.ExpectedSteerMessageUid is not null)) break;
             if (!string.Equals(item.ProvenanceScope, head.ProvenanceScope, StringComparison.Ordinal)) break;
             if (DeploymentVerificationTarget.FromMetadata(item.MetadataJson) != DeploymentVerificationTarget.FromMetadata(head.MetadataJson)) break;
             if (IsDeferred(item.NextAttemptAt, now)) break;
@@ -874,7 +888,7 @@ public sealed partial class SessionInputQueueStore
     }
 
     public Task DemoteSteerAsync(IReadOnlyList<SessionInputQueueItem> batch, CancellationToken ct = default) =>
-        DemoteSteerCoreAsync(batch.Select(item => item.Id).ToArray(), "Delivering", ct);
+        DemoteSteerCoreAsync(batch, "Delivering", ct);
 
     public async Task<IReadOnlyList<SessionInputQueueItem>> DemotePendingSteerAsync(
         string sessionId, CancellationToken ct = default)
@@ -884,8 +898,10 @@ public sealed partial class SessionInputQueueStore
         select.CommandText = "SELECT * FROM SessionQueuedInputs WHERE SessionId=$sessionId AND State='Pending' AND DeliveryPolicy='SteerCurrent' ORDER BY Sequence";
         Add(select, "$sessionId", sessionId);
         var items = await ReadItemsAsync(select, ct);
-        await DemoteSteerCoreAsync(items.Select(item => item.Id).ToArray(), "Pending", ct);
-        return items.Select(item => item with
+        await DemoteSteerCoreAsync(items, "Pending", ct);
+        return items.Select(item => item.ExpectedSteerMessageUid is not null
+            ? item with { State = SessionInputQueueState.Cancelled, ErrorCode = "steer_unavailable", CompletedAt = DateTimeOffset.UtcNow }
+            : item with
         {
             DeliveryPolicy = SessionInputDeliveryPolicy.AfterCurrent,
             ErrorCode = "steer_unavailable",
@@ -896,19 +912,21 @@ public sealed partial class SessionInputQueueStore
         }).ToArray();
     }
 
-    private async Task DemoteSteerCoreAsync(IReadOnlyList<string> itemIds, string expectedState, CancellationToken ct)
+    private async Task DemoteSteerCoreAsync(IReadOnlyList<SessionInputQueueItem> items, string expectedState, CancellationToken ct)
     {
-        if (itemIds.Count == 0) return;
+        if (items.Count == 0) return;
         var now = DateTimeOffset.UtcNow;
         await using var connection = Open();
         using var transaction = connection.BeginTransaction(deferred: false);
-        foreach (var id in itemIds)
+        foreach (var item in items)
         {
             using var update = connection.CreateCommand();
             update.Transaction = transaction;
-            update.CommandText = "UPDATE SessionQueuedInputs SET DeliveryPolicy='AfterCurrent', State='Pending', UpdatedAt=$now, NextAttemptAt=NULL, LeaseOwner=NULL, LeaseExpiresAt=NULL, ErrorCode='steer_unavailable', ErrorMessage='Steering was unavailable; the input will send after the current turn', ErrorRetryable=0, DeliveredMessageUid=NULL, DeliveryReason='steer_unavailable', TurnId=NULL, DeliveryOrdinal=NULL WHERE Id=$id AND State=$state AND DeliveryPolicy='SteerCurrent'";
+            update.CommandText = item.ExpectedSteerMessageUid is null
+                ? "UPDATE SessionQueuedInputs SET DeliveryPolicy='AfterCurrent', State='Pending', UpdatedAt=$now, NextAttemptAt=NULL, LeaseOwner=NULL, LeaseExpiresAt=NULL, ErrorCode='steer_unavailable', ErrorMessage='Steering was unavailable; the input will send after the current turn', ErrorRetryable=0, DeliveredMessageUid=NULL, DeliveryReason='steer_unavailable', TurnId=NULL, DeliveryOrdinal=NULL WHERE Id=$id AND State=$state AND DeliveryPolicy='SteerCurrent'"
+                : "UPDATE SessionQueuedInputs SET State='Cancelled', UpdatedAt=$now, CompletedAt=$now, NextAttemptAt=NULL, LeaseOwner=NULL, LeaseExpiresAt=NULL, ErrorCode='steer_unavailable', ErrorMessage='The targeted turn could not receive the update', ErrorRetryable=0, DeliveredMessageUid=NULL, DeliveryReason='steer_unavailable', TurnId=NULL, DeliveryOrdinal=NULL WHERE Id=$id AND State=$state AND DeliveryPolicy='SteerCurrent'";
             Add(update, "$now", now.ToString("O"));
-            Add(update, "$id", id);
+            Add(update, "$id", item.Id);
             Add(update, "$state", expectedState);
             await update.ExecuteNonQueryAsync(ct);
         }

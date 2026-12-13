@@ -666,6 +666,7 @@ public sealed partial class SessionInputQueueService
             {
                 var steerHead = await _store.GetSteerHeadAsync(sessionId, ct);
                 if (steerHead is null) return;
+                if (info.Status == SessionStatus.Starting && steerHead.ExpectedSteerMessageUid is not null) return;
                 if (info.Status != SessionStatus.Active
                     || !provider.Capabilities.HasFlag(SessionCapabilities.SupportsSteering))
                 {
@@ -697,8 +698,18 @@ public sealed partial class SessionInputQueueService
                 {
                     var payload = await BuildDeliveryPayloadAsync(steerBatch, ct);
                     var deliveredMessageUid = steerBatch[0].MessageUid;
-                    var result = await provider.TrySteerInputAsync(sessionId, payload.Input,
-                        payload.AttachmentsJson, deliveredMessageUid, payload.DisplayContent);
+                    var steerTargetUid = steerBatch[0].ExpectedSteerMessageUid;
+                    var result = steerTargetUid is null
+                        ? await provider.TrySteerInputAsync(sessionId, payload.Input,
+                            payload.AttachmentsJson, deliveredMessageUid, payload.DisplayContent)
+                        : await provider.TrySteerExactInputAsync(sessionId, steerTargetUid, payload.Input,
+                            deliveredMessageUid, payload.DisplayContent);
+                    if (steerTargetUid is not null && result.Status is not (SessionInputDeliveryStatus.Accepted or SessionInputDeliveryStatus.Busy))
+                    {
+                        await _store.DemoteSteerAsync(steerBatch, CancellationToken.None);
+                        await PublishAsync(sessionId, [steerBatch[0].Id], "cancelled", CancellationToken.None, errorCode: "steer_unavailable");
+                        return;
+                    }
                     switch (result.Status)
                     {
                         case SessionInputDeliveryStatus.Accepted:
@@ -729,6 +740,12 @@ public sealed partial class SessionInputQueueService
                 }
                 catch (Exception ex)
                 {
+                    if (steerBatch[0].ExpectedSteerMessageUid is not null)
+                    {
+                        await _store.DemoteSteerAsync(steerBatch, CancellationToken.None);
+                        await PublishAsync(sessionId, [steerBatch[0].Id], "cancelled", CancellationToken.None, errorCode: "steer_unavailable");
+                        return;
+                    }
                     var retryable = ex is not SessionInputQueueStoreException and not AttachmentStoreException;
                     var code = ex switch
                     {
@@ -761,6 +778,12 @@ public sealed partial class SessionInputQueueService
                     deliveredMessageUid: head.MessageUid);
                 _log($"[InputQueue] Settled failed input {head.Id} for session {sessionId}: the transcript already holds it", info.JobId);
                 head = await _store.GetHeadAsync(sessionId, ct);
+            }
+            if (head?.ExpectedSteerMessageUid is not null && head.State is SessionInputQueueState.Pending or SessionInputQueueState.Failed)
+            {
+                await _store.CancelAsync(sessionId, head.Id, head.OwnerUserId, ct);
+                await PublishAsync(sessionId, [head.Id], "cancelled", ct, errorCode: "steer_unavailable");
+                return;
             }
             if (head is null || head.State != SessionInputQueueState.Pending) return;
             var callerMatches = caller is not null && caller.Owner == info.UserId
