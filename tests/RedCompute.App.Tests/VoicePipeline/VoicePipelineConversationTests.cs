@@ -190,12 +190,14 @@ public sealed class VoicePipelineConversationTests
         finally { await provider.CloseVoiceSessionAsync(id, default); }
     }
 
-    [Fact(Timeout = 30_000)]
-    public async Task Parallel_greeting_still_plays_when_the_speaking_model_returns_no_decision()
+    [Theory(Timeout = 30_000)]
+    [InlineData("Hello Nova, how are you?")]
+    [InlineData("Hello Noval, how are you?")]
+    public async Task Parallel_greeting_still_plays_when_the_speaking_model_returns_no_decision(string transcript)
     {
         using var peer = new FakePeer(manualPlayback: true);
         var log = new EventLog();
-        var calls = new FakeCalls { SttDefaultText = "Hello Nova, how are you?" };
+        var calls = new FakeCalls { SttDefaultText = transcript };
         var (provider, id) = await OpenAsync(calls, peer, log, options =>
         {
             Enable(options);

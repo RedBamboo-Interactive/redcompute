@@ -1067,8 +1067,9 @@ internal sealed class PipelineSession
 
     private static IReadOnlyList<string>? GreetingFallback(string text, string language)
     {
-        string greeting = text.Trim().TrimEnd('.', '!', '?').ToLowerInvariant();
-        if (language == "English" && greeting is ("hi" or "hello" or "hey" or "hello nova" or "hello nova, how are you" or "how are you"))
+        string greeting = text.Trim().TrimEnd('.', '!', '?').Replace(",", "").ToLowerInvariant();
+        if (language == "English" && greeting is ("hi" or "hello" or "hey" or "hello nova"
+            or "hello nova how are you" or "hello noval how are you" or "how are you"))
             return ["Hey, I'm here."];
         if (language == "French" && greeting is ("salut" or "bonjour" or "salut nova" or "bonjour nova" or "ça va"))
             return ["Salut, je suis là."];
