@@ -393,6 +393,7 @@ public sealed class LaunchGoldenSeamTests : IDisposable
         // OPENCODE_CONFIG_CONTENT (as in B-opencode-acp): record that file, then delete exactly it.
         var config = JsonNode.Parse(start.Environment["OPENCODE_CONFIG_CONTENT"]!)!;
         var instructions = config["instructions"]!.AsArray().Single()!.GetValue<string>();
+        _normalizer.Add(LocalExecutionHost.Shared.Platform.ComputeDataRoot, "<compute-data>");
         _normalizer.Add(Path.GetFileNameWithoutExtension(instructions), "<session-id>");
         var golden = LaunchGoldens.FromStartInfo(start, "opencode.LaunchAcpProcess", launch.Containment, _normalizer);
         golden["instructionFile"] = _normalizer.Apply(File.ReadAllText(instructions));
