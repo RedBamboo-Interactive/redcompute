@@ -7,6 +7,7 @@ using RedCompute.Core.Jobs;
 using RedCompute.Core.Sessions;
 using RedCompute.Core.Storage;
 using RedCompute.NodeLink;
+using RedCompute.NodeLink.Workspaces;
 using RedCompute.PluginSdk;
 using RedCompute.PluginSdk.Hosting;
 using RedCompute.PluginSdk.Hosting.Local;
@@ -186,8 +187,8 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
         if (workspace is not null && workspace.Provider.GetSessionInfo(runtimeId) is { } info && Matches(info, runtimeId, workspace)
             && info.ProviderSessionId == thread.NativeThreadId
             && (info.Status != SessionStatus.Stopped || ScratchAvailable(binding.Scope))
-            && (thread.LaunchTarget?.Workspace is not { } target
-                || workspacePreparer?.IsReady(binding.Scope, target, info.ProjectPath) == true))
+            && (thread.LaunchTarget?.Workspace is not { } target || workspacePreparer is not null
+                && (info.Status == SessionStatus.Active || workspacePreparer.IsReady(binding.Scope, target, info.ProjectPath))))
             return (workspace.Provider, info);
         return (null, null);
     }
@@ -195,6 +196,22 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
     private bool Authorized(SessionRuntimeOperation operation, SessionRuntimeGrant grant)
         => currentPairing() is { } active
            && grant.Verify(active.PinnedControllerKey, active.NodeId, active.RuntimeId, operation, time.GetUtcNow());
+
+    internal async Task<(ISessionProvider? Provider, UnifiedSessionInfo? Info)> FindWorkspaceSaveSessionAsync(
+        WorkspaceMountBinding mount, CancellationToken ct)
+    {
+        if (!mount.Matches(mount.Scope.NodeId)
+            || await queue.ReadRemoteLifecycleStartAsync(mount.Scope, ct) is not { } receipt)
+            return (null, null);
+
+        var thread = JsonSerializer.Deserialize<RemoteSessionLifecycleThread>(receipt.Body, Json);
+        if (thread?.LaunchTarget?.Workspace?.AgentId != mount.AgentId
+            || queue.FindRemoteRuntimeBinding(thread.RuntimeSessionId)?.Scope != mount.Scope)
+            return (null, null);
+
+        // The active provider can receive local save outcomes even while the workspace link is down.
+        return FindLocalSession(thread.RuntimeSessionId);
+    }
 
     private async Task<RemoteLifecycleReceipt> StartAsync(SessionRuntimeGrant grant,
         RemoteSessionLifecycleRequest request, RemoteSessionRuntimeWorkspace workspace)

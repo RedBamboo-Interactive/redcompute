@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
@@ -20,7 +22,8 @@ internal sealed class WinFspWorkspaceMount(FileSystemHost host, Guid workspaceId
     public bool IsMounted => Volatile.Read(ref _host) is not null;
 
     internal static IWorkspaceMount? Open(NodePaths paths, WorkspaceMountBinding binding, Guid workspaceId,
-        Func<WorkspaceProjectionRequest, CancellationToken, Task<WorkspaceProjectionReply>> request)
+        Func<WorkspaceProjectionRequest, CancellationToken, Task<WorkspaceProjectionReply>> request,
+        WorkspaceCommitter? committer, Func<WorkspaceSaveFailure, CancellationToken, Task<bool>> publishFailure)
     {
         var parent = new DirectoryInfo(System.IO.Path.Combine(paths.Data, "workspace-mounts"));
         if (parent.LinkTarget is not null || parent.Exists && (parent.Attributes & FileAttributes.ReparsePoint) != 0)
@@ -36,7 +39,8 @@ internal sealed class WinFspWorkspaceMount(FileSystemHost host, Guid workspaceId
 
         // The on-disk ACL has the owner and primary group WinFsp needs in its descriptor.
         var descriptor = parent.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner | AccessControlSections.Group);
-        var fileSystem = new RemoteWorkspaceFileSystem(binding, workspaceId, request, descriptor.GetSecurityDescriptorBinaryForm());
+        var fileSystem = new RemoteWorkspaceFileSystem(binding, workspaceId, request, descriptor.GetSecurityDescriptorBinaryForm(),
+            committer, publishFailure);
         var host = new FileSystemHost(fileSystem);
         try
         {
@@ -69,11 +73,15 @@ internal sealed class RemoteWorkspaceFileSystem(
     WorkspaceMountBinding binding,
     Guid workspaceId,
     Func<WorkspaceProjectionRequest, CancellationToken, Task<WorkspaceProjectionReply>> request,
-    byte[] security) : FileSystemBase
+    byte[] security,
+    WorkspaceCommitter? committer,
+    Func<WorkspaceSaveFailure, CancellationToken, Task<bool>> publishFailure) : FileSystemBase
 {
     private const uint DirectoryAttribute = 0x10;
     private const uint ReadOnlyAttribute = 0x01;
-    private const uint WritableAccess = 0x10000 | 0x100 | 0x10 | 0x04 | 0x02;
+    private const uint DeleteAccess = 0x10000;
+    private const uint WriteDataAccess = 0x04 | 0x02;
+    private const uint WritableAccess = DeleteAccess | 0x100 | 0x10 | WriteDataAccess;
     private const int AllocationUnit = 4096;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
@@ -119,17 +127,36 @@ internal sealed class RemoteWorkspaceFileSystem(
         fileDesc = null!;
         fileInfo = default;
         normalizedName = fileName;
-        if ((grantedAccess & WritableAccess) != 0) return STATUS_ACCESS_DENIED;
         var (status, entry) = Stat(fileName);
         if (entry is null) return status;
-        fileNode = new OpenFile(Relative(fileName), entry);
-        fileInfo = Info(entry);
+        var path = Relative(fileName);
+        var open = new OpenFile(path, entry);
+        if ((grantedAccess & WritableAccess) != 0)
+        {
+            if (committer is null || !CanWrite(entry) || (grantedAccess & DeleteAccess) != 0
+                || (grantedAccess & WriteDataAccess) == 0)
+                return STATUS_ACCESS_DENIED;
+
+            byte[] initial = [];
+            if (entry.Size > 0)
+            {
+                (status, initial) = Exchange(new(binding, WorkspaceProjectionOperation.Read, path, Length: (int)entry.Size));
+                if (status != STATUS_SUCCESS) return status;
+                if (initial.LongLength != entry.Size) return STATUS_UNEXPECTED_IO_ERROR;
+            }
+            open.Write = new WorkspaceBufferedWrite(committer, new(binding, WorkspaceProjectionOperation.Commit, path,
+                OperationId: Guid.NewGuid(), PageId: entry.PageId, BaseRevision: entry.Revision, WorkspaceId: workspaceId), initial);
+            open.Writer = CaptureWriter();
+        }
+        fileNode = open;
+        fileInfo = OpenInfo(open);
         return STATUS_SUCCESS;
     }
 
     public override int GetFileInfo(object fileNode, object fileDesc, out VolumeFileInfo fileInfo)
     {
-        fileInfo = Info(((OpenFile)fileNode).Entry);
+        var open = (OpenFile)fileNode;
+        lock (open) fileInfo = OpenInfo(open);
         return STATUS_SUCCESS;
     }
 
@@ -140,6 +167,17 @@ internal sealed class RemoteWorkspaceFileSystem(
         var open = (OpenFile)fileNode;
         if (open.Entry.Directory) return STATUS_FILE_IS_A_DIRECTORY;
         if (length == 0) return STATUS_SUCCESS;
+        if (open.Write is { } write)
+        {
+            lock (open)
+            {
+                if (offset >= (ulong)write.Content.Length) return STATUS_END_OF_FILE;
+                var available = (int)Math.Min(length, (ulong)write.Content.Length - offset);
+                Marshal.Copy(write.Content, (int)offset, buffer, available);
+                bytesTransferred = (uint)available;
+                return STATUS_SUCCESS;
+            }
+        }
         if (offset >= (ulong)open.Entry.Size) return STATUS_END_OF_FILE;
         var count = (int)Math.Min(length, (uint)WorkspaceProjectionProtocol.MaxBodyBytes);
         var (status, body) = Exchange(new(binding, WorkspaceProjectionOperation.Read, open.Path, (long)offset, count));
@@ -151,6 +189,113 @@ internal sealed class RemoteWorkspaceFileSystem(
         return STATUS_SUCCESS;
     }
 
+    public override int Write(object fileNode, object fileDesc, IntPtr buffer, ulong offset, uint length,
+        bool writeToEndOfFile, bool constrainedIo, out uint bytesTransferred, out VolumeFileInfo fileInfo)
+    {
+        var open = (OpenFile)fileNode;
+        lock (open)
+        {
+            bytesTransferred = 0;
+            fileInfo = OpenInfo(open);
+            if (open.Write is not { } write) return STATUS_ACCESS_DENIED;
+            if (writeToEndOfFile) offset = (ulong)write.Content.Length;
+            if (constrainedIo)
+            {
+                if (offset >= (ulong)write.Content.Length) return STATUS_SUCCESS;
+                length = (uint)Math.Min(length, (ulong)write.Content.Length - offset);
+            }
+            if (length == 0) return STATUS_SUCCESS;
+            if (offset > WorkspaceProjectionProtocol.MaxBodyBytes
+                || length > WorkspaceProjectionProtocol.MaxBodyBytes - offset) return STATUS_DISK_FULL;
+
+            var content = new byte[Math.Max(write.Content.Length, (int)(offset + length))];
+            write.Content.CopyTo(content, 0);
+            Marshal.Copy(buffer, content, (int)offset, (int)length);
+            if (!write.Replace(content)) return STATUS_UNEXPECTED_IO_ERROR;
+            bytesTransferred = length;
+            fileInfo = OpenInfo(open);
+            return STATUS_SUCCESS;
+        }
+    }
+
+    public override int Overwrite(object fileNode, object fileDesc, uint fileAttributes, bool replaceFileAttributes,
+        ulong allocationSize, out VolumeFileInfo fileInfo)
+        => SetFileSize(fileNode, fileDesc, 0, false, out fileInfo);
+
+    public override int SetFileSize(object fileNode, object fileDesc, ulong newSize, bool setAllocationSize,
+        out VolumeFileInfo fileInfo)
+    {
+        var open = (OpenFile)fileNode;
+        lock (open)
+        {
+            fileInfo = OpenInfo(open);
+            if (open.Write is not { } write) return STATUS_ACCESS_DENIED;
+            if (newSize > WorkspaceProjectionProtocol.MaxBodyBytes) return STATUS_DISK_FULL;
+            if (newSize == (ulong)write.Content.Length || setAllocationSize && newSize >= (ulong)write.Content.Length)
+                return STATUS_SUCCESS;
+
+            var content = new byte[(int)newSize];
+            write.Content.AsSpan(0, Math.Min(write.Content.Length, content.Length)).CopyTo(content);
+            if (!write.Replace(content)) return STATUS_UNEXPECTED_IO_ERROR;
+            fileInfo = OpenInfo(open);
+            return STATUS_SUCCESS;
+        }
+    }
+
+    public override int Flush(object fileNode, object fileDesc, out VolumeFileInfo fileInfo)
+    {
+        fileInfo = default;
+        if (fileNode is not OpenFile open) return STATUS_SUCCESS;
+        lock (open)
+        {
+            var status = Commit(open);
+            fileInfo = OpenInfo(open);
+            return status;
+        }
+    }
+
+    public override void Cleanup(object fileNode, object fileDesc, string fileName, uint flags)
+    {
+        var open = (OpenFile)fileNode;
+        lock (open) _ = Commit(open);
+    }
+
+    private int Commit(OpenFile open)
+    {
+        if (open.Write is not { } write) return STATUS_SUCCESS;
+        var result = write.FlushAsync(CancellationToken.None).GetAwaiter().GetResult();
+        if (result.Committed) return STATUS_SUCCESS;
+        if (open.Writer is { } writer && !open.Reported && result.StatusCode != 507)
+        {
+            var reason = result.Error switch
+            {
+                "workspace_revision_conflict" => "workspace_revision_conflict",
+                "workspace_unavailable" or "workspace_save_unconfirmed" => "workspace_save_unconfirmed",
+                _ => "workspace_save_failed",
+            };
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            try
+            {
+                open.Reported = publishFailure(new(binding, workspaceId, write.OperationId, open.Path,
+                    writer.OpenedAt, reason, writer.Pid, writer.CreatedUtcTicks), deadline.Token)
+                    .WaitAsync(deadline.Token).GetAwaiter().GetResult();
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or OperationCanceledException) { }
+        }
+        return STATUS_UNEXPECTED_IO_ERROR;
+    }
+
+    private (int Pid, long CreatedUtcTicks, DateTimeOffset OpenedAt)? CaptureWriter()
+    {
+        var pid = unchecked((int)GetOperationProcessId());
+        if (pid <= 0) return null;
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            return (pid, process.StartTime.ToUniversalTime().Ticks, DateTimeOffset.UtcNow);
+        }
+        catch (Exception error) when (error is Win32Exception or InvalidOperationException or ArgumentException) { return null; }
+    }
 
     public override int ReadDirectory(object fileNode, object fileDesc, string pattern, string marker,
         IntPtr buffer, uint length, out uint bytesTransferred)
@@ -246,13 +391,19 @@ internal sealed class RemoteWorkspaceFileSystem(
 
     private static string Relative(string nativePath) => nativePath.Trim('\\').Replace('\\', '/');
 
-    private static VolumeFileInfo Info(WorkspaceProjectionEntry entry)
+    private bool CanWrite(WorkspaceProjectionEntry entry) => committer is not null && entry is
+        { Directory: false, Writable: true, PageId: { } id, Revision: > 0, Size: <= WorkspaceProjectionProtocol.MaxBodyBytes }
+        && id != Guid.Empty;
+
+    private VolumeFileInfo OpenInfo(OpenFile open) => Info(open.Entry, open.Write?.Content.LongLength);
+
+    private VolumeFileInfo Info(WorkspaceProjectionEntry entry, long? writtenSize = null)
     {
         var updated = (ulong)entry.Updated.ToFileTime();
-        var size = (ulong)entry.Size;
+        var size = (ulong)(writtenSize ?? entry.Size);
         return new VolumeFileInfo
         {
-            FileAttributes = entry.Directory ? DirectoryAttribute : ReadOnlyAttribute,
+            FileAttributes = entry.Directory ? DirectoryAttribute : CanWrite(entry) ? 0x80u : ReadOnlyAttribute,
             FileSize = entry.Directory ? 0 : size,
             AllocationSize = entry.Directory ? 0 : (size + AllocationUnit - 1) / AllocationUnit * AllocationUnit,
             CreationTime = (ulong)entry.Created.ToFileTime(),
@@ -265,6 +416,9 @@ internal sealed class RemoteWorkspaceFileSystem(
 
     private sealed record OpenFile(string Path, WorkspaceProjectionEntry Entry)
     {
+        internal WorkspaceBufferedWrite? Write;
+        internal (int Pid, long CreatedUtcTicks, DateTimeOffset OpenedAt)? Writer;
+        internal bool Reported;
         internal IReadOnlyList<WorkspaceProjectionEntry>? Listing;
         internal DirectoryBuffer? Buffer;
     }

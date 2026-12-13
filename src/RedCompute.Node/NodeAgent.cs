@@ -365,7 +365,9 @@ public sealed class NodeAgent : IAsyncDisposable
         });
 #if LEAF_NODE_WINFSP
         await using var projection = secure is not null && OperatingSystem.IsWindows()
-            ? new WorkspaceNodeProjection(_env.Paths, pairing.NodeId, () => client.Session) : null;
+            ? new WorkspaceNodeProjection(_env.Paths, pairing.NodeId,
+                Guid.TryParseExact(pairing.ServerInstallId, "N", out var installation) && installation != Guid.Empty ? installation : null,
+                () => client.Session) : null;
         Volatile.Write(ref _workspaceProjection, projection);
 #endif
         client.StatusChanged += (status, reason) => OnClientStatus(client, status, reason);

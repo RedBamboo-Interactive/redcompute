@@ -63,6 +63,51 @@ public sealed class WorkspaceCommitterTests
         Assert.NotNull(store.Read(scope, operation.OperationId!.Value));
     }
 
+    [Fact]
+    public async Task A_close_only_save_commits_once_and_keeps_the_losing_handle_bytes()
+    {
+        using var fixture = new ScratchFixture();
+        var (operation, scope) = CreateDraft();
+        var original = "original"u8.ToArray();
+        var server = original;
+        uint revision = 42;
+        var attempts = 0;
+        var recovery = fixture.Open();
+        var committer = new WorkspaceCommitter(recovery, (sent, content, _) =>
+        {
+            attempts++;
+            Assert.Equal(content.ToArray(), fixture.Open().Read(scope, sent.OperationId!.Value)?.Content);
+            if (sent.BaseRevision != revision)
+                return Task.FromResult(WorkspaceProjectionReply.Error(409, "workspace_revision_conflict"));
+            server = content.ToArray();
+            return Task.FromResult(new WorkspaceProjectionReply(new(200, Revision: ++revision, WorkspaceId: scope.WorkspaceId), []));
+        });
+
+        var first = new WorkspaceBufferedWrite(committer, operation, original);
+        Assert.True(first.Replace("intermediate"u8.ToArray()));
+        Assert.True(first.Replace("winning UTF-8 ü"u8.ToArray()));
+        Assert.Equal("winning UTF-8 ü"u8.ToArray(), fixture.Open().Read(scope, operation.OperationId!.Value)?.Content);
+        Assert.Equal(original, server);
+
+        Assert.Equal(43u, (await first.FlushAsync(default)).Revision);
+        Assert.True((await first.FlushAsync(default)).Committed);
+        Assert.Equal(1, attempts);
+        Assert.Equal("winning UTF-8 ü"u8.ToArray(), server);
+        Assert.Null(recovery.Read(scope, operation.OperationId!.Value));
+
+        var competing = operation with { OperationId = Guid.NewGuid() };
+        var second = new WorkspaceBufferedWrite(committer, competing, original);
+        var losing = "losing UTF-8 é"u8.ToArray();
+        Assert.True(second.Replace(losing));
+        var failure = await second.FlushAsync(default);
+        Assert.Equal("workspace_revision_conflict", failure.Error);
+        Assert.Equal(failure, await second.FlushAsync(default));
+        Assert.False(second.Replace("unexpected change"u8.ToArray()));
+        Assert.Equal(2, attempts);
+        Assert.Equal("winning UTF-8 ü"u8.ToArray(), server);
+        Assert.Equal(losing, fixture.Open().Read(scope, competing.OperationId!.Value)?.Content);
+    }
+
     private static (WorkspaceProjectionRequest Operation, WorkspaceRecoveryScope Scope) CreateDraft()
     {
         var agent = Guid.NewGuid();

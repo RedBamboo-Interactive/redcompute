@@ -14,6 +14,18 @@ internal sealed class WorkspaceCommitter(
     WorkspaceWriteRecoveryStore recovery,
     Func<WorkspaceProjectionRequest, ReadOnlyMemory<byte>, CancellationToken, Task<WorkspaceProjectionReply>> exchange)
 {
+    internal void Stage(WorkspaceProjectionRequest request, ReadOnlyMemory<byte> content, bool replaceUnsent)
+        => recovery.Stage(Draft(request, content), replaceUnsent);
+
+    private static WorkspaceWriteDraft Draft(WorkspaceProjectionRequest request, ReadOnlyMemory<byte> content)
+    {
+        var binding = request.Binding;
+        var scope = new WorkspaceRecoveryScope(binding.AgentId, request.WorkspaceId!.Value, binding.Scope.LogicalSessionId,
+            binding.Scope.Generation, binding.Scope.OwnerId, binding.Scope.RuntimeId);
+        return new(request.OperationId!.Value, scope, request.Path, request.BaseRevision!.Value, content.ToArray(),
+            request.PageId!.Value);
+    }
+
     internal async Task<WorkspaceCommitOutcome> CommitAsync(WorkspaceProjectionRequest request,
         ReadOnlyMemory<byte> content, CancellationToken ct)
     {
@@ -21,11 +33,8 @@ internal sealed class WorkspaceCommitter(
             || request.Length != content.Length)
             throw new ArgumentException("The workspace save attempt is invalid.", nameof(request));
 
-        var binding = request.Binding;
-        var scope = new WorkspaceRecoveryScope(binding.AgentId, request.WorkspaceId!.Value, binding.Scope.LogicalSessionId,
-            binding.Scope.Generation, binding.Scope.OwnerId, binding.Scope.RuntimeId);
-        var draft = new WorkspaceWriteDraft(request.OperationId!.Value, scope, request.Path, request.BaseRevision!.Value,
-            content.ToArray(), request.PageId!.Value);
+        var draft = Draft(request, content);
+        var scope = draft.Scope;
         try { recovery.Stage(draft); }
         catch (InvalidOperationException) { return new(409, "workspace_operation_conflict"); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using RedCompute.Node.Control;
 using RedCompute.NodeLink;
 using RedCompute.NodeLink.Workspaces;
 
@@ -7,10 +8,17 @@ namespace RedCompute.Node.Workspaces;
 
 /// <summary>The Windows node resolves signed session references through the paired controller and owns the mount.</summary>
 internal sealed class WorkspaceNodeProjection(
-    NodePaths paths, string nodeId, Func<LinkSession?> currentLink) : IAsyncDisposable
+    NodePaths paths, string nodeId, Guid? installationId, Func<LinkSession?> currentLink) : IAsyncDisposable
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private WorkspaceMountBroker? _broker;
+    private WorkspaceCommitter? _committer;
+
+    private WorkspaceCommitter? Committer()
+        => installationId is { } installation
+            ? LazyInitializer.EnsureInitialized(ref _committer, () =>
+                new WorkspaceCommitter(new WorkspaceWriteRecoveryStore(paths, installation, nodeId), ExchangeAsync))
+            : null;
 
     internal static bool NativeAvailable()
     {
@@ -47,19 +55,26 @@ internal sealed class WorkspaceNodeProjection(
             () => currentLink() is { } link && WorkspaceProjectionProtocol.Available(link),
             async (mount, token) =>
             {
-                var reply = await ExchangeAsync(new(mount, WorkspaceProjectionOperation.Probe), token);
+                var reply = await ExchangeAsync(new(mount, WorkspaceProjectionOperation.Probe), default, token);
                 return reply.Status is { StatusCode: 200, WorkspaceId: { } id } ? id : null;
             },
-            (mount, workspaceId, _) => Task.FromResult(OperatingSystem.IsWindows() ? WinFspWorkspaceMount.Open(paths, mount, workspaceId, ExchangeAsync) : null)));
+            (mount, workspaceId, _) => Task.FromResult(OperatingSystem.IsWindows()
+                ? WinFspWorkspaceMount.Open(paths, mount, workspaceId,
+                    (operation, token) => ExchangeAsync(operation, default, token), Committer(), PublishFailureAsync)
+                : null)));
         var reply = await broker.HandleAsync(request, ct);
         return JsonSerializer.SerializeToNode(reply, Json)!.AsObject();
     }
 
-    private async Task<WorkspaceProjectionReply> ExchangeAsync(WorkspaceProjectionRequest request, CancellationToken ct)
+    private Task<bool> PublishFailureAsync(WorkspaceSaveFailure failure, CancellationToken ct)
+        => WorkspaceSaveFailurePipe.SendAsync(ControlChannel.PipeName(paths), failure, ct);
+
+    private async Task<WorkspaceProjectionReply> ExchangeAsync(WorkspaceProjectionRequest request,
+        ReadOnlyMemory<byte> bytes, CancellationToken ct)
     {
         if (currentLink() is not { } link || !WorkspaceProjectionProtocol.Available(link))
             return WorkspaceProjectionReply.Error(503, "workspace_unavailable");
-        try { return await WorkspaceProjectionLink.ExchangeAsync(link, request, ReadOnlyMemory<byte>.Empty, ct); }
+        try { return await WorkspaceProjectionLink.ExchangeAsync(link, request, bytes, ct); }
         catch (LinkChannelResetException) { return WorkspaceProjectionReply.Error(503, "workspace_unavailable"); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {

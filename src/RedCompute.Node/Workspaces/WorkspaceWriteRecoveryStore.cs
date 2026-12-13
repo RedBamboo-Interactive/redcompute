@@ -32,7 +32,7 @@ internal sealed class WorkspaceWriteRecoveryStore
     }
 
     /// <summary>Persists the exact attempt before it is sent. A changed attempt must use a new operation ID.</summary>
-    internal void Stage(WorkspaceWriteDraft draft)
+    internal void Stage(WorkspaceWriteDraft draft, bool replaceUnsent = false)
     {
         if (!IsValid(draft))
             throw new ArgumentException("Invalid workspace recovery candidate.", nameof(draft));
@@ -49,11 +49,12 @@ internal sealed class WorkspaceWriteRecoveryStore
             RecoverUnpublishedFile(path, draft.OperationId);
             if (ReadFile(path, draft.OperationId) is { } existing)
             {
-                if (existing.Scope == draft.Scope && existing.RelativePath == draft.RelativePath
-                    && existing.BaseRevision == draft.BaseRevision && existing.PageId == draft.PageId
-                    && existing.Content.AsSpan().SequenceEqual(draft.Content))
+                var sameTarget = existing.Scope == draft.Scope && existing.RelativePath == draft.RelativePath
+                    && existing.BaseRevision == draft.BaseRevision && existing.PageId == draft.PageId;
+                if (sameTarget && existing.Content.AsSpan().SequenceEqual(draft.Content))
                     return;
-                throw new InvalidOperationException("This workspace operation already has a different candidate.");
+                if (!replaceUnsent || !sameTarget)
+                    throw new InvalidOperationException("This workspace operation already has a different candidate.");
             }
 
             long used = 0;
@@ -61,6 +62,7 @@ internal sealed class WorkspaceWriteRecoveryStore
             foreach (var file in new DirectoryInfo(_root).EnumerateFiles())
             {
                 RefuseLink(file);
+                if (file.FullName.Equals(path, StringComparison.Ordinal)) continue;
                 used += file.Length;
                 entries++;
             }

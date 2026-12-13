@@ -1,4 +1,6 @@
+using RedCompute.App.Services.Nodes;
 using RedCompute.Core.Sessions;
+using RedCompute.NodeLink.Workspaces;
 using RedCompute.PluginSdk;
 using RedCompute.PluginSdk.Hosting;
 
@@ -34,13 +36,39 @@ public sealed partial class SessionInputQueueService
     internal async Task<SessionInputQueueItem?> AdmitWorkspaceSaveNoticeAsync(LocalWorkspaceSaveNotice notice,
         IEnumerable<UnifiedSessionInfo> liveSessions, IHostContainment containment, CancellationToken ct)
     {
-        if (FindWorkspaceSaveWriter(notice, liveSessions, containment) is not { } target
-            || target.Provider.GetExactSteeringTurn(target.Session.Id) is not { Length: > 0 } nativeTurn
-            || _store.GetOpenWorkspaceWriterTurn(target.Session.Id)?.TurnId != target.Turn.TurnId
-            || target.Provider.GetExactSteeringTurn(target.Session.Id) != nativeTurn)
+        if (FindWorkspaceSaveWriter(notice, liveSessions, containment) is not { } target) return null;
+        return await AdmitFencedWorkspaceSaveAsync(notice.Outcome, target.Provider, target.Session, target.Turn, ct);
+    }
+
+    internal async Task<bool> AdmitRemoteWorkspaceSaveAsync(WorkspaceSaveFailure failure, RemoteSessionLifecycleRuntime runtime,
+        IHostContainment containment, CancellationToken ct)
+    {
+        if (!failure.IsValid || _deliveryPaused() || failure.OccurredAt > DateTimeOffset.UtcNow.AddSeconds(1))
+            return false;
+        var (provider, session) = await runtime.FindWorkspaceSaveSessionAsync(failure.Binding, ct);
+        var writer = new LocalWorkspaceWriter(failure.WriterPid, failure.WriterCreatedUtcTicks);
+        if (provider is null || session?.Status != SessionStatus.Active || session.StartedAt > failure.OccurredAt
+            || session.UserId != failure.Binding.Scope.OwnerId || HasStopIntent(session.Id)
+            || session.WorkspaceWriterRootPid is not { } rootPid
+            || !WorkspaceSaveParticipation.OwnsWriter(containment.FindByRoot(rootPid), writer)
+            || _store.GetOpenWorkspaceWriterTurn(session.Id) is not { ActiveSeen: true } turn
+            || turn.OpenedAt > failure.OccurredAt)
+            return false;
+
+        var notice = new WorkspaceSaveNotice(failure.OperationId, failure.Binding.AgentId, failure.WorkspaceId,
+            failure.OccurredAt, failure.Reason, failure.RelativePath);
+        return await AdmitFencedWorkspaceSaveAsync(notice, provider, session, turn, ct) is not null;
+    }
+
+    private async Task<SessionInputQueueItem?> AdmitFencedWorkspaceSaveAsync(WorkspaceSaveNotice notice,
+        ISessionProvider provider, UnifiedSessionInfo session, SessionTurnRecord turn, CancellationToken ct)
+    {
+        if (provider.GetExactSteeringTurn(session.Id) is not { Length: > 0 } nativeTurn
+            || _store.GetOpenWorkspaceWriterTurn(session.Id)?.TurnId != turn.TurnId
+            || provider.GetExactSteeringTurn(session.Id) != nativeTurn)
             return null;
 
-        var submission = WorkspaceSaveParticipation.Submission(notice.Outcome, target.Session, new(target.Turn.TurnId, nativeTurn));
+        var submission = WorkspaceSaveParticipation.Submission(notice, session, new(turn.TurnId, nativeTurn));
         var admitted = await AdmitAsync(submission, ct, waitForDelivery: false);
         return admitted.Item;
     }

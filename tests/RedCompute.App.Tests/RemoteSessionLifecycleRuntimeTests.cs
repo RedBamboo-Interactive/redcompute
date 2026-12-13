@@ -17,6 +17,8 @@ using RedCompute.Core.Storage;
 using RedCompute.Node;
 using RedCompute.NodeLink;
 using RedCompute.NodeLink.Noise;
+using RedCompute.NodeLink.Workspaces;
+using RedCompute.PluginSdk.Hosting;
 using RedCompute.PluginSdk;
 using Xunit;
 
@@ -716,8 +718,119 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
     }
 
 
+    [Fact]
+    public async Task Remote_save_receipt_only_reaches_the_original_active_worker_turn()
+    {
+        Directory.CreateDirectory(_root);
+        using var controller = NoiseKeyPair.Generate();
+        var provider = DispatchProxy.Create<IFixtureProvider, Provider>();
+        var probe = (Provider)(object)provider;
+        var agent = Guid.NewGuid();
+        var target = new RemoteSessionLaunchTarget(new(agent), null);
+        var scope = new SessionRuntimeScope("node", "sessions", "workspace-fixture", 0, "owner", target.Reference);
+        var scratch = new LeafNodeScratch(_root);
+        scratch.SetRoot(Path.Combine(_root, "node-scratch"));
+        var attachments = new InputAttachmentStore(_config, Path.Combine(_root, "bytes"), Path.Combine(_root, "input.db"));
+        var queue = new SessionInputQueueStore(_config, attachments);
+        var preparer = new NoticeFixturePreparer(_root);
+        var runtime = new RemoteSessionLifecycleRuntime(queue, () => new("node", "sessions", controller.PublicKey),
+            (s, r, _) => Task.FromResult<RemoteSessionRuntimeWorkspace?>(Workspace(s, r)), TimeProvider.System,
+            configuredWorkspace: Workspace, scratch: scratch, workspacePreparer: preparer);
+
+        var start = new RemoteSessionLifecycleRequest("revision", "probe", LaunchTarget: target);
+        var accepted = await runtime.ApplyAsync(SessionRuntimeOperation.Start, Grant(SessionRuntimeOperation.Start, "start", start));
+        Assert.Equal(201, accepted.Status);
+        var thread = JsonSerializer.Deserialize<RemoteSessionLifecycleThread>(accepted.Body, Json)!;
+        var registry = new CapabilityRegistry();
+        var delivery = new SessionInputQueueService(queue, attachments, registry, null!, new WebSocketBroadcaster(), (_, _) => { })
+        {
+            BindingCommands = new SessionBindingCommands(registry, new SessionBindingTranscriptRoutes(queue)),
+            RemoteRuntimeLookup = runtime.FindLocalSession,
+        };
+        probe.KeepInputActive = true;
+        probe.ExactSteeringTurn = "original-native-turn";
+        probe.Info!.WorkspaceWriterRootPid = 430;
+
+        await OpenTurn("original");
+        var failure = new WorkspaceSaveFailure(new(scope, agent), Guid.NewGuid(), Guid.NewGuid(), "memory/Fixture.md",
+            DateTimeOffset.UtcNow, "workspace_revision_conflict", 431, 500);
+        var containment = DispatchProxy.Create<IHostContainment, NoticeContainment>();
+        var pipe = "leaf-node-fixture-" + Guid.NewGuid().ToString("N");
+        await using var receiver = new RemoteWorkspaceSaveReceiver(pipe, scope.RuntimeId,
+            (message, ct) => delivery.AdmitRemoteWorkspaceSaveAsync(message, runtime, containment, ct));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        preparer.Ready = false;
+
+        var stale = failure with { Binding = failure.Binding with { Scope = scope with { Generation = 1 } } };
+        Assert.False(await WorkspaceSaveFailurePipe.SendAsync(pipe, stale, deadline.Token));
+        Assert.False(await WorkspaceSaveFailurePipe.SendAsync(pipe, failure with { WriterCreatedUtcTicks = 501 }, deadline.Token));
+        Assert.True(await WorkspaceSaveFailurePipe.SendAsync(pipe, failure, deadline.Token));
+        await delivery.ProcessSessionAsync(thread.RuntimeSessionId, default);
+        await delivery.WaitForDeliveryQuiescenceAsync(deadline.Token);
+        var notice = Assert.Single(probe.ExactSteers);
+        Assert.Equal("original-native-turn", notice.Turn);
+        Assert.Contains(failure.OperationId.ToString("N"), notice.Text, StringComparison.Ordinal);
+
+        queue.CloseTurn(thread.RuntimeSessionId, new("Idle", null, SessionTurnOutcomes.Completed, DateTimeOffset.UtcNow, 0));
+        probe.Info.Status = SessionStatus.Idle;
+        probe.ExactSteeringTurn = "next-native-turn";
+        preparer.Ready = true;
+        await OpenTurn("next");
+        Assert.False(await WorkspaceSaveFailurePipe.SendAsync(pipe, failure, deadline.Token));
+        await delivery.ProcessSessionAsync(thread.RuntimeSessionId, default);
+        Assert.Single(probe.ExactSteers);
+
+        RemoteSessionRuntimeWorkspace Workspace(SessionRuntimeScope current, RemoteSessionLifecycleRequest command)
+            => new(current.OwnerId, current.AccessScope, command.Revision, _root, "probe", provider, new("ask", "ask"), null);
+
+        SessionRuntimeGrant Grant(SessionRuntimeOperation kind, string id, object request)
+            => SessionRuntimeGrant.Issue(controller, scope, kind, id, DateTimeOffset.UtcNow.AddSeconds(30),
+                JsonSerializer.SerializeToUtf8Bytes(request, Json));
+
+        async Task OpenTurn(string id)
+        {
+            var command = new
+            {
+                revision = "revision", providerInstanceId = "probe", runtimeSessionId = thread.RuntimeSessionId,
+                nativeThreadId = thread.NativeThreadId, inputUid = id, text = "Fixture input", launchTarget = target,
+            };
+            var reply = await runtime.ApplyAsync(SessionRuntimeOperation.SendInput, Grant(SessionRuntimeOperation.SendInput, id, command));
+            Assert.Equal(202, reply.Status);
+            await delivery.ProcessSessionAsync(thread.RuntimeSessionId, default);
+            queue.MarkTurnActive(thread.RuntimeSessionId);
+            Assert.Equal(id, queue.GetOpenWorkspaceWriterTurn(thread.RuntimeSessionId)?.TurnId);
+        }
+    }
+
+    private sealed class NoticeFixturePreparer(string path) : IRemoteSessionWorkspacePreparer
+    {
+        internal bool Ready { get; set; } = true;
+        public bool IsReady(SessionRuntimeScope scope, WorkspacePlacement workspace, string? currentPath) => Ready;
+        public Task<string?> PrepareAsync(SessionRuntimeScope scope, WorkspacePlacement workspace, CancellationToken ct)
+            => Task.FromResult<string?>(path);
+    }
+
+    public class NoticeContainment : DispatchProxy
+    {
+        protected override object? Invoke(MethodInfo? method, object?[]? args)
+            => method?.Name == nameof(IHostContainment.FindByRoot) && (int)args![0]! == 430
+                ? DispatchProxy.Create<IContainedTree, NoticeProcessTree>() : throw new InvalidOperationException(method?.Name);
+    }
+
+    public class NoticeProcessTree : DispatchProxy
+    {
+        protected override object? Invoke(MethodInfo? method, object?[]? args) => method?.Name switch
+        {
+            "get_IsKept" or "get_IsReaped" => false,
+            nameof(IContainedTree.Tracks) => (int)args![0]! == 431 && (long)args[1]! == 500,
+            nameof(IContainedTree.Refresh) => Array.Empty<(int, long)>(),
+            _ => throw new InvalidOperationException(method?.Name),
+        };
+    }
+
     public void Dispose()
     {
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         if (!Directory.Exists(_root)) return;
         var objects = Path.Combine(_root, "workspace", ".git", "objects");
         if (OperatingSystem.IsWindows() && Directory.Exists(objects))
@@ -749,11 +862,16 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
         });
         public bool LoseStartReply { get; set; }
         public bool KeepInputActive { get; set; }
+        public string? ExactSteeringTurn { get; set; }
+        public List<(string Turn, string Text)> ExactSteers { get; } = [];
 
         protected override object? Invoke(MethodInfo? method, object?[]? args) => method?.Name switch
         {
             "get_ProviderId" => "codex",
-            "get_Capabilities" => SessionCapabilities.PersistentSessions | SessionCapabilities.Resume,
+            "get_Capabilities" => SessionCapabilities.PersistentSessions | SessionCapabilities.Resume
+                | (ExactSteeringTurn is null ? SessionCapabilities.None : SessionCapabilities.SupportsSteering),
+            nameof(ISessionProvider.GetExactSteeringTurn) => ExactSteeringTurn,
+            nameof(ISessionProvider.TrySteerExactTurnAsync) => Steer((string)args![1]!, (string)args[5]!),
             "get_SupportedAccessLevels" => SessionAccessLevels.All,
             nameof(ISessionProvider.GetSessionInfo) => (string?)args![0] == Info?.Id ? Info : null,
             nameof(ISessionProvider.GetSession) => (Info, _messages.ToList()),
@@ -795,6 +913,13 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
             Inputs++;
             LastInputUid = uid;
             if (KeepInputActive) Info!.Status = SessionStatus.Active;
+            return Task.FromResult(SessionInputDeliveryResult.Accepted());
+        }
+
+        private Task<SessionInputDeliveryResult> Steer(string turn, string text)
+        {
+            if (turn != ExactSteeringTurn) return Task.FromResult(SessionInputDeliveryResult.NotSteerable());
+            ExactSteers.Add((turn, text));
             return Task.FromResult(SessionInputDeliveryResult.Accepted());
         }
 

@@ -71,7 +71,7 @@ internal static class WorkspaceSaveParticipation
         return target;
     }
 
-    private static bool OwnsWriter(IContainedTree? tree, LocalWorkspaceWriter writer)
+    internal static bool OwnsWriter(IContainedTree? tree, LocalWorkspaceWriter writer)
     {
         if (tree is null || tree.IsKept || tree.IsReaped)
             return false;

@@ -47,6 +47,7 @@ public class RelayServer
 
     private WebApplication? _app;
     private RemoteSessionRuntimeHost? _remoteSessionRuntime;
+    private RemoteWorkspaceSaveReceiver? _remoteWorkspaceSaves;
     private readonly RedComputeConfig _config;
     private readonly CapabilityRegistry _registry;
     private readonly JobTrackingService _jobTracker;
@@ -636,6 +637,9 @@ public class RelayServer
                 inputQueue.RemoteRuntimeLookup = runtime.FindLocalSession;
                 _remoteSessionRuntime = await RemoteSessionRuntimeHost.StartAsync(runtime, configuration.IsReady,
                     runtimeConfig.Port, ct);
+                if (OperatingSystem.IsWindows() && runtimeConfig.WorkspaceControlPipe is { } savePipe)
+                    _remoteWorkspaceSaves = new(savePipe, runtimeConfig.RuntimeId,
+                        (failure, token) => inputQueue.AdmitRemoteWorkspaceSaveAsync(failure, runtime, localHost.Containment, token));
                 _log($"[Nodes] Session runtime listening at {_remoteSessionRuntime.Address}", null);
             }
             catch (Exception error) when (error is not OperationCanceledException)
@@ -1008,6 +1012,12 @@ public class RelayServer
 
     public async Task StopAsync()
     {
+        if (_remoteWorkspaceSaves is not null)
+        {
+            try { await _remoteWorkspaceSaves.DisposeAsync(); }
+            catch (Exception error) { _log($"[Nodes] Workspace save receiver shutdown: {error.Message}", null); }
+            _remoteWorkspaceSaves = null;
+        }
         if (_remoteSessionRuntime is not null)
         {
             try { await _remoteSessionRuntime.DisposeAsync(); }
