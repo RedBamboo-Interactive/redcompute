@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Fsp;
@@ -33,7 +34,9 @@ internal sealed class WinFspWorkspaceMount(FileSystemHost host, Guid workspaceId
         var target = new DirectoryInfo(path);
         if (target.Exists || target.LinkTarget is not null || File.Exists(path)) return null;
 
-        var fileSystem = new RemoteWorkspaceFileSystem(binding, workspaceId, request, security.GetSecurityDescriptorBinaryForm());
+        // The on-disk ACL has the owner and primary group WinFsp needs in its descriptor.
+        var descriptor = parent.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner | AccessControlSections.Group);
+        var fileSystem = new RemoteWorkspaceFileSystem(binding, workspaceId, request, descriptor.GetSecurityDescriptorBinaryForm());
         var host = new FileSystemHost(fileSystem);
         try
         {
