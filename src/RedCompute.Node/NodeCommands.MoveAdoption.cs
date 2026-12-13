@@ -124,7 +124,11 @@ public sealed partial class NodeCommands
             var store = new AssetStore(env.Paths, env.Time);
             await store.PrepareAdoptionAsync(challenge.NodeId, folder, Require(options, "inventory"), challenge.Catalogue,
                 options.TryGetValue("quota", out var quota) ? ParseSize(quota) : null, ct);
-            env.StateStore.Save(state with { PendingAdoption = pending with { ChallengeSha256 = digest } });
+            env.StateStore.Save(state with { PendingAdoption = pending with
+            {
+                ChallengeSha256 = digest, NodeId = challenge.NodeId,
+                ReceiverInstallId = challenge.ReceiverInstallId, CatalogueSha256 = challenge.Catalogue.Sha256,
+            } });
             env.Audit.Record("local", "asset-store-adoption-prepare", "verified", challenge.NodeId);
             return Print(MoveAdoptionProof.SealCustody(key, digest));
         }

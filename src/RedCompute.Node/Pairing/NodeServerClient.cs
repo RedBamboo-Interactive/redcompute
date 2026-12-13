@@ -81,8 +81,13 @@ public sealed partial class NodeServerClient(HttpMessageHandler? handler = null,
     /// </summary>
     public async Task<NodePairing> PairAsync(string origin, string code, string? name, INodeKeyStore store,
         MachineDescription machine, AgentInfo agent, DateTimeOffset now, CancellationToken ct)
+        => await PairAsync(origin, code, name, store, machine, agent, now, ct, null);
+
+    internal async Task<NodePairing> PairAsync(string origin, string code, string? name, INodeKeyStore store,
+        MachineDescription machine, AgentInfo agent, DateTimeOffset now, CancellationToken ct, PendingMoveAdoption? adoption)
     {
-        using var key = store.Create(origin);
+        using var key = adoption is null ? store.Create(origin) : new NodeKey(adoption.KeyRef, origin,
+            store.Open(adoption.KeyRef, origin) ?? throw new NodeCommandException("key_missing", "The source PC's key is missing."));
         string? pairedNodeId = null;
         try
         {
@@ -109,6 +114,8 @@ public sealed partial class NodeServerClient(HttpMessageHandler? handler = null,
                     ["protocol"] = new JsonObject { ["min"] = LinkProtocol.Supported.Min, ["max"] = LinkProtocol.Supported.Max },
                 },
             };
+
+            if (adoption is not null) request["adoptionNodeId"] = adoption.NodeId;
 
             HttpResponseMessage response;
             try
@@ -138,6 +145,9 @@ public sealed partial class NodeServerClient(HttpMessageHandler? handler = null,
                 if (!ServerOrigin.IsSafePath(linkPath))
                     throw new NodeCommandException("bad_response", $"{origin} named an invalid link path.");
                 var serverInstallId = ReadServerInstallId(origin, body);
+                if (adoption is not null && (nodeId != adoption.NodeId || serverInstallId != adoption.ReceiverInstallId
+                    || body["linkKey"] is not JsonObject))
+                    throw new NodeCommandException("adoption_pairing_mismatch", "The moved Leaf did not return the verified pinned PC pairing.");
                 var fingerprint = NodeCrypto.Fingerprint(spki);
                 var serverFingerprint = body["fingerprint"]?.GetValue<string>();
                 if (serverFingerprint is not null && !string.Equals(serverFingerprint, fingerprint, StringComparison.OrdinalIgnoreCase))
@@ -172,7 +182,7 @@ public sealed partial class NodeServerClient(HttpMessageHandler? handler = null,
                 };
             }
         }
-        catch
+        catch when (adoption is null)
         {
             if (pairedNodeId is not null)
                 await UnpairAsync(origin, pairedNodeId, key.Key, now, CancellationToken.None);

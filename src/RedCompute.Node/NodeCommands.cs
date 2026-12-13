@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using RedCompute.Node.Assets;
 using RedCompute.Node.Control;
 using RedCompute.Node.Install;
 using RedCompute.Node.Pairing;
@@ -20,6 +21,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
         leaf-node: Leaf Node, which lends this machine to your Leaf as a node
 
           leaf-node pair --server https://<leaf address> --code ABCD-EFGH [--name <name>] [--allow-file-key]
+          leaf-node pair --server https://<receiving Leaf> --code ABCD-EFGH --adopt-source-pc
           leaf-node status
           leaf-node repin --code ABCD-EFGH   (the re-pin code the node's owner made in Leaf)
           leaf-node unpair
@@ -193,13 +195,29 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
             throw new NodeCommandException("already_paired",
                 $"This node is already paired as {existing.NodeId} with {existing.ServerOrigin}. Run leaf-node unpair first.");
 
-        var store = env.KeyStores.ForNewKey(options.ContainsKey("allow-file-key"));
+        var adoption = state.PendingAdoption;
+        if (options.ContainsKey("adopt-source-pc") != (adoption is not null))
+            throw new NodeCommandException("adoption_pairing_required",
+                "Use the moved Leaf's source-PC pairing code with --adopt-source-pc after preparing the original folder.", NodeExitCodes.Refused);
+        AssetStore? assets = null;
+        if (adoption is not null)
+        {
+            if (adoption.ReceiverOrigin != origin || adoption is not { NodeId: { } reservedNode, ReceiverInstallId: not null,
+                ChallengeSha256: not null, CatalogueSha256: { } sha })
+                throw new NodeCommandException("adoption_not_prepared", "Verify the original folder for this Leaf before pairing.", NodeExitCodes.Refused);
+            assets = new AssetStore(env.Paths, env.Time);
+            if (assets.Load(reservedNode) is not { AdoptedFiles: not null } prepared || prepared.AdoptionManifestSha256 != sha)
+                throw new NodeCommandException("adoption_not_prepared", "This PC has no verified original-folder inventory to serve.", NodeExitCodes.Refused);
+        }
+
+        var store = adoption is null ? env.KeyStores.ForNewKey(options.ContainsKey("allow-file-key")) : env.KeyStores.ForKeyRef(adoption.KeyRef);
         var info = env.Host.Platform.Info;
         var machine = new MachineDescription(
             options.TryGetValue("name", out var name) && !string.IsNullOrWhiteSpace(name) ? name! : info.MachineName,
             MachineIdentity.MachineIdHash(env.Host), AgentIdentity.Os, AgentIdentity.Arch, info.OsDescription, info.Chassis);
         using var server = env.ServerClient();
-        var pairing = await server.PairAsync(origin, code, machine.Name, store, machine, AgentIdentity.Info, env.Time.GetUtcNow(), ct);
+        var pairing = await server.PairAsync(origin, code, machine.Name, store, machine, AgentIdentity.Info, env.Time.GetUtcNow(), ct, adoption);
+        assets?.Enable(pairing.NodeId, null);
         env.StateStore.Save(new NodeState { Pairing = pairing });
         env.Audit.Record("local", "pair", "paired", pairing.NodeId);
         env.Log.Info($"Paired as {pairing.NodeId} with {origin} (key in {pairing.CredentialStore}).");

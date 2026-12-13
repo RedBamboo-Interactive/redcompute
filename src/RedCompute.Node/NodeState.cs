@@ -20,7 +20,8 @@ public sealed record NodeState
     public static NodeState Empty { get; } = new();
 }
 
-internal sealed record PendingMoveAdoption(string ReceiverOrigin, string KeyRef, string? ChallengeSha256 = null);
+internal sealed record PendingMoveAdoption(string ReceiverOrigin, string KeyRef, string? ChallengeSha256 = null,
+    string? NodeId = null, string? ReceiverInstallId = null, string? CatalogueSha256 = null);
 
 public sealed record NodePairing
 {
