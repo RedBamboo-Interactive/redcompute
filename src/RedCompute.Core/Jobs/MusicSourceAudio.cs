@@ -18,6 +18,9 @@ public static class MusicSourceAudio
 
     public static bool IsInlineField(string name) => name.Equals(LegacyBase64, StringComparison.OrdinalIgnoreCase);
 
+    public static bool HasStoredSource(Dictionary<string, object?> parameters) =>
+        parameters.Keys.Any(IsInlineField) || UsesAsset(parameters);
+
     // URL and track covers have always accepted sourceAssetId as lineage. Only the asset
     // source form asks Leaf to authorize and read that ID.
     public static bool UsesAsset(Dictionary<string, object?> parameters) =>

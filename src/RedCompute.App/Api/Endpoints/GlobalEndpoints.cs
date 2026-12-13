@@ -333,12 +333,17 @@ public static class GlobalEndpoints
             if (!canRerun)
                 return Results.BadRequest(new { error = "not_rerunnable", message = $"Cannot rerun '{job.CapabilitySlug}' jobs" });
             var generatePath = $"/{job.CapabilitySlug}/generate";
-            var rerunBody = RerunBody(job, nodes);
+            var input = JsonSerializer.Deserialize<Dictionary<string, object?>>(job.InputJson) ?? new();
+            var hasMusicSource = (job.CapabilitySlug == "music-gen" || job.ProviderName == "Suno"
+                || entry?.ActiveProvider is IPluginProvider { ProviderType: "Suno" })
+                && MusicSourceAudio.HasStoredSource(input);
 
             JobProvenance provenance;
             try
             {
                 var captured = await ProvenanceCapture.ResolveAsync(ctx, "/jobs/{id}/rerun");
+                if (hasMusicSource)
+                    LeafMusicSourceAssets.RequireRerunCaller(ctx, captured, job);
                 provenance = captured with
                 {
                     Context = [.. captured.Context,
@@ -350,12 +355,16 @@ public static class GlobalEndpoints
             {
                 return Results.UnprocessableEntity(new { error = "invalid_provenance", message = ex.Message });
             }
+            catch (MusicSourceAssetException ex)
+            {
+                return Results.Json(new { error = ex.Code, message = ex.Message }, statusCode: ex.Status);
+            }
 
             var port = ctx.Connection.LocalPort;
             using var client = new HttpClient();
             var request = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{port}{generatePath}?async")
             {
-                Content = new StringContent(rerunBody, Encoding.UTF8, "application/json")
+                Content = new StringContent(RerunBody(job, nodes, input), Encoding.UTF8, "application/json")
             };
             ApplyRerunCredentials(ctx, request, provenance, id);
 
@@ -744,9 +753,9 @@ public static class GlobalEndpoints
     /// <c>node_not_found</c> for a node that is gone or the caller may not use), never silently on node zero. A job
     /// node zero ran (its id, the legacy id or no id) posts exactly what it did before.
     /// </summary>
-    internal static string RerunBody(JobRecord job, INodeRegistry? nodes)
+    internal static string RerunBody(JobRecord job, INodeRegistry? nodes, Dictionary<string, object?>? input = null)
     {
-        var input = JsonSerializer.Deserialize<Dictionary<string, object?>>(job.InputJson) ?? new();
+        input ??= JsonSerializer.Deserialize<Dictionary<string, object?>>(job.InputJson) ?? new();
         input["name"] = $"Rerun: {job.Name ?? job.CapabilitySlug}";
         input["rationale"] = $"Rerun of job {job.Id}";
         if (RemoteNodeOf(job, nodes) is { } nodeId)

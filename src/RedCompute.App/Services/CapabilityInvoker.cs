@@ -72,7 +72,7 @@ public sealed partial class CapabilityInvoker : ICapabilityInvoker
                 slug, provider.Name, JsonSerializer.Serialize(body), provenance,
                 idempotencyKey, invocation.JobName, invocation.JobRationale, Placement: invocation.Placement);
             if ((slug == "music-gen" || provider is IPluginProvider { ProviderType: "Suno" })
-                && (body.Keys.Any(MusicSourceAudio.IsInlineField) || MusicSourceAudio.UsesAsset(body)))
+                && MusicSourceAudio.HasStoredSource(body))
                 (job, executionParameters) = await AdmitMusicSourceAsync(submission, provider, body, ct);
             else
                 job = _jobs.CreateJob(submission);

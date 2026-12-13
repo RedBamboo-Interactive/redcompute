@@ -29,6 +29,7 @@ namespace RedCompute.App.Tests;
 public sealed class MusicSourceAudioAdmissionTests : IAsyncLifetime
 {
     private const string User = "synthetic-music-owner";
+    private const string OtherUser = "synthetic-other-user";
     private const string ProviderToken = "test-provider-key-never-leaf";
     private const string AssetId = "f05ee7ba-aab3-4572-b940-c7549712c815.wav";
     private readonly string _root = Path.Combine(Path.GetTempPath(), $"music-source-{Guid.NewGuid():N}");
@@ -43,6 +44,7 @@ public sealed class MusicSourceAudioAdmissionTests : IAsyncLifetime
     private SunoProvider _provider = null!;
     private JobTrackingService _jobs = null!;
     private string _bearer = null!;
+    private string _otherBearer = null!;
     private string _assetOwner = User;
     private string _storageKind = "regular";
     private string _recordContentType = "audio/wav";
@@ -52,6 +54,7 @@ public sealed class MusicSourceAudioAdmissionTests : IAsyncLifetime
     private bool _failUpload;
     private bool _failProvider;
     private int _uploads;
+    private int _jobsBeforeUpload;
     private int _recordReads;
     private int _byteReads;
     private int _providerCalls;
@@ -65,20 +68,16 @@ public sealed class MusicSourceAudioAdmissionTests : IAsyncLifetime
         using (var db = OpenDb()) db.Database.EnsureCreated();
         _jobs = new JobTrackingService(OpenDb);
         var jwt = new JwtService(_options);
-        var identity = new ExecutionIdentity(ExecutionIdentity.CurrentSchemaVersion, Guid.NewGuid().ToString(),
-            new ExecutionAppIdentity("synthetic-music", "Synthetic music"),
-            new ExecutionActorIdentity("agent", Guid.NewGuid().ToString(), "Synthetic agent"),
-            new ExecutionBeneficiaryIdentity("user", User), []);
-        _bearer = jwt.GenerateExecutionToken(identity, new ExecutionPrincipal(User, "user@example.test", "Synthetic user", []),
-            DateTimeOffset.UtcNow.AddMinutes(5));
+        _bearer = ExecutionBearer(jwt, User);
+        _otherBearer = ExecutionBearer(jwt, OtherUser, ["admin"]);
 
         var leafBuilder = CreateBuilder();
         _leaf = leafBuilder.Build();
         _leaf.MapPost("/api/assets/upload", async (HttpContext context) =>
         {
-            AssertCaller(context, jwt);
-            Assert.Empty(OpenDbAndReadJobs());
             Interlocked.Increment(ref _uploads);
+            AssertCaller(context, jwt);
+            Assert.Equal(_jobsBeforeUpload, OpenDbAndReadJobs().Length);
             if (_failUpload) return Results.StatusCode(503);
             var form = await context.Request.ReadFormAsync();
             var file = Assert.Single(form.Files);
@@ -90,14 +89,14 @@ public sealed class MusicSourceAudioAdmissionTests : IAsyncLifetime
         });
         _leaf.MapGet($"/api/assets/{AssetId}/record", (HttpContext context) =>
         {
-            AssertCaller(context, jwt);
             Interlocked.Increment(ref _recordReads);
+            AssertCaller(context, jwt);
             return _recordStatus == HttpStatusCode.OK ? Results.Json(Record()) : Results.StatusCode((int)_recordStatus);
         });
         _leaf.MapGet($"/api/assets/{AssetId}", (HttpContext context) =>
         {
-            AssertCaller(context, jwt);
             Interlocked.Increment(ref _byteReads);
+            AssertCaller(context, jwt);
             return Results.Bytes(_storedBytes ?? _audio, "audio/wav");
         });
         _leaf.MapGet("/api/entity-types/{slug}", (string slug) => Results.Ok(new { }));
@@ -156,6 +155,16 @@ public sealed class MusicSourceAudioAdmissionTests : IAsyncLifetime
         _jobs = new JobTrackingService(OpenDb);
         Assert.Equal(1, _jobs.RecoverOrphanedJobs());
         await StartComputeAsync();
+    }
+
+    private static string ExecutionBearer(JwtService jwt, string user, string[]? roles = null)
+    {
+        var identity = new ExecutionIdentity(ExecutionIdentity.CurrentSchemaVersion, Guid.NewGuid().ToString(),
+            new ExecutionAppIdentity("synthetic-music", "Synthetic music"),
+            new ExecutionActorIdentity("agent", Guid.NewGuid().ToString(), "Synthetic agent"),
+            new ExecutionBeneficiaryIdentity("user", user), []);
+        return jwt.GenerateExecutionToken(identity, new ExecutionPrincipal(user, "user@example.test", "Synthetic user", roles ?? []),
+            DateTimeOffset.UtcNow.AddMinutes(5));
     }
 
     [Fact]
@@ -230,6 +239,122 @@ public sealed class MusicSourceAudioAdmissionTests : IAsyncLifetime
         Assert.All(_providerUploads, bytes => Assert.Equal(_audio, bytes));
         Assert.Equal(legacy.InputJson, _jobs.GetJob(legacy.Id)!.InputJson);
         await AssertCompactMirrorsAsync([failed, completed]);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Stored_source_rerun_requires_the_original_user_even_for_another_signed_admin(bool inlineOnly)
+    {
+        var input = Inline(inlineOnly ? null : AssetId);
+        if (!inlineOnly)
+        {
+            input.Remove(MusicSourceAudio.LegacyBase64);
+            input[MusicSourceAudio.SizeBytes] = _audio.Length;
+        }
+        // The inline-only row predates provenance. The reference row uses verified creation
+        // provenance alone so both historical and current beneficiary evidence are exercised.
+        var original = new JobRecord
+        {
+            CapabilitySlug = "music-gen", ProviderName = "Suno", Status = JobStatus.Completed,
+            UserId = inlineOnly ? User : null,
+            CreationProvenance = inlineOnly ? null : StoredProvenance(User, JobProvenanceAssurance.Verified),
+            InputJson = JsonSerializer.Serialize(input),
+        };
+        using (var db = OpenDb()) { db.Jobs.Add(original); db.SaveChanges(); }
+        _jobsBeforeUpload = 1;
+
+        using (var denied = await RerunAsync(original.Id, executionBearer: _otherBearer))
+            await AssertRerunDeniedAsync(original.Id, denied, "source_audio_beneficiary_mismatch");
+
+        using var accepted = await RerunAsync(original.Id);
+        var childId = await JobIdAsync(accepted);
+        await WaitForTerminalAsync(childId, "Completed");
+        var child = _jobs.GetJob(childId)!;
+        Assert.Equal(original.Id, child.ParentJobId);
+        Assert.Equal(User, child.CreationProvenance!.OnBehalfOf.Id);
+        Assert.Equal(inlineOnly ? 1 : 0, _uploads);
+        Assert.Equal(inlineOnly ? 0 : 1, _recordReads);
+        Assert.Equal(inlineOnly ? 0 : 1, _byteReads);
+        Assert.Equal(_audio, Assert.Single(_providerUploads));
+        Assert.Equal(original.InputJson, _jobs.GetJob(original.Id)!.InputJson);
+        await AssertCompactMirrorsAsync([childId]);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("local-default")]
+    [InlineData("asserted")]
+    [InlineData("inferred")]
+    [InlineData("conflicting")]
+    [InlineData("malformed")]
+    public async Task Legacy_inline_rerun_refuses_unverifiable_original_beneficiary(string evidence)
+    {
+        var original = new JobRecord
+        {
+            CapabilitySlug = "music-gen", ProviderName = "Suno", Status = JobStatus.Completed,
+            InputJson = JsonSerializer.Serialize(Inline()),
+        };
+        switch (evidence)
+        {
+            case "local-default": original.UserId = "local-user"; break;
+            case "asserted":
+            case "inferred":
+                original.UserId = User;
+                original.CreationProvenance = StoredProvenance(User, evidence == "asserted"
+                    ? JobProvenanceAssurance.Asserted : JobProvenanceAssurance.BackfilledInferred);
+                break;
+            case "conflicting":
+                original.UserId = User;
+                original.CreationProvenance = StoredProvenance(OtherUser, JobProvenanceAssurance.Verified);
+                break;
+            case "malformed": original.UserId = User; original.CreationProvenanceJson = "{"; break;
+        }
+        using (var db = OpenDb()) { db.Jobs.Add(original); db.SaveChanges(); }
+
+        using var response = await RerunAsync(original.Id);
+        await AssertRerunDeniedAsync(original.Id, response, "source_audio_beneficiary_unverifiable");
+    }
+
+    [Fact]
+    public async Task Lineage_only_asset_id_does_not_require_the_original_user_for_a_url_cover_rerun()
+    {
+        var original = new JobRecord
+        {
+            CapabilitySlug = "music-gen", ProviderName = "Suno", Status = JobStatus.Completed, UserId = User,
+            InputJson = JsonSerializer.Serialize(new Dictionary<string, object?>
+            {
+                ["operation"] = "upload_cover", ["uploadUrl"] = "https://files.example.test/source.wav",
+                [MusicSourceAudio.AssetId] = AssetId,
+            }),
+        };
+        using (var db = OpenDb()) { db.Jobs.Add(original); db.SaveChanges(); }
+
+        using var response = await RerunAsync(original.Id, executionBearer: _otherBearer);
+        var childId = await JobIdAsync(response);
+        await WaitForTerminalAsync(childId, "Completed");
+        Assert.Equal(OtherUser, _jobs.GetJob(childId)!.CreationProvenance!.OnBehalfOf.Id);
+        Assert.Equal(0, _recordReads);
+        Assert.Equal(0, _byteReads);
+        Assert.Equal(0, _uploads);
+        Assert.Empty(_providerUploads);
+    }
+
+    private static JobProvenance StoredProvenance(string user, JobProvenanceAssurance assurance)
+        => JobProvenance.DirectRedCompute("POST", "/music-gen/generate", new JobBeneficiary("user", user),
+            requestId: null, correlationId: null) with { Assurance = assurance };
+
+    private async Task AssertRerunDeniedAsync(Guid originalId, HttpResponseMessage response, string code)
+    {
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Equal(code, (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString());
+        Assert.Equal(originalId, Assert.Single(OpenDbAndReadJobs()).Id);
+        using var db = OpenDb();
+        Assert.Empty(db.JobOutbox);
+        Assert.Equal(0, _uploads);
+        Assert.Equal(0, _recordReads);
+        Assert.Equal(0, _byteReads);
+        Assert.Equal(0, _providerCalls);
     }
 
     [Theory]
@@ -441,10 +566,10 @@ public sealed class MusicSourceAudioAdmissionTests : IAsyncLifetime
         return await _client.SendAsync(request);
     }
 
-    private async Task<HttpResponseMessage> RerunAsync(Guid id, bool bearer = true)
+    private async Task<HttpResponseMessage> RerunAsync(Guid id, bool bearer = true, string? executionBearer = null)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, $"/jobs/{id}/rerun");
-        if (bearer) request.Headers.Authorization = new("Bearer", _bearer);
+        if (bearer) request.Headers.Authorization = new("Bearer", executionBearer ?? _bearer);
         else request.Headers.Add("X-System-Reason", "synthetic unsigned rerun");
         return await _client.SendAsync(request);
     }

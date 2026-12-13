@@ -12,6 +12,11 @@ namespace RedCompute.App.Services.Jobs;
 
 internal sealed class LeafMusicSourceAssets(HttpClient http, Func<string> leafUrl)
 {
+    private static readonly HashSet<string> NonUserIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "local-user", "system", "unknown", "service",
+    };
+
     internal static readonly LeafMusicSourceAssets Shared = new(new HttpClient(new SocketsHttpHandler
     {
         AllowAutoRedirect = false,
@@ -31,6 +36,42 @@ internal sealed class LeafMusicSourceAssets(HttpClient http, Func<string> leafUr
             throw new MusicSourceAssetException(403, "source_audio_identity_required", "Source audio requires a signed Leaf bearer for its user beneficiary");
         return header;
     }
+
+    internal static void RequireRerunCaller(HttpContext context, JobProvenance caller, JobRecord parent)
+    {
+        RequireCaller(context, caller);
+        var recordedUser = RecordedBeneficiary(parent);
+        if (recordedUser is null)
+            throw new MusicSourceAssetException(403, "source_audio_beneficiary_unverifiable",
+                "The original job has no verifiable user beneficiary for a source audio rerun");
+        if (!string.Equals(recordedUser, caller.OnBehalfOf.Id, StringComparison.Ordinal))
+            throw new MusicSourceAssetException(403, "source_audio_beneficiary_mismatch",
+                "Only the original job's user beneficiary may rerun its source audio");
+    }
+
+    private static string? RecordedBeneficiary(JobRecord parent)
+    {
+        JobProvenance? provenance;
+        try { provenance = parent.CreationProvenance; }
+        catch (JsonException) { return null; }
+
+        // Job ownership uses the stored user first, then the creation beneficiary. The
+        // pre-provenance owner is also the evidence used by the legacy provenance backfill.
+        if (provenance is null) return IsUserId(parent.UserId) ? parent.UserId : null;
+        if (provenance.OnBehalfOf is not { Kind: "user" } beneficiary || !IsUserId(beneficiary.Id)
+            || (parent.UserId is not null && !string.Equals(parent.UserId, beneficiary.Id, StringComparison.Ordinal)))
+            return null;
+
+        return provenance.Assurance is JobProvenanceAssurance.Verified or JobProvenanceAssurance.BackfilledExact
+            || (provenance.Assurance == JobProvenanceAssurance.Unknown
+                && provenance.Origin?.Entrypoint?.Kind == "legacy" && IsUserId(parent.UserId))
+            ? parent.UserId ?? beneficiary.Id
+            : null;
+    }
+
+    private static bool IsUserId(string? id) => !string.IsNullOrWhiteSpace(id)
+        && !id.StartsWith("service:", StringComparison.OrdinalIgnoreCase)
+        && !NonUserIds.Contains(id);
 
     internal async Task<string> UploadAsync(byte[] bytes, string format, string hash, string beneficiary,
         AuthenticationHeaderValue authorization, CancellationToken ct)
