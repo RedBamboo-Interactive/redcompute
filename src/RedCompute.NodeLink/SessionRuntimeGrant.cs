@@ -17,6 +17,7 @@ public enum SessionRuntimeOperation
     SealMoveSource,
     ActivateMove,
     DiscardMove,
+    RetireScratch,
 }
 
 public sealed record SessionRuntimeScope(string NodeId, string RuntimeId, string LogicalSessionId, long Generation,

@@ -48,6 +48,7 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
             ManagedProviderInstances = ["probe"],
         };
         var configuration = new RemoteSessionRuntimeConfiguration(options, instance => instance == "probe" ? provider : null);
+        var clock = new ScratchTestClock();
         var runtime = Open();
         var start = new RemoteSessionLifecycleRequest(revision, "probe", LaunchTarget: target);
         var preview = await runtime.ApplyAsync(SessionRuntimeOperation.Inspect, Grant(SessionRuntimeOperation.Inspect, "preview", start));
@@ -78,13 +79,48 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
         Assert.Equal(1, probe.Resumes);
         Assert.Equal("same scratch", File.ReadAllText(Path.Combine(first, "marker")));
 
+        var retire = new RemoteScratchRetirementRequest(thread.RuntimeSessionId, thread.NativeThreadId, 1);
+        Assert.Equal(409, (await Open().ApplyAsync(SessionRuntimeOperation.RetireScratch,
+            Grant(SessionRuntimeOperation.RetireScratch, "retire", retire))).Status);
+        probe.Info.Status = SessionStatus.Stopped;
+        probe.Info.StopReason = SessionStopReasons.IdleTimeout;
+        Assert.Equal(409, (await Open().ApplyAsync(SessionRuntimeOperation.RetireScratch,
+            Grant(SessionRuntimeOperation.RetireScratch, "retire", retire))).Status);
+        Assert.False(scratch.IsRetired("node", "sessions", "scratch-only", 0));
+
+        probe.Info.StopReason = SessionStopReasons.UserStopped;
+        probe.Record(1, "assistant", "last-reply", "transcript kept");
+        Assert.Equal(409, (await Open().ApplyAsync(SessionRuntimeOperation.RetireScratch,
+            Grant(SessionRuntimeOperation.RetireScratch, "retire", retire with { NativeThreadId = "other" }))).Status);
+        Assert.Equal(202, (await Open().ApplyAsync(SessionRuntimeOperation.RetireScratch,
+            Grant(SessionRuntimeOperation.RetireScratch, "retire", retire))).Status);
+        Assert.True(scratch.IsRetired("node", "sessions", "scratch-only", 0));
+        Assert.True(File.Exists(Path.Combine(first, "marker")));
+        Assert.Equal(409, (await Open().ApplyAsync(SessionRuntimeOperation.Resume,
+            Grant(SessionRuntimeOperation.Resume, "try-after-retirement", resume))).Status);
+        clock.Now = clock.Now.AddHours(1);
+        Assert.Equal(200, (await Open().ApplyAsync(SessionRuntimeOperation.RetireScratch,
+            Grant(SessionRuntimeOperation.RetireScratch, "retire", retire))).Status);
+        Assert.False(Directory.Exists(first));
+        var replay = await Open().ApplyAsync(SessionRuntimeOperation.ReadEvents,
+            Grant(SessionRuntimeOperation.ReadEvents, "read-after-expiry", resume with { AfterSeq = 0, Limit = 10 }));
+        Assert.Equal(200, replay.Status);
+        var entry = Assert.Single(JsonSerializer.Deserialize<RemoteSessionEventPage>(replay.Body, Json)!.Events);
+        Assert.Equal("transcript kept", JsonSerializer.Deserialize<UnifiedMessageRecord>(entry.Event.Body, Json)!.Content);
+
         RemoteSessionLifecycleRuntime Open() => new(
             new SessionInputQueueStore(_config, new(_config, Path.Combine(_root, "bytes"), Path.Combine(_root, "input.db"))),
-            () => new("node", "sessions", controller.PublicKey), configuration.ResolveAsync, TimeProvider.System,
+            () => new("node", "sessions", controller.PublicKey), configuration.ResolveAsync, clock,
             configuredWorkspace: configuration.ResolveConfigured, scratch: scratch);
-        SessionRuntimeGrant Grant(SessionRuntimeOperation operation, string key, RemoteSessionLifecycleRequest request) =>
-            SessionRuntimeGrant.Issue(controller, scope, operation, key, DateTimeOffset.UtcNow.AddSeconds(30),
+        SessionRuntimeGrant Grant<T>(SessionRuntimeOperation operation, string key, T request) =>
+            SessionRuntimeGrant.Issue(controller, scope, operation, key, clock.Now.AddSeconds(30),
                 JsonSerializer.SerializeToUtf8Bytes(request, Json));
+    }
+
+    private sealed class ScratchTestClock : TimeProvider
+    {
+        internal DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
     }
 
     [Fact]

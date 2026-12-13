@@ -48,7 +48,10 @@ public sealed class ManagedScratchUseTests
                 CreateNoWindow = true,
             });
             Assert.NotNull(process);
-            var lease = Assert.Single(Directory.GetFiles(locks));
+            var lease = pairedNode
+                ? Path.Combine(locks, Path.GetFileName(scratch)["session-".Length..])
+                : Assert.Single(Directory.GetFiles(locks));
+            if (pairedNode) Assert.Single(Directory.GetFiles(locks, "*.writer"));
             Assert.Throws<IOException>(() => File.Open(lease, FileMode.Open, FileAccess.ReadWrite, FileShare.None));
 
             process.StandardInput.Close();
@@ -59,6 +62,7 @@ public sealed class ManagedScratchUseTests
                 try
                 {
                     using var acquired = File.Open(lease, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                    if (pairedNode) Assert.Empty(Directory.GetFiles(locks, "*.writer"));
                     break;
                 }
                 catch (IOException)

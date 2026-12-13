@@ -62,6 +62,8 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
         if (!Authorized(operation, grant))
             return Error(403, "invalid_runtime_grant");
 
+        if (operation == SessionRuntimeOperation.RetireScratch)
+            return await ApplyScratchRetirementAsync(grant, ct);
         if (SessionRuntimeProtocol.IsMoveOperation(operation))
             return await ApplyMoveAsync(grant, ct);
         if (operation == SessionRuntimeOperation.Start && grant.Scope.Generation != 0)
@@ -101,17 +103,23 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
             if (!Authorized(operation, grant))
                 return Error(403, "invalid_runtime_grant");
 
+            var isRead = operation is SessionRuntimeOperation.Inspect or SessionRuntimeOperation.ReadEvents
+                or SessionRuntimeOperation.AcknowledgeEvents;
+            var scratchRetired = !inspectPlacement && ScratchRetired(grant.Scope);
+            if (scratchRetired && !isRead)
+                return Error(409, "scratch_allocation_retired");
+
             if (request.LaunchTarget?.Workspace is { } targetWorkspace
                 && (workspacePreparer is null || inspectPlacement && !workspacePreparer.IsReady(grant.Scope, targetWorkspace, null)))
                 return Error(422, "workspace_unavailable");
 
-            var isRead = operation is SessionRuntimeOperation.Inspect or SessionRuntimeOperation.ReadEvents
-                or SessionRuntimeOperation.AcknowledgeEvents;
+            // A scratch-only launch stores history in the provider, outside its retired working directory.
+            var readAfterExpiry = isRead && scratchRetired && request.LaunchTarget is { Repository: null, Workspace: null };
             var workspace = isRead && !inspectPlacement && configuredWorkspace is not null
                 ? configuredWorkspace(grant.Scope, request) : await resolve(grant.Scope, request, ct);
             if (workspace is null || workspace.OwnerId != grant.Scope.OwnerId || workspace.Reference != grant.Scope.AccessScope
                 || workspace.Revision != request.Revision || workspace.ProviderInstanceId != request.ProviderInstanceId
-                || !_host.Files.DirectoryExists(_host.Path(workspace.ProjectPath)))
+                || !readAfterExpiry && !_host.Files.DirectoryExists(_host.Path(workspace.ProjectPath)))
                 return Error(422, "workspace_unavailable");
             if (!NativeSessionBindingPreparer.Supports(workspace.Provider)
                 || !SessionAccessLevels.IsKnown(workspace.Access.AccessLevel)
@@ -167,7 +175,8 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
     {
         if (configuredWorkspace is null || !runtimeId.StartsWith("binding-", StringComparison.Ordinal)
             || queue.FindRemoteRuntimeBinding(runtimeId) is not { } binding
-            || currentPairing() is not { } pairing || pairing.NodeId != binding.Scope.NodeId || pairing.RuntimeId != binding.Scope.RuntimeId)
+            || currentPairing() is not { } pairing || pairing.NodeId != binding.Scope.NodeId || pairing.RuntimeId != binding.Scope.RuntimeId
+            || ScratchRetired(binding.Scope))
             return (null, null);
 
         var thread = binding.Thread;

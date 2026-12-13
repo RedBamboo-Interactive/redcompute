@@ -27,6 +27,9 @@ internal sealed partial class RemoteSessionLifecycleRuntime
         {
             if (!Authorized(grant.Operation, grant))
                 return Error(403, "invalid_runtime_grant");
+            if (ScratchRetired(grant.Scope)
+                || request.PreviousGeneration is { } previous && ScratchRetired(grant.Scope with { Generation = previous }))
+                return Error(409, "scratch_allocation_retired");
             var reservation = await queue.ReserveRemoteLifecycleAsync(grant, ct);
             if (reservation.State == RemoteLifecycleState.Conflict)
                 return Error(409, "lifecycle_request_conflict");

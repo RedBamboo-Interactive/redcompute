@@ -124,31 +124,50 @@ public sealed class LocalExecutionHost : IExecutionHost
             return hook(ToStartInfo(spec), spec.Containment, spec.OwnerLabel);
         var scratch = spec.ScratchDirectory ?? spec.EnvironmentOverlay?.GetValueOrDefault("REDLEAF_SCRATCH_DIR")
             ?? LegacyAntigravityScratch(spec);
-        IDisposable? use = null;
-        IDisposable? workingDirectoryUse = null;
+        ManagedScratchUse? use = null;
+        ManagedScratchUse? workingDirectoryUse = null;
+        LeafNodeScratch.ScratchProcessUse? nodeUse = null;
+        LeafNodeScratch.ScratchProcessUse? nodeWorkingDirectoryUse = null;
         WindowsSessionGitBash.Runtime? runtime = null;
         try
         {
             if (spec.Containment == ContainmentMode.Session)
             {
-                use = AcquireScratchUse(scratch, create: true);
+                nodeUse = LeafNodeScratch.TrackProcessUse(scratch);
+                if (nodeUse is null) use = ManagedScratchUse.Acquire(scratch);
                 if (spec.WorkingDirectory is { } workingDirectory)
-                    workingDirectoryUse = AcquireScratchUse(workingDirectory.Value, create: false);
+                {
+                    nodeWorkingDirectoryUse = LeafNodeScratch.TrackProcessUse(workingDirectory.Value);
+                    if (nodeWorkingDirectoryUse is null)
+                        workingDirectoryUse = ManagedScratchUse.Acquire(workingDirectory.Value, create: false);
+                }
             }
             if (spec.Containment == ContainmentMode.Session && spec.EnvironmentOverlay is WindowsSessionGitBash.Request bash)
                 runtime = WindowsSessionGitBash.Prepare(this, bash);
             var start = ToStartInfo(runtime is null ? spec : spec with { EnvironmentOverlay = runtime.Environment });
             Action? retire = runtime is null && use is null && workingDirectoryUse is null ? null : Retire;
+            Action<bool>? confirm = nodeUse is null && nodeWorkingDirectoryUse is null ? null : ConfirmNodeExit;
             var process = spec.Containment == ContainmentMode.Session
-                ? SessionProcessContainment.Start(start, spec.OwnerLabel, retire)
+                ? SessionProcessContainment.Start(start, spec.OwnerLabel, retire, confirm)
                 : Process.Start(start);
-            if (process is null) Retire();
+            if (process is null)
+            {
+                Retire();
+                ConfirmNodeExit(false);
+            }
             return process;
         }
         catch
         {
-            Retire();
+            try { Retire(); }
+            finally { ConfirmNodeExit(false); }
             throw;
+        }
+
+        void ConfirmNodeExit(bool confirmed)
+        {
+            try { nodeUse?.Complete(confirmed); }
+            finally { nodeWorkingDirectoryUse?.Complete(confirmed); }
         }
 
         void Retire()
@@ -161,9 +180,6 @@ public sealed class LocalExecutionHost : IExecutionHost
             }
         }
     }
-
-    private static IDisposable? AcquireScratchUse(string? directory, bool create)
-        => (IDisposable?)LeafNodeScratch.OpenProcessLease(directory) ?? ManagedScratchUse.Acquire(directory, create);
 
     private static string? LegacyAntigravityScratch(HostSpawnSpec spec)
     {

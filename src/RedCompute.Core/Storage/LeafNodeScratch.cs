@@ -6,7 +6,7 @@ using System.Text.Json;
 namespace RedCompute.Core.Storage;
 
 /// <summary>Node-local scratch settings and allocation receipts shared by Leaf Node and its session runtime.</summary>
-public sealed class LeafNodeScratch(string nodeData)
+public sealed partial class LeafNodeScratch(string nodeData)
 {
     private const string SessionPrefix = "session-";
     private const string ProcessLeaseDirectory = ".leaf-node-scratch-leases";
@@ -46,9 +46,8 @@ public sealed class LeafNodeScratch(string nodeData)
     {
         var (key, receipt) = Location(nodeId, runtimeId, logicalId, generation);
         Directory.CreateDirectory(Receipts);
-        using var allocationLock = TransientFileLocks.Retry(
-            () => new FileStream(receipt + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None),
-            TransientFileLocks.SmallFile);
+        using var allocationLock = LockAllocation(receipt);
+        ThrowIfRetired(receipt);
         if (ReadAllocation(receipt) is { } existing)
         {
             CheckAvailable(existing);
@@ -60,6 +59,7 @@ public sealed class LeafNodeScratch(string nodeData)
         CreatePrivateDirectory(root);
         CheckDirectoryTree(root);
         var directory = Path.Combine(root, SessionPrefix + key);
+        var fresh = !Directory.Exists(directory);
         CreatePrivateDirectory(directory);
         CheckAvailable(directory);
         var leases = Path.Combine(root, ProcessLeaseDirectory);
@@ -69,6 +69,13 @@ public sealed class LeafNodeScratch(string nodeData)
         if (new FileInfo(leasePath).LinkTarget is not null)
             throw new IOException("The scratch process lease is a link.");
         using (File.Open(leasePath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite)) { }
+        if (fresh)
+        {
+            var identity = Guid.NewGuid().ToString("N");
+            DurableFile.WriteAllText(Path.Combine(directory, AllocationIdentityFile), identity,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            DurableFile.WriteAllText(leasePath + ".tracked", identity, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
         DurableFile.WriteAllText(receipt, JsonSerializer.Serialize(directory, Json), UnixFileMode.UserRead | UnixFileMode.UserWrite);
         return directory;
     }
@@ -77,6 +84,7 @@ public sealed class LeafNodeScratch(string nodeData)
     public string? ReadActive(string nodeId, string runtimeId, string logicalId, long generation)
     {
         var (_, receipt) = Location(nodeId, runtimeId, logicalId, generation);
+        ThrowIfRetired(receipt);
         var directory = ReadAllocation(receipt);
         if (directory is not null) CheckAvailable(directory);
         return directory;

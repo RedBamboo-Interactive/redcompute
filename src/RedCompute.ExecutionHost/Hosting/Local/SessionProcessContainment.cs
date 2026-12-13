@@ -69,17 +69,30 @@ internal static class SessionProcessContainment
     /// </summary>
     public static Process? Start(ProcessStartInfo startInfo, string owner) => Start(startInfo, owner, null);
 
-    internal static Process? Start(ProcessStartInfo startInfo, string owner, Action? onReaped)
+    internal static Process? Start(ProcessStartInfo startInfo, string owner, Action? onReaped,
+        Action<bool>? onExitConfirmed = null)
     {
-        // Linux: the session's own systemd scope where the host allows it (SessionScopes); never on Windows.
-        if (OperatingSystem.IsLinux()) return SessionScopes.Start(startInfo, owner, onReaped);
-
+        if (OperatingSystem.IsLinux())
+            return SessionScopes.Start(startInfo, owner, onExitConfirmed is null ? onReaped : UnconfirmedExit);
         var process = Process.Start(startInfo);
-        if (process is not null && Contain(process, owner, onReaped) is null && onReaped is not null)
-            // The portable host has no Windows job object. Observe the root's lifetime independently
-            // of the provider disposing its IHostProcess wrapper.
-            ObserveRootExit(process, _ => onReaped());
+        if (process is null) return null;
+        var tree = Contain(process, owner, onReaped);
+        if (tree is null)
+        {
+            if (onReaped is not null || onExitConfirmed is not null)
+                ObserveRootExit(process, _ => UnconfirmedExit());
+        }
+        else if (onExitConfirmed is not null)
+        {
+            tree.ReportExitConfirmation(onExitConfirmed);
+        }
         return process;
+
+        void UnconfirmedExit()
+        {
+            try { onReaped?.Invoke(); }
+            finally { onExitConfirmed?.Invoke(false); }
+        }
     }
 
     /// <summary>
@@ -903,6 +916,14 @@ internal sealed class ContainedProcessTree : IContainedTree
             }
         }
         if (changed) PersistLedger();
+    }
+
+    internal void ReportExitConfirmation(Action<bool> callback) => _ = ReportAsync(callback);
+
+    private async Task ReportAsync(Action<bool> callback)
+    {
+        try { callback(await _exitConfirmed.Task.ConfigureAwait(false)); }
+        catch (Exception error) { SessionProcessContainment.Log?.Invoke($"[Containment] Exit confirmation callback: {error.Message}"); }
     }
 
     public async Task<bool> TryReapAndConfirmExitAsync(CancellationToken ct)
