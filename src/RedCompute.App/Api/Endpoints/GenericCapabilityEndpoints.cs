@@ -187,8 +187,8 @@ public static class GenericCapabilityEndpoints
                 $"Download the output of a completed {slug} job", async (HttpContext ctx, Guid id, string? artifact, int? clip) =>
             {
                 var job = jobTracker.GetJob(id);
-                if (job == null)
-                    return Results.NotFound(new { error = "not_found", message = $"Job {id} not found" });
+                if (job == null || !ComputeResourceAccess.CanReadJob(ctx, job))
+                    return ComputeResourceAccess.JobDenied();
 
                 if (job.Status is JobStatus.Running or JobStatus.Queued)
                     return Results.Json(new { error = "not_ready", message = "Job is still running", progress = job.Progress }, statusCode: 409);
