@@ -9,7 +9,7 @@ using RedCompute.NodeLink.Assets;
 namespace RedCompute.Node.Assets;
 
 /// <summary>Runs the pinned client over an operation-owned loopback endpoint. No repository key or password is written.</summary>
-internal sealed class NodeAssetSnapshotWorker(NodePaths paths, AssetStore store)
+internal sealed class NodeAssetSnapshotWorker(NodePaths paths, AssetStore store, NodeLog log)
 {
     private const string Version = "0.19.1-leaf.3";
     private const string WindowsSha = "eac2e06b351e6f593c740d52b9df883c82ffecd64e8057e9c77a020d16953288";
@@ -20,10 +20,11 @@ internal sealed class NodeAssetSnapshotWorker(NodePaths paths, AssetStore store)
     internal bool Available => RuntimeInformation.ProcessArchitecture == Architecture.X64
         && (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) && File.Exists(Binary);
 
-    internal async Task<string> BackupAsync(string nodeId, Guid operationId, string expectedInventory,
+    internal async Task<string> BackupAsync(string nodeId, string installationId, string expectedInventory,
         int loopbackPort, string resticPassword, string loopbackPassword, CancellationToken ct)
     {
         if (!Available || !AssetIds.IsSha256(expectedInventory) || !AssetIds.IsSha256(resticPassword)
+            || installationId is not { Length: 32 } || !installationId.All(c => char.IsAsciiDigit(c) || c is >= 'a' and <= 'f')
             || !AssetIds.IsSha256(loopbackPassword) || loopbackPort is <= 0 or > 65535)
             throw new InvalidDataException("Invalid delegated snapshot request or no pinned restic executable.");
         using (var executable = new FileStream(Binary, FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -35,6 +36,7 @@ internal sealed class NodeAssetSnapshotWorker(NodePaths paths, AssetStore store)
             var source = store.FilesFolder(nodeId);
             VerifySource(nodeId, source, expectedInventory, ct);
 
+            log.Info("Delegated asset snapshot verified the pinned executable and enrolled inventory.");
             var start = new ProcessStartInfo(Binary)
             {
                 WorkingDirectory = source,
@@ -60,8 +62,11 @@ internal sealed class NodeAssetSnapshotWorker(NodePaths paths, AssetStore store)
 
             string[] arguments = ["--no-cache", "--repo", $"rest:http://127.0.0.1:{loopbackPort}/backup/",
                 "--pack-size", "8", "--json", "backup", "--host", "redleaf", "--tag", "set=assets",
-                "--tag", $"asset-operation={operationId:N}", "--one-file-system", source];
+                "--tag", $"installation={installationId}", "--tag", $"asset-home={nodeId}"];
             foreach (var argument in arguments) start.ArgumentList.Add(argument);
+            // Restic uses Unix device IDs for this flag. Confined opens already checked the flat Windows asset root.
+            if (!OperatingSystem.IsWindows()) start.ArgumentList.Add("--one-file-system");
+            start.ArgumentList.Add(source);
 
             using var process = Process.Start(start) ?? throw new InvalidOperationException("The delegated restic process did not start.");
             using var cancel = ct.Register(() =>
@@ -72,7 +77,7 @@ internal sealed class NodeAssetSnapshotWorker(NodePaths paths, AssetStore store)
             string? snapshot = null;
             try
             {
-                var draining = process.StandardError.BaseStream.CopyToAsync(Stream.Null, ct);
+                var draining = process.StandardError.ReadToEndAsync(ct);
                 while (await process.StandardOutput.ReadLineAsync(ct) is { } line)
                 {
                     using var value = JsonDocument.Parse(line);
@@ -81,12 +86,21 @@ internal sealed class NodeAssetSnapshotWorker(NodePaths paths, AssetStore store)
                         snapshot = id.GetString();
                 }
                 await process.WaitForExitAsync(ct);
-                await draining;
+                var diagnostic = await draining;
+                if (process.ExitCode != 0)
+                {
+                    var category = new[] { "wrong password", "repository does not exist", "invalid", "403", "400", "404",
+                            "unsupported", "expected", "Content-Length", "one-file-system", "not implemented", "unexpected EOF",
+                            "unable to", "EOF", "lock", "unknown flag", "no such file", "permission denied" }
+                        .FirstOrDefault(item => diagnostic.Contains(item, StringComparison.OrdinalIgnoreCase));
+                    log.Warn($"Delegated restic diagnostic category: {category ?? "other"}.");
+                }
             }
             finally
             {
                 if (!process.HasExited) process.Kill(entireProcessTree: true);
             }
+            log.Info($"Delegated restic exited {process.ExitCode}; reported snapshot: {AssetIds.IsSha256(snapshot)}.");
             if (process.ExitCode != 0 || !AssetIds.IsSha256(snapshot))
                 throw new InvalidDataException("Restic did not complete the delegated assets snapshot.");
             VerifySource(nodeId, source, expectedInventory, ct);

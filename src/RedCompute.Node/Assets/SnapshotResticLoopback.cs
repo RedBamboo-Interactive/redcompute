@@ -18,8 +18,13 @@ internal sealed class SnapshotResticLoopback
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
     private readonly byte[] _authorization;
 
-    internal SnapshotResticLoopback(string password)
-        => _authorization = Encoding.ASCII.GetBytes("Basic " + Convert.ToBase64String(Encoding.ASCII.GetBytes("worker:" + password)));
+    private readonly NodeLog _log;
+
+    internal SnapshotResticLoopback(string password, NodeLog log)
+    {
+        _log = log;
+        _authorization = Encoding.ASCII.GetBytes("Basic " + Convert.ToBase64String(Encoding.ASCII.GetBytes("worker:" + password)));
+    }
 
     internal int Start()
     {
@@ -67,6 +72,7 @@ internal sealed class SnapshotResticLoopback
                 var (status, request) = await ReadAsync(stream, ct);
                 var answer = request is null ? new SnapshotRepositoryResponse(status, 0, "application/octet-stream", [], null)
                     : await handle(request, ct);
+                if (request is null || answer.Status >= 400) _log.Info($"Delegated restic adapter {request?.Method ?? "invalid"} {request?.Kind ?? "request"} returned {answer.Status}.");
                 var header = new StringBuilder($"HTTP/1.1 {answer.Status} Response\r\nConnection: close\r\n")
                     .Append("Content-Length: ").Append(answer.Size.ToString(CultureInfo.InvariantCulture))
                     .Append("\r\nContent-Type: ").Append(answer.ContentType).Append("\r\n");

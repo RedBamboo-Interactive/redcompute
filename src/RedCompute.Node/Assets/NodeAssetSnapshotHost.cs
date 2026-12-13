@@ -7,10 +7,11 @@ using RedCompute.NodeLink.Assets;
 
 namespace RedCompute.Node.Assets;
 
-internal sealed class NodeAssetSnapshotHost(string nodeId, NodeAssetSnapshotWorker worker)
+internal sealed class NodeAssetSnapshotHost(string nodeId, NodeAssetSnapshotWorker worker, NodeLog log)
 {
     private readonly string _nodeId = nodeId;
     private readonly NodeAssetSnapshotWorker _worker = worker;
+    private readonly NodeLog _log = log;
     private int _active;
 
     internal ChannelAcceptance Accept(LinkSession session, ChannelOpenInfo open)
@@ -32,7 +33,7 @@ internal sealed class NodeAssetSnapshotHost(string nodeId, NodeAssetSnapshotWork
         private readonly Channel<byte[]> _incoming = Channel.CreateBounded<byte[]>(8);
         private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-        private sealed record Start(string InventorySha256, string Password);
+        private sealed record Start(Guid OperationId, string InventorySha256, string Password, string InstallationId);
         private sealed record Reply(int Status, long Size, string ContentType, int Length, string? ContentRange);
 
         public void OnOpened(LinkChannelHandle channel) => _ = Task.Run(() => RunAsync(channel));
@@ -74,16 +75,17 @@ internal sealed class NodeAssetSnapshotHost(string nodeId, NodeAssetSnapshotWork
             {
                 using var limit = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
                 limit.CancelAfter(TimeSpan.FromSeconds(30));
+                host._log.Info("Delegated asset snapshot received on the pinned node link.");
                 var start = await ReadControlAsync<Start>(AssetSnapshotLink.Start, limit.Token);
-                if (!AssetIds.IsSha256(start.Password) || !AssetIds.IsSha256(start.InventorySha256))
+                if (start.OperationId != operation || !AssetIds.IsSha256(start.Password) || !AssetIds.IsSha256(start.InventorySha256))
                     throw new InvalidDataException("Invalid delegated snapshot start.");
                 var localPassword = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
-                var loopback = new SnapshotResticLoopback(localPassword);
+                var loopback = new SnapshotResticLoopback(localPassword, host._log);
                 var port = loopback.Start();
                 var listen = loopback.ServeAsync((request, token) => ExchangeAsync(channel, request, token), _stop.Token);
                 try
                 {
-                    var backup = host._worker.BackupAsync(host._nodeId, operation, start.InventorySha256, port, start.Password, localPassword, _stop.Token);
+                    var backup = host._worker.BackupAsync(host._nodeId, start.InstallationId, start.InventorySha256, port, start.Password, localPassword, _stop.Token);
                     if (await Task.WhenAny(backup, listen) == listen)
                     {
                         await _stop.CancelAsync();
@@ -106,6 +108,7 @@ internal sealed class NodeAssetSnapshotHost(string nodeId, NodeAssetSnapshotWork
                                           ChannelClosedException or JsonException or InvalidDataException or LinkChannelResetException or AssetRefusedException
                                           or System.ComponentModel.Win32Exception)
             {
+                host._log.Warn($"Delegated asset snapshot failed ({error.GetType().Name}).");
                 channel.Reset(LinkErrorCodes.Closed, "The delegated snapshot worker did not complete.");
             }
             finally
