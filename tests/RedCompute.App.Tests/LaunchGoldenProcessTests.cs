@@ -5,6 +5,7 @@ using RedCompute.Core.Sessions;
 using RedCompute.Plugin.ClaudeCode;
 using RedCompute.Plugin.OpenCode;
 using RedCompute.PluginSdk;
+using RedCompute.PluginSdk.Hosting.Local;
 using Xunit;
 
 namespace RedCompute.App.Tests;
@@ -156,6 +157,7 @@ public sealed class LaunchGoldenProcessTests : IDisposable
             },
         });
         OpenCodeSessionInfo? info = null;
+        _probe.Normalizer.Add(LocalExecutionHost.Shared.Platform.ComputeDataRoot, "<compute-data>");
         var instructions = InstructionFilesBefore();
         var launches = await _probe.RunAsync(async () =>
         {
@@ -217,7 +219,7 @@ public sealed class LaunchGoldenProcessTests : IDisposable
     }
 
     private static string InstructionsDirectory => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RedCompute", "plugins", "opencode", "instructions");
+        LocalExecutionHost.Shared.Platform.ComputeDataRoot, "plugins", "opencode", "instructions");
 
     private static HashSet<string> InstructionFilesBefore() => Directory.Exists(InstructionsDirectory)
         ? Directory.EnumerateFiles(InstructionsDirectory).ToHashSet(StringComparer.OrdinalIgnoreCase)
@@ -225,7 +227,7 @@ public sealed class LaunchGoldenProcessTests : IDisposable
 
     /// <summary>
     /// The ACP launch writes its developer instructions (here the access note of the default level) to
-    /// a file under %LOCALAPPDATA%/RedCompute/plugins/opencode/instructions named after the new
+    /// a file under plugins/opencode/instructions in the host data root named after the new
     /// session, and points OPENCODE_CONFIG_CONTENT at it. Part of the launch: recorded, then exactly
     /// those files (this test's session ids) are deleted.
     /// </summary>

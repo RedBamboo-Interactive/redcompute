@@ -152,7 +152,7 @@ public sealed class OpenCodeHostTests : IDisposable
     [Fact]
     public void The_native_reader_queries_its_host_unpooled_with_a_busy_timeout()
     {
-        var host = new RecordingHost();
+        var host = new RecordingHost(_root);
         var dbPath = Path.Combine(_root, "native.db");
         File.WriteAllText(dbPath, "");
         var reader = new OpenCodeNativeSessionReader(dbPath, host);
@@ -180,7 +180,7 @@ public sealed class OpenCodeHostTests : IDisposable
     [Fact]
     public void The_database_path_is_resolved_on_the_host()
     {
-        var host = new RecordingHost { Variables = { ["XDG_DATA_HOME"] = Path.Combine(_root, "xdg") } };
+        var host = new RecordingHost(_root) { Variables = { ["XDG_DATA_HOME"] = Path.Combine(_root, "xdg") } };
         Assert.Equal(Path.Combine(_root, "xdg", "opencode", "opencode.db"), OpenCodeNativeSessionReader.ResolveDbPath(host));
         Assert.Equal(Path.Combine(_root, "configured", "opencode", "opencode.db"),
             OpenCodeNativeSessionReader.ResolveDbPath(host, Path.Combine(_root, "configured")));
@@ -197,7 +197,7 @@ public sealed class OpenCodeHostTests : IDisposable
     public void Developer_instructions_merge_over_the_inherited_runtime_config()
     {
         var sessionId = $"test-{Guid.NewGuid():N}";
-        var host = new RecordingHost { Variables = { ["OPENCODE_CONFIG_CONTENT"] = "{\"theme\":\"inherited\"}" } };
+        var host = new RecordingHost(_root) { Variables = { ["OPENCODE_CONFIG_CONTENT"] = "{\"theme\":\"inherited\"}" } };
         var inherited = OpenCodeSessionService.NewEnvironment(host);
         var set = OpenCodeSessionService.NewEnvironment(host);
         set["OPENCODE_CONFIG_CONTENT"] = "{\"theme\":\"set\"}";
@@ -210,8 +210,7 @@ public sealed class OpenCodeHostTests : IDisposable
             using var fromHost = JsonDocument.Parse(inherited["OPENCODE_CONFIG_CONTENT"]);
             Assert.Equal("inherited", fromHost.RootElement.GetProperty("theme").GetString());
             instructionPath = fromHost.RootElement.GetProperty("instructions")[0].GetString();
-            Assert.Equal(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "RedCompute", "plugins", "opencode", "instructions", $"{sessionId}.md"), instructionPath);
+            Assert.Equal(Path.Combine(_root, "plugins", "opencode", "instructions", $"{sessionId}.md"), instructionPath);
             Assert.Equal("Be careful.", File.ReadAllText(instructionPath!));
             Assert.Equal("Be careful."u8.ToArray(), File.ReadAllBytes(instructionPath!)); // no BOM
 
@@ -244,7 +243,7 @@ public sealed class OpenCodeHostTests : IDisposable
     {
         var project = Path.Combine(_root, "project");
         Directory.CreateDirectory(Path.Combine(project, "nested"));
-        var host = new RecordingHost();
+        var host = new RecordingHost(_root);
 
         OpenCodeSessionService.EnsureProjectPathAllowed(host, project, Path.Combine(project, "nested", "new.txt"));
 
@@ -271,11 +270,11 @@ public sealed class OpenCodeHostTests : IDisposable
     {
         private readonly LocalExecutionHost _local = new("node_recording");
 
-        public RecordingHost()
+        public RecordingHost(string computeDataRoot)
         {
             Queries = new RecordingQueries();
             Files = new RecordingFiles(_local.Files);
-            Platform = new VariablePlatform(_local.Platform, Variables);
+            Platform = new VariablePlatform(_local.Platform, Variables, computeDataRoot);
         }
 
         public Dictionary<string, string> Variables { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -341,7 +340,8 @@ public sealed class OpenCodeHostTests : IDisposable
         public HostPath TempPath => inner.TempPath;
     }
 
-    private sealed class VariablePlatform(IHostPlatform inner, Dictionary<string, string> variables) : IHostPlatform
+    private sealed class VariablePlatform(
+        IHostPlatform inner, Dictionary<string, string> variables, string computeDataRoot) : IHostPlatform
     {
         public HostPlatformInfo Info => inner.Info;
         public bool IsWindows => inner.IsWindows;
@@ -350,6 +350,6 @@ public sealed class OpenCodeHostTests : IDisposable
         public string? GetEnvironmentVariable(string name)
             => variables.TryGetValue(name, out var value) ? value : inner.GetEnvironmentVariable(name);
         public string GetFolderPath(Environment.SpecialFolder folder) => inner.GetFolderPath(folder);
-        public string ComputeDataRoot => inner.ComputeDataRoot;
+        public string ComputeDataRoot => computeDataRoot;
     }
 }

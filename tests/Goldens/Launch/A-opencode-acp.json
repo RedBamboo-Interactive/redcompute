@@ -10,7 +10,7 @@
     "stdout": "utf-8/preamble=3"
   },
   "environmentChanges": {
-    "OPENCODE_CONFIG_CONTENT": "{\"instructions\":[\"<localappdata>\\\\RedCompute\\\\plugins\\\\opencode\\\\instructions\\\\<session-id>.md\"]}",
+    "OPENCODE_CONFIG_CONTENT": "{\"instructions\":[\"<compute-data>\\\\plugins\\\\opencode\\\\instructions\\\\<session-id>.md\"]}",
     "OPENCODE_PERMISSION": "{\"bash\":\"ask\",\"webfetch\":\"ask\",\"websearch\":\"ask\",\"external_directory\":\"ask\"}",
     "REDCOMPUTE_URL": "http://127.0.0.1:18800",
     "REDLEAF_EXECUTION_TOKEN": "golden-execution-token",
