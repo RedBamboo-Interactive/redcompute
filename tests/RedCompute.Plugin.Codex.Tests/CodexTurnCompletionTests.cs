@@ -517,6 +517,26 @@ public sealed class CodexTurnCompletionTests
     }
 
 
+    [Theory]
+    [InlineData("voice:vs_fixture:utt_1:user", true)]
+    [InlineData("voice:vs_fixture:deleg_1:work", true)]
+    [InlineData("voice-follow:vs_fixture:1", false)]
+    [InlineData("ordinary-input", false)]
+    public void Voice_tool_activity_uses_the_exact_prompt_uid(string inputUid, bool stamped)
+    {
+        var harness = new NotificationHarness();
+        harness.Start("turn-1", inputUid);
+        harness.Notify("item/started", new
+        {
+            turnId = "turn-1",
+            item = new { type = "commandExecution", id = "command-1", command = "Get-Date" },
+        });
+
+        var expected = stamped ? inputUid : null;
+        Assert.Equal(expected, Assert.Single(harness.Events, evt => evt.Type == "tool_use").TurnId);
+        Assert.Equal(expected, Assert.Single(harness.Store.Messages, message => message.EventType == "tool_use").TurnId);
+    }
+
     [Fact]
     public void TerminalActivityRetainsItsParentOnStreamAndStoredRecords()
     {

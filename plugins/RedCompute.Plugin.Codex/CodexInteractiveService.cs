@@ -1653,7 +1653,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
 
             var voiceTurn = itemTurnId is not null && itemTurnId == session.ActiveTurnId && !staleText
                 && session.InputMessageUid is { } uid && uid.StartsWith("voice:", StringComparison.Ordinal)
-                && uid.EndsWith(":user", StringComparison.Ordinal) ? uid : null;
+                && (uid.EndsWith(":user", StringComparison.Ordinal) || uid.EndsWith(":work", StringComparison.Ordinal))
+                ? uid : null;
             Emit(session, evt, broadcast, voiceTurn);
         }
     }
