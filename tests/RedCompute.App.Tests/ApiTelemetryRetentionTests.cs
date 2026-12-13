@@ -93,9 +93,11 @@ public class ApiTelemetryRetentionTests
     [InlineData("GET", HttpStatusCode.BadRequest)]
     [InlineData("GET", HttpStatusCode.Forbidden)]
     [InlineData("GET", HttpStatusCode.Conflict)]
+    [InlineData("GET", HttpStatusCode.RequestTimeout)]
     [InlineData("PATCH", HttpStatusCode.BadRequest)]
     [InlineData("PATCH", HttpStatusCode.Forbidden)]
     [InlineData("PATCH", HttpStatusCode.Conflict)]
+    [InlineData("PATCH", HttpStatusCode.RequestTimeout)]
     [InlineData("PATCH", HttpStatusCode.NotFound)]
     public async Task Permanent_response_stops_after_one_diagnostic_without_scheduling_a_retry(string failedMethod, HttpStatusCode status)
     {
@@ -164,7 +166,6 @@ public class ApiTelemetryRetentionTests
     [Theory]
     [InlineData("GET", "connection")]
     [InlineData("GET", "timeout")]
-    [InlineData("GET", "http-timeout")]
     [InlineData("GET", "server")]
     [InlineData("PATCH", "server")]
     public async Task Transient_failure_recovers_after_one_scheduled_retry(string failedMethod, string failure)
@@ -181,7 +182,6 @@ public class ApiTelemetryRetentionTests
                 {
                     "connection" => throw new HttpRequestException(HttpRequestError.ConnectionError, "Connection refused"),
                     "timeout" => throw new TaskCanceledException("Request timed out", new TimeoutException()),
-                    "http-timeout" => Task.FromResult(new HttpResponseMessage(HttpStatusCode.RequestTimeout)),
                     "server" => Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)),
                     _ => throw new ArgumentOutOfRangeException(nameof(failure)),
                 };

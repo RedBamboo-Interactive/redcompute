@@ -940,7 +940,6 @@ public class RelayServer
 
     private static bool IsTransientApiTelemetryFailure(Exception error) => error switch
     {
-        HttpRequestException { StatusCode: HttpStatusCode.RequestTimeout } => true,
         HttpRequestException { StatusCode: { } status } => (int)status is >= 500 and < 600,
         HttpRequestException request => IsTransientTransportFailure(request.HttpRequestError),
         HttpIOException io => IsTransientTransportFailure(io.HttpRequestError),
