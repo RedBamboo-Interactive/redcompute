@@ -1,3 +1,4 @@
+using System.Net.WebSockets;
 using System.Collections.Concurrent;
 using System.Net.Http;
 using System.Net.Http.Json;
@@ -44,6 +45,7 @@ public sealed record VoiceSessionStart(
     bool AcceptsExactTurnResults = false)
 {
     internal VoiceIceServer? RelayIceServer { get; init; }
+    internal string? RoomAgentName { get; init; }
     internal string? AvatarMode { get; init; }
     internal string? TalkPersona { get; init; }
     internal string? TalkMood { get; init; }
@@ -81,6 +83,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
     private sealed class ExplicitTranscript(string role, VoiceProviderEvent evt)
     {
         public string Role { get; } = role;
+        public VoiceProviderSpeaker? Speaker { get; } = evt.Speaker;
         public string? UtteranceId { get; } = evt.UtteranceId;
         public string? SpeechId { get; } = evt.SpeechId;
         public string? DelegationId { get; } = evt.DelegationId;
@@ -98,6 +101,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         public required string Model { get; init; }
         public required string Voice { get; set; }
         public required string DiscussionId { get; init; }
+        public bool IsRoom { get; init; }
         public required string AiSessionId { get; init; }
         public required JobProvenance Provenance { get; init; }
         public string? CallbackAccessToken { get; init; }
@@ -250,6 +254,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
             Model = request.Model,
             Voice = request.Voice,
             DiscussionId = request.DiscussionId,
+            IsRoom = request.RoomAgentName is not null,
             AiSessionId = request.AiSessionId,
             Provenance = request.Provenance,
             CallbackAccessToken = request.CallbackAccessToken,
@@ -278,6 +283,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                     AcceptsExactTurnResults = exactResults,
                     ParallelConversation = parallelConversation,
                     RelayIceServer = request.RelayIceServer,
+                    RoomAgentName = request.RoomAgentName,
                 },
                 evt => HandleProviderEventAsync(state, evt), ct);
             state.ProviderSessionId = created.ProviderSessionId;
@@ -291,6 +297,17 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
             EndSession(state);
             throw;
         }
+    }
+
+    internal Func<WebSocket, CancellationToken, Task<bool>>? BindRoomMedia(string id, VoiceRelayScope scope)
+    {
+        if (!_sessions.TryGetValue(id, out var state) || !state.IsRoom || state.ClosedAt is not null
+            || state.Provider is not IVoiceRoomSessionProvider provider || state.ProviderSessionId is not { } providerId
+            || state.DiscussionId != scope.Discussion
+            || (state.Provenance.Actor.EntityId ?? state.Provenance.Actor.Id) != scope.Agent
+            || state.Provenance.OnBehalfOf.Id != scope.Beneficiary)
+            return null;
+        return (socket, ct) => provider.RunRoomMediaAsync(providerId, socket, ct);
     }
 
     public VoiceSessionSnapshot? Get(string id, string? userId, bool trustedInfrastructure = false)
@@ -773,6 +790,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         {
             role,
             content = transcript.Text.ToString(),
+            speaker = transcript.Speaker,
             messageUid = $"voice:{state.Id}:{identity}:{role}",
             startMs = transcript.StartMs,
             endMs = transcript.EndMs,

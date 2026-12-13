@@ -1,3 +1,4 @@
+using System.Net.WebSockets;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using RedBamboo.AppHost.Discovery;
@@ -26,7 +27,7 @@ public static partial class VoiceSessionEndpoints
             return Results.Ok(await VoiceCallOptions.ReadAsync(registry, ctx.RequestAborted, qualityModes));
         });
 
-        endpoints.MapPost("/voice-session/sessions", "Create a provider-neutral WebRTC voice session", async (HttpContext ctx) =>
+        endpoints.MapPost("/voice-session/sessions", "Create a Leaf Voice device or room session", async (HttpContext ctx) =>
         {
             NoStore(ctx);
             JsonElement body;
@@ -36,9 +37,13 @@ public static partial class VoiceSessionEndpoints
             var discussionId = String(body, "discussionId");
             var aiSessionId = String(body, "aiSessionId");
             var instructions = String(body, "instructions");
-            if (string.IsNullOrWhiteSpace(offerSdp) || string.IsNullOrWhiteSpace(discussionId)
-                || string.IsNullOrWhiteSpace(aiSessionId) || string.IsNullOrWhiteSpace(instructions))
-                return Error(400, "missing_fields", "offerSdp, discussionId, aiSessionId and instructions are required");
+            var roomAgentName = String(body, "roomAgentName");
+            if ((string.IsNullOrWhiteSpace(offerSdp) && string.IsNullOrWhiteSpace(roomAgentName))
+                || string.IsNullOrWhiteSpace(discussionId) || string.IsNullOrWhiteSpace(aiSessionId)
+                || string.IsNullOrWhiteSpace(instructions))
+                return Error(400, "missing_fields", "An SDP offer or room Agent name, a discussion, an AI session and instructions are required");
+            if (roomAgentName is not null && (roomAgentName.Length > 100 || !string.IsNullOrWhiteSpace(offerSdp)))
+                return Error(400, "invalid_room_call", "A room call uses one Agent name and no SDP offer");
 
             if (CapabilityPreflight.FindEntry(registry, "voice-session", out var capability) is { } failure)
                 return Error(failure.Status, failure.Code, failure.Message);
@@ -62,6 +67,13 @@ public static partial class VoiceSessionEndpoints
             }
             if (backend is not IVoiceSessionProvider provider)
                 return Error(503, "provider_not_configured", "No voice-session provider is configured");
+            if (roomAgentName is not null)
+            {
+                if (hasRelayTicket || provider is not IVoiceRoomSessionProvider)
+                    return Error(422, "room_transport_unsupported", "Choose Leaf Voice for a room call");
+                if (VoiceRelayScope.Resolve(ctx, "/voice-session/sessions", discussionId!) is null)
+                    return Error(403, "room_identity_required", "A signed Nova identity for this discussion is required");
+            }
             var listeningLanguage = String(body, "listeningLanguage");
             var replyLanguage = String(body, "replyLanguage");
             var avatarMode = String(body, "avatarMode");
@@ -120,13 +132,14 @@ public static partial class VoiceSessionEndpoints
                     if (relay is null) return InvalidRelayTicket();
                 }
                 var admission = await coordinator.CreateAsync(provider, new(
-                    offerSdp!, String(body, "model") ?? provider.DefaultModel,
+                    offerSdp ?? "", String(body, "model") ?? provider.DefaultModel,
                     voice ?? provider.DefaultVoice, instructions!, discussionId!, aiSessionId!, provenance,
                     History(body), callbackAccessToken, listeningLanguage, replyLanguage,
                     body.TryGetProperty("acceptsExactTurnResults", out var acceptsExact)
                         && acceptsExact.ValueKind == JsonValueKind.True)
                     {
                         RelayIceServer = relay,
+                        RoomAgentName = roomAgentName,
                         TalkInferenceTarget = talkTarget,
                         AvatarMode = avatarMode,
                         TalkPersona = String(body, "talkPersona"),
@@ -177,6 +190,22 @@ public static partial class VoiceSessionEndpoints
                 description: "Selects the call's tool-free inference tier. Null uses Fast where available; omission uses provider settings.")
             .WithParam("acceptsExactTurnResults", "boolean", defaultValue: false, location: ParamLocation.Body,
                 description: "The client consumes exact queue-turn results. Admission reports supportsExactTurnResults.");
+
+        endpoints.MapGet("/voice-session/sessions/{id}/room-media", "Connect an authorized room's media to Leaf Voice",
+            async (HttpContext ctx, string id) =>
+            {
+                NoStore(ctx);
+                const string route = "/voice-session/sessions/{id}/room-media";
+                var discussion = ctx.Request.Query["discussionId"].ToString();
+                if (VoiceRelayScope.Resolve(ctx, route, discussion) is not { } scope
+                    || coordinator.BindRoomMedia(id, scope) is not { } connect)
+                    return Results.NotFound();
+                if (!ctx.WebSockets.IsWebSocketRequest) return Results.BadRequest();
+                using var socket = await ctx.WebSockets.AcceptWebSocketAsync();
+                if (!await connect(socket, ctx.RequestAborted) && socket.State == WebSocketState.Open)
+                    await socket.CloseOutputAsync(WebSocketCloseStatus.PolicyViolation, "Room media already connected", ctx.RequestAborted);
+                return Results.Empty;
+            });
 
         endpoints.MapGet("/voice-session/sessions/{id}", "Get safe voice-session lifecycle state", (HttpContext ctx, string id) =>
         {

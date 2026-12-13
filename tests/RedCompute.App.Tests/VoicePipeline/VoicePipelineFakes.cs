@@ -41,7 +41,9 @@ internal sealed class FakePeer : IVoicePeer, IDisposable
     public long FramesPlayed => Interlocked.Read(ref _framesPlayed);
     public string Id { get; } = Guid.NewGuid().ToString("N")[..8];
     public PlaybackBuffer Playback { get; } = new();
-    public Action<short[]>? OnAudioFrame { get; set; }
+    public Action<VoicePeerFrame>? OnAudioFrame { get; set; }
+    public string? RoomAgentName { get; init; }
+    public Action<IReadOnlyList<string>>? OnRoomRoster { get; set; }
     public Action? OnOpened { get; set; }
     public Action<string>? OnFailed { get; set; }
     public Action<string>? OnTextSent { get; set; }
@@ -82,7 +84,7 @@ internal sealed class FakePeer : IVoicePeer, IDisposable
             var frame = new short[TurnDetector.FrameSamples];
             if (amplitude != 0)
                 for (int i = 0; i < frame.Length; i++) { frame[i] = (short)(Math.Sin(_phase) * amplitude); _phase += 2 * Math.PI * 300 / 16000; }
-            OnAudioFrame?.Invoke(frame);
+            OnAudioFrame?.Invoke(new(frame));
             if (f % 20 == 19) Thread.Sleep(2); // do not outrun the pipeline's bounded input queue
         }
     }

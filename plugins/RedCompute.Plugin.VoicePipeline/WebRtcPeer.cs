@@ -1,3 +1,4 @@
+using RedCompute.PluginSdk;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -13,12 +14,16 @@ namespace RedCompute.Plugin.VoicePipeline;
 /// <see cref="PlaybackBuffer"/>, and a text channel to the browser (the data channel <c>oai-events</c>).
 /// The real one is <see cref="WebRtcPeer"/> (libdatachannel); the tests use a fake.
 /// </summary>
+internal readonly record struct VoicePeerFrame(short[] Samples, VoiceProviderSpeaker? Speaker = null);
+
 internal interface IVoicePeer : IDisposable
 {
     string Id { get; }
     PlaybackBuffer Playback { get; }
     /// <summary>One 20 ms frame of the user, 16 kHz mono (320 samples). Called on a transport thread: do not block.</summary>
-    Action<short[]>? OnAudioFrame { get; set; }
+    Action<VoicePeerFrame>? OnAudioFrame { get; set; }
+    string? RoomAgentName => null;
+    Action<IReadOnlyList<string>>? OnRoomRoster { get => null; set { } }
     /// <summary>The data channel is open.</summary>
     Action? OnOpened { get; set; }
     /// <summary>The connection failed or was lost, with a stable code.</summary>
@@ -88,7 +93,7 @@ internal sealed unsafe partial class WebRtcPeer : IVoicePeer
 
     public string Id { get; } = Guid.NewGuid().ToString("N")[..12];
     public PlaybackBuffer Playback { get; } = new();
-    public Action<short[]>? OnAudioFrame { get; set; }
+    public Action<VoicePeerFrame>? OnAudioFrame { get; set; }
     public Action? OnOpened { get; set; }
     public Action<string>? OnFailed { get; set; }
 
@@ -274,7 +279,7 @@ internal sealed unsafe partial class WebRtcPeer : IVoicePeer
         }
         if (frames == null) return;
         var sink = OnAudioFrame;
-        if (sink != null) foreach (var frame in frames) sink(frame);
+        if (sink != null) foreach (var frame in frames) sink(new(frame));
     }
 
     // ---- Down: the playback buffer every 20 ms ----

@@ -1,3 +1,4 @@
+using System.Net.WebSockets;
 using System.Collections.Concurrent;
 using RedCompute.Core.Configuration;
 using RedCompute.Core.Discovery;
@@ -18,7 +19,7 @@ public sealed class VoicePipelineBusyException(int limit)
 /// the user, delegates it to Nova, and says Nova's replies a sentence at a time. See the design note (v0.6) and
 /// <see cref="PipelineSession"/>.
 /// </summary>
-public sealed partial class VoicePipelineProvider : IPluginProvider, IVoiceSessionProvider, IVoicePipelineOptions, IVoiceRelayProvider, IRoomSpeechProvider
+public sealed partial class VoicePipelineProvider : IPluginProvider, IVoiceRoomSessionProvider, IVoicePipelineOptions, IVoiceRelayProvider, IRoomSpeechProvider
 {
     public static string ProviderTypeName => "VoicePipeline";
 
@@ -161,8 +162,10 @@ public sealed partial class VoicePipelineProvider : IPluginProvider, IVoiceSessi
         if (!_started) throw new InvalidOperationException("voice pipeline: the provider is not started");
         if (_calls is null) throw new InvalidOperationException("voice pipeline: the host provides no speech capabilities");
         if (request.CallAuthorization is null) throw new InvalidOperationException("voice pipeline: the session carries no call authorization");
-        if (string.IsNullOrWhiteSpace(request.OfferSdp) || request.OfferSdp.Length > 256_000)
+        if (request.RoomAgentName is null && (string.IsNullOrWhiteSpace(request.OfferSdp) || request.OfferSdp.Length > 256_000))
             throw new ArgumentException("A valid SDP offer is required", nameof(request));
+        if (request.RoomAgentName is { } roomName && (string.IsNullOrWhiteSpace(roomName) || roomName.Length > 100))
+            throw new ArgumentException("A room requires a valid Agent name", nameof(request));
         var settings = VoicePipelineSettings.From(_config) with
         {
             ListeningLanguage = request.ListeningLanguage,
@@ -179,7 +182,7 @@ public sealed partial class VoicePipelineProvider : IPluginProvider, IVoiceSessi
         var registered = false;
         try
         {
-            peer = _peerFactory(settings);
+            peer = request.RoomAgentName is { } agentName ? new RoomVoicePeer(agentName) : _peerFactory(settings);
             var providerSessionId = $"vp_{Guid.NewGuid():N}"[..19];
             var conversation = request.AcceptsExactTurnResults && settings.InferenceTarget is not null
                 ? new PipelineConversation(_calls, request, settings,
@@ -260,6 +263,10 @@ public sealed partial class VoicePipelineProvider : IPluginProvider, IVoiceSessi
             if (_sessions.TryRemove(new KeyValuePair<string, PipelineSession>(session.Id, session)))
                 _slots.Release();
     }
+
+    public Task<bool> RunRoomMediaAsync(string providerSessionId, WebSocket socket, CancellationToken ct)
+        => _sessions.TryGetValue(providerSessionId, out var session)
+            ? session.RunRoomMediaAsync(socket, ct) : Task.FromResult(false);
 
     internal PipelineMetrics? MetricsOf(string providerSessionId)
         => _sessions.TryGetValue(providerSessionId, out var s) ? s.Metrics : null;

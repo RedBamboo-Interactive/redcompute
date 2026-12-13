@@ -1,3 +1,4 @@
+using System.Net.WebSockets;
 using RedCompute.Core.Jobs;
 
 namespace RedCompute.PluginSdk;
@@ -27,11 +28,14 @@ public sealed record VoiceSessionCreateRequest(
     public bool AcceptsExactTurnResults { get; init; }
     public bool ParallelConversation { get; init; }
     public VoiceIceServer? RelayIceServer { get; init; }
+    public string? RoomAgentName { get; init; }
 }
 
 public sealed record VoiceSessionCreateResult(
     string ProviderSessionId,
     string AnswerSdp);
+
+public sealed record VoiceProviderSpeaker(string Key, string Name, string? AvatarUrl = null);
 
 public sealed record VoiceProviderEvent(
     string Type,
@@ -52,6 +56,7 @@ public sealed record VoiceProviderEvent(
     public bool TranscriptFinal { get; init; }
     public string? TranscriptReason { get; init; }
     public VoiceEmotion? Emotion { get; init; }
+    public VoiceProviderSpeaker? Speaker { get; init; }
 }
 
 public sealed record VoiceDelegationUpdate(
@@ -122,4 +127,10 @@ public interface IVoiceSessionProvider
     Task SendBackendUpdateAsync(string providerSessionId, VoiceBackendUpdate update,
         CancellationToken ct)
         => throw new NotSupportedException($"{VoiceProviderId} does not accept backend updates");
+}
+
+/// <summary>A provider with a server-to-server room media connection bound to an existing call.</summary>
+public interface IVoiceRoomSessionProvider : IVoiceSessionProvider
+{
+    Task<bool> RunRoomMediaAsync(string providerSessionId, WebSocket socket, CancellationToken ct);
 }

@@ -33,6 +33,83 @@ public sealed class VoicePipelineProviderTests
     }
 
     // ---- events ----
+    [Fact(Timeout = 30_000)]
+    public async Task Interleaved_participants_keep_their_own_audio_and_caption_identity()
+    {
+        var calls = new FakeCalls();
+        var peer = new FakePeer();
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log);
+        var first = new VoiceProviderSpeaker("first", "First", "/api/assets/first.png");
+        var second = new VoiceProviderSpeaker("second", "Second");
+        try
+        {
+            // First finishes while Second is still speaking. Silence from First must not
+            // terminate Second's capture or contribute to Second's recognized utterance.
+            for (var frame = 0; frame < 65; frame++)
+            {
+                peer.OnAudioFrame?.Invoke(new(Enumerable.Repeat((short)(frame < 16 ? 6000 : 0), 320).ToArray(), first));
+                peer.OnAudioFrame?.Invoke(new(Enumerable.Repeat((short)(frame < 47 ? 3000 : 0), 320).ToArray(), second));
+                if (frame % 20 == 19) await Task.Delay(5);
+            }
+            for (var frame = 0; frame < 40; frame++)
+                peer.OnAudioFrame?.Invoke(new(new short[320], second));
+
+            var firstTurn = await log.WaitAsync(evt => evt.Type == "session.input_transcript.delta" && evt.Speaker == first);
+            var secondTurn = await log.WaitAsync(evt => evt.Type == "session.input_transcript.delta" && evt.Speaker == second);
+            Assert.NotEqual(firstTurn.UtteranceId, secondTurn.UtteranceId);
+            var committed = peer.Sent.Select(json => JsonSerializer.Deserialize<JsonElement>(json))
+                .Where(evt => evt.GetProperty("type").GetString() == "session.input_transcript.committed").ToArray();
+            Assert.Equal(new[] { "first", "second" },
+                committed.Select(evt => evt.GetProperty("voice_speaker").GetProperty("key").GetString()));
+            Assert.Equal("/api/assets/first.png", committed[0].GetProperty("voice_speaker").GetProperty("avatarUrl").GetString());
+            Assert.Equal(2, calls.SttCalls.Count);
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+
+    [Fact(Timeout = 30_000)]
+    public async Task Room_uses_the_roster_to_admit_turns_and_cut_an_implicit_reply()
+    {
+        var calls = new FakeCalls { SttDefaultText = "Can you hear me?" };
+        using var peer = new FakePeer { RoomAgentName = "Nova" };
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log);
+        var speaker = new VoiceProviderSpeaker("speaker", "Speaker");
+        Task SayAsync() => FeedParticipantAsync(peer, speaker);
+        try
+        {
+            peer.OnRoomRoster!(["speaker"]);
+            await SayAsync();
+            var solo = await log.WaitForType("session.delegation.created");
+            peer.OnRoomRoster!(["speaker", "quiet"]);
+            await log.WaitAsync(evt => evt.Type == "session.delegation.cancelled" && evt.DelegationId == solo.DelegationId);
+
+            await SayAsync();
+            Assert.True(await UntilAsync(() => peer.Sent.Count(json => json.Contains("session.input_transcript.committed")) == 2));
+            Assert.Single(log.Of("session.delegation.created"));
+
+            calls.SttDefaultText = "Hey, Nova, can you hear me?";
+            await SayAsync();
+            var named = await log.WaitAsync(evt => evt.Type == "session.delegation.created" && evt.DelegationId != solo.DelegationId);
+            peer.OnRoomRoster!(["speaker", "quiet", "another"]);
+            await provider.SendDelegationUpdateAsync(id, named.DelegationId!, Update("named", "commentary", "Yes, I hear you."), default);
+            await log.WaitAsync(evt => evt.Type == "session.output_transcript.delta" && evt.DelegationId == named.DelegationId);
+            Assert.Equal(2, log.Of("session.delegation.created").Length);
+            Assert.DoesNotContain(log.Of("session.delegation.cancelled"), evt => evt.DelegationId == named.DelegationId);
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    private static async Task FeedParticipantAsync(FakePeer peer, VoiceProviderSpeaker speaker)
+    {
+        for (var frame = 0; frame < 65; frame++)
+        {
+            peer.OnAudioFrame?.Invoke(new(Enumerable.Repeat((short)(frame < 20 ? 6000 : 0), 320).ToArray(), speaker));
+            if (frame % 20 == 19) await Task.Delay(5);
+        }
+    }
 
     [Theory(Timeout = 30_000)]
     [InlineData("auto", "en", "English")]
