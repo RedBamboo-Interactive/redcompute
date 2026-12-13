@@ -39,8 +39,11 @@ public sealed class NodeLinkHandler(string nodeId, NodeReporter reporter, AuditL
 
     public int OpenEchoChannels => _echoes.Count;
 
+    internal NodeAssetSnapshotHost? Snapshot { get; init; }
+
     public override ChannelAcceptance? AcceptChannel(LinkSession session, ChannelOpenInfo info)
     {
+        if (info.Class == AssetSnapshotLink.Channel && Snapshot is not null) return Snapshot.Accept(session, info);
         if (info.Class == ChannelClasses.DiagEcho.Name && session.HasFeature(LinkFeatures.DiagEcho))
         {
             audit.Record("channel", info.Class, "accepted", $"channel {info.Id}", session.LinkSessionId);

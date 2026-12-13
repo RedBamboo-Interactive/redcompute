@@ -316,8 +316,10 @@ public sealed class NodeAgent : IAsyncDisposable
         var secure = pairing.LinkPin is { } pin ? Secure(pairing, pin.PublicKeyBytes(), linkKey!, OpenKey) : null;
 
         var dial = _env.Dial?.Invoke(pairing, OpenKey) ?? new NodeDialer(pairing, OpenKey, _env.Time).DialAsync;
+        var snapshotWorker = new NodeAssetSnapshotWorker(_env.Paths, AssetStore);
+        var snapshot = new NodeAssetSnapshotHost(pairing.NodeId, snapshotWorker);
         var handler = new NodeLinkHandler(pairing.NodeId, _reporter, _env.Audit, _env.Log, () => pairing.CredentialStore,
-            (session, clis) => PushAsync(session, new JsonObject { ["clis"] = clis }), _runtimes, _forward, _assets, new LeafNodeScratch(_env.Paths.Data));
+            (session, clis) => PushAsync(session, new JsonObject { ["clis"] = clis }), _runtimes, _forward, _assets, new LeafNodeScratch(_env.Paths.Data)) { Snapshot = snapshot };
         var client = new LinkClient(new LinkClientOptions
         {
             NodeId = pairing.NodeId,
@@ -325,7 +327,12 @@ public sealed class NodeAgent : IAsyncDisposable
             Handler = handler,
             Dial = dial,
             Features = AgentIdentity.Features,
-            CurrentFeatures = () => AgentIdentity.FeaturesFor(_assets.ShouldAdvertise(pairing.NodeId)),
+            CurrentFeatures = () =>
+            {
+                var assetsEnabled = _assets.ShouldAdvertise(pairing.NodeId);
+                var features = AgentIdentity.FeaturesFor(assetsEnabled);
+                return assetsEnabled && secure is not null && snapshotWorker.Available ? [.. features, AssetSnapshotLink.Feature] : features;
+            },
             Link = _env.Link,
             Backoff = _env.Backoff,
             Secure = secure,
