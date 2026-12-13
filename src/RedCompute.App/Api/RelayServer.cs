@@ -898,6 +898,8 @@ public class RelayServer
 
     private async Task UpgradeApiTelemetryRetentionWithRetryAsync(JwtService jwt, CancellationToken ct)
     {
+        // RedLeaf's default permissions have no service-only stream write grant. Keep the
+        // projection client's admin grant for PATCH /api/entities/{id}/data on existing registrations.
         using var http = new HttpClient(new BadgeBearerHandler(
             () => jwt.GenerateServiceAccessToken("redcompute", roles: ["service", "admin"])))
         {
@@ -905,26 +907,51 @@ public class RelayServer
             Timeout = TimeSpan.FromSeconds(15),
         };
         using var retry = new PeriodicTimer(TimeSpan.FromMinutes(1));
+        await UpgradeApiTelemetryRetentionWithRetryAsync(http, message => _log(message, null), retry.WaitForNextTickAsync, ct);
+    }
+
+    internal static async Task UpgradeApiTelemetryRetentionWithRetryAsync(HttpClient http, Action<string> log,
+        Func<CancellationToken, ValueTask<bool>> waitForRetry, CancellationToken ct)
+    {
         try
         {
-            do
+            while (!ct.IsCancellationRequested)
             {
                 try
                 {
                     await UpgradeApiTelemetryRetentionAsync(http, ct);
                     return;
                 }
-                catch (Exception error) when (!ct.IsCancellationRequested
-                    && error is HttpRequestException or JsonException or TaskCanceledException)
+                catch (Exception error) when (error is HttpRequestException or JsonException or OperationCanceledException or IOException)
                 {
-                    _log($"[Relay] API telemetry retention upgrade will retry: {error.Message}", null);
+                    if (ct.IsCancellationRequested) return;
+                    if (!IsTransientApiTelemetryFailure(error))
+                    {
+                        log($"[Relay] API telemetry retention upgrade stopped: {error.Message}");
+                        return;
+                    }
+                    log($"[Relay] API telemetry retention upgrade will retry: {error.Message}");
                 }
-            } while (await retry.WaitForNextTickAsync(ct));
+                if (!await waitForRetry(ct)) return;
+            }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
-    internal static async Task UpgradeApiTelemetryRetentionAsync(HttpClient http, CancellationToken ct)
+    private static bool IsTransientApiTelemetryFailure(Exception error) => error switch
+    {
+        HttpRequestException { StatusCode: HttpStatusCode.RequestTimeout } => true,
+        HttpRequestException { StatusCode: { } status } => (int)status is >= 500 and < 600,
+        HttpRequestException request => IsTransientTransportFailure(request.HttpRequestError),
+        HttpIOException io => IsTransientTransportFailure(io.HttpRequestError),
+        OperationCanceledException { InnerException: TimeoutException } => true,
+        _ => false,
+    };
+
+    private static bool IsTransientTransportFailure(HttpRequestError error) => error is
+        HttpRequestError.NameResolutionError or HttpRequestError.ConnectionError or HttpRequestError.ResponseEnded;
+
+    private static async Task UpgradeApiTelemetryRetentionAsync(HttpClient http, CancellationToken ct)
     {
         // DefineStream registers only on first append and preserves existing definitions.
         // Update the old default in place so the retention sweep sees it even before an append.
@@ -934,8 +961,14 @@ public class RelayServer
 
         var stream = await existing.Content.ReadFromJsonAsync<StreamRegistration>(ct)
             ?? throw new JsonException("RedLeaf returned no API telemetry stream entity.");
+        if (string.IsNullOrEmpty(stream.TypeSlug))
+            throw new JsonException("RedLeaf returned an API telemetry entity without a type.");
         if (stream.TypeSlug != "stream") return;
+        if (stream.Id == Guid.Empty || stream.Data is null)
+            throw new JsonException("RedLeaf returned an API telemetry stream without an ID or data.");
         using var data = JsonDocument.Parse(stream.Data);
+        if (data.RootElement.ValueKind != JsonValueKind.Object)
+            throw new JsonException("RedLeaf returned API telemetry stream data that is not a JSON object.");
         if (!data.RootElement.TryGetProperty("retention_days", out var days)
             || days.ValueKind != JsonValueKind.Number || !days.TryGetInt32(out var value) || value != 30)
             return;
@@ -945,7 +978,7 @@ public class RelayServer
         response.EnsureSuccessStatusCode();
     }
 
-    private sealed record StreamRegistration(Guid Id, string TypeSlug, string Data);
+    private sealed record StreamRegistration(Guid Id, string? TypeSlug, string? Data);
 
     private async Task RunAttachmentCleanupAsync(CancellationToken ct)
     {
