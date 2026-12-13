@@ -1,15 +1,15 @@
-using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using RedCompute.NodeLink.Assets;
+using RedCompute.PluginSdk.Hosting;
 
 namespace RedCompute.Node.Assets;
 
 /// <summary>Runs the pinned client over an operation-owned loopback endpoint. No repository key or password is written.</summary>
-internal sealed class NodeAssetSnapshotWorker(NodePaths paths, AssetStore store, NodeLog log)
+internal sealed class NodeAssetSnapshotWorker(NodePaths paths, AssetStore store, NodeLog log, IExecutionHost host)
 {
     private const string Version = "0.19.1-leaf.3";
     private const string WindowsSha = "eac2e06b351e6f593c740d52b9df883c82ffecd64e8057e9c77a020d16953288";
@@ -18,7 +18,7 @@ internal sealed class NodeAssetSnapshotWorker(NodePaths paths, AssetStore store,
     private string Binary => Path.Combine(paths.Data, "tools", "restic", Version, OperatingSystem.IsWindows() ? "restic.exe" : "restic");
 
     internal bool Available => RuntimeInformation.ProcessArchitecture == Architecture.X64
-        && (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) && File.Exists(Binary);
+        && (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) && host.Files.FileExists(host.Path(Binary));
 
     internal async Task<string> BackupAsync(string nodeId, string installationId, string expectedInventory,
         int loopbackPort, string resticPassword, string loopbackPassword, CancellationToken ct)
@@ -27,7 +27,7 @@ internal sealed class NodeAssetSnapshotWorker(NodePaths paths, AssetStore store,
             || installationId is not { Length: 32 } || !installationId.All(c => char.IsAsciiDigit(c) || c is >= 'a' and <= 'f')
             || !AssetIds.IsSha256(loopbackPassword) || loopbackPort is <= 0 or > 65535)
             throw new InvalidDataException("Invalid delegated snapshot request or no pinned restic executable.");
-        using (var executable = new FileStream(Binary, FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (var executable = host.Files.OpenRead(host.Path(Binary), FileShare.Read))
         {
             var sha = Convert.ToHexStringLower(await SHA256.HashDataAsync(executable, ct));
             if (sha != (OperatingSystem.IsWindows() ? WindowsSha : LinuxSha))
@@ -37,38 +37,39 @@ internal sealed class NodeAssetSnapshotWorker(NodePaths paths, AssetStore store,
             VerifySource(nodeId, source, expectedInventory, ct);
 
             log.Info("Delegated asset snapshot verified the pinned executable and enrolled inventory.");
-            var start = new ProcessStartInfo(Binary)
+            // Start with an empty environment so the node's repository, service and proxy credentials cannot leak to restic.
+            var environment = new Dictionary<string, string>(StringComparer.Ordinal)
             {
-                WorkingDirectory = source,
-                UseShellExecute = false,
-                RedirectStandardError = true,
-                RedirectStandardOutput = true,
-                CreateNoWindow = true,
+                ["RESTIC_PASSWORD"] = resticPassword,
+                ["RESTIC_REST_USERNAME"] = "worker",
+                ["RESTIC_REST_PASSWORD"] = loopbackPassword,
+                ["GOTRACEBACK"] = "none",
+                ["GOMAXPROCS"] = "2",
             };
-            foreach (var variable in start.Environment.Keys.ToArray())
-            {
-                if (variable.StartsWith("RESTIC_", StringComparison.OrdinalIgnoreCase)
-                    || variable.StartsWith("AWS_", StringComparison.OrdinalIgnoreCase)
-                    || variable.Equals("REDLEAF_EXECUTION_TOKEN", StringComparison.OrdinalIgnoreCase)
-                    || variable.EndsWith("_PROXY", StringComparison.OrdinalIgnoreCase)
-                    || variable.StartsWith("GODEBUG", StringComparison.OrdinalIgnoreCase))
-                    start.Environment.Remove(variable);
-            }
-            start.Environment["RESTIC_PASSWORD"] = resticPassword;
-            start.Environment["RESTIC_REST_USERNAME"] = "worker";
-            start.Environment["RESTIC_REST_PASSWORD"] = loopbackPassword;
-            start.Environment["GOTRACEBACK"] = "none";
-            start.Environment["GOMAXPROCS"] = "2";
+            foreach (var variable in new[] { "SystemRoot", "TEMP", "TMP", "TMPDIR" })
+                if (host.Platform.GetEnvironmentVariable(variable) is { } value)
+                    environment.Add(variable, value);
 
-            string[] arguments = ["--no-cache", "--repo", $"rest:http://127.0.0.1:{loopbackPort}/backup/",
+            List<string> arguments = ["--no-cache", "--repo", $"rest:http://127.0.0.1:{loopbackPort}/backup/",
                 "--pack-size", "8", "--json", "backup", "--host", "redleaf", "--tag", "set=assets",
                 "--tag", $"installation={installationId}", "--tag", $"asset-home={nodeId}"];
-            foreach (var argument in arguments) start.ArgumentList.Add(argument);
             // Restic uses Unix device IDs for this flag. Confined opens already checked the flat Windows asset root.
-            if (!OperatingSystem.IsWindows()) start.ArgumentList.Add("--one-file-system");
-            start.ArgumentList.Add(source);
+            if (!OperatingSystem.IsWindows()) arguments.Add("--one-file-system");
+            arguments.Add(source);
 
-            using var process = Process.Start(start) ?? throw new InvalidOperationException("The delegated restic process did not start.");
+            using var process = host.Processes.Start(new HostSpawnSpec
+            {
+                FileName = Binary,
+                WorkingDirectory = host.Path(source),
+                ArgumentList = arguments,
+                EnvironmentBase = EnvironmentBase.Empty,
+                EnvironmentOverlay = environment,
+                StandardError = StdioMode.Pipe,
+                StandardOutput = StdioMode.Pipe,
+                CreateNoWindow = true,
+                Containment = ContainmentMode.None,
+                OwnerLabel = "asset-snapshot",
+            }) ?? throw new InvalidOperationException("The delegated restic process did not start.");
             using var cancel = ct.Register(() =>
             {
                 try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
@@ -113,11 +114,14 @@ internal sealed class NodeAssetSnapshotWorker(NodePaths paths, AssetStore store,
         var state = store.Load(nodeId);
         if (!state.Enabled || state.Assets.Count == 0)
             throw new InvalidDataException("The node owner has no asset store enabled for this paired Leaf.");
+        var folder = host.Path(source);
+        if (host.Files.EnumerateDirectories(folder, "*", SearchOption.TopDirectoryOnly).Any())
+            throw new InvalidDataException("The asset folder contains a directory outside the enrolled inventory.");
         var discovered = 0;
-        foreach (var file in Directory.EnumerateFileSystemEntries(source))
+        foreach (var file in host.Files.EnumerateFiles(folder, "*", SearchOption.TopDirectoryOnly))
         {
             ct.ThrowIfCancellationRequested();
-            var id = Path.GetFileName(file);
+            var id = Path.GetFileName(file.Value);
             if (!state.Assets.TryGetValue(id, out var asset) || !AssetIds.IsAssetId(id))
                 throw new InvalidDataException("The asset folder contains a file outside the enrolled inventory.");
             using var original = store.OpenConfined(nodeId, id);

@@ -316,7 +316,7 @@ public sealed class NodeAgent : IAsyncDisposable
         var secure = pairing.LinkPin is { } pin ? Secure(pairing, pin.PublicKeyBytes(), linkKey!, OpenKey) : null;
 
         var dial = _env.Dial?.Invoke(pairing, OpenKey) ?? new NodeDialer(pairing, OpenKey, _env.Time).DialAsync;
-        var snapshotWorker = new NodeAssetSnapshotWorker(_env.Paths, AssetStore, _env.Log);
+        var snapshotWorker = new NodeAssetSnapshotWorker(_env.Paths, AssetStore, _env.Log, _env.Host);
         var snapshot = new NodeAssetSnapshotHost(pairing.NodeId, snapshotWorker, _env.Log);
         var handler = new NodeLinkHandler(pairing.NodeId, _reporter, _env.Audit, _env.Log, () => pairing.CredentialStore,
             (session, clis) => PushAsync(session, new JsonObject { ["clis"] = clis }), _runtimes, _forward, _assets, new LeafNodeScratch(_env.Paths.Data)) { Snapshot = snapshot };
