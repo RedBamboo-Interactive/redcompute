@@ -1,10 +1,12 @@
 using System.Text.Json;
 using RedCompute.Core.Sessions;
 using RedCompute.NodeLink;
+using RedCompute.PluginSdk;
 
 namespace RedCompute.App.Services.Nodes;
 
-internal sealed record RemoteScratchRetirementRequest(string RuntimeSessionId, string NativeThreadId, int RetentionHours);
+internal sealed record RemoteScratchRetirementRequest(string RuntimeSessionId, string NativeThreadId, int RetentionHours,
+    bool FinalizeIdle = false);
 
 internal sealed partial class RemoteSessionLifecycleRuntime
 {
@@ -41,13 +43,29 @@ internal sealed partial class RemoteSessionLifecycleRuntime
                 // an ambiguous provider state remain resumable and cannot furnish a terminal receipt.
                 if (queue.FindRemoteRuntimeBinding(thread.RuntimeSessionId)?.Scope != scope)
                     return Error(409, "runtime_identity_mismatch");
-                var (_, info) = FindLocalSession(thread.RuntimeSessionId);
+                if (await IsSealedAsync(scope, ct) || await queue.GetHeadAsync(thread.RuntimeSessionId, ct) is not null)
+                    return Error(409, "scratch_binding_not_terminal");
+                var (provider, info) = FindLocalSession(thread.RuntimeSessionId);
+                if (info is null || info.ProviderSessionId != thread.NativeThreadId)
+                    return Error(409, "runtime_identity_mismatch");
+
+                if (request.FinalizeIdle && info.Status == SessionStatus.Idle
+                    && provider is IIdleSessionParkingProvider parking
+                    && !info.BackgroundTasks.Any(task => !BackgroundTaskStatuses.IsTerminal(task.Status)))
+                {
+                    if (!scratch.CanRecordRetirement(scope.NodeId, scope.RuntimeId, scope.LogicalSessionId, scope.Generation))
+                        return Error(409, "scratch_allocation_unproven");
+                    if (!Authorized(grant.Operation, grant)) return Error(403, "invalid_runtime_grant");
+                    if (!await parking.TryParkIdleSessionAsync(thread.RuntimeSessionId, SessionStopReasons.UserStopped, CancellationToken.None))
+                        return Error(409, "scratch_binding_not_terminal");
+                    info = provider.GetSessionInfo(thread.RuntimeSessionId);
+                }
                 if (info is not { Status: SessionStatus.Stopped, StopReason: SessionStopReasons.UserStopped }
-                    || await queue.GetHeadAsync(thread.RuntimeSessionId, ct) is not null)
+                    || info.ProviderSessionId != thread.NativeThreadId)
                     return Error(409, "scratch_binding_not_terminal");
                 if (!Authorized(grant.Operation, grant)) return Error(403, "invalid_runtime_grant");
                 if (!scratch.RecordRetirement(scope.NodeId, scope.RuntimeId, scope.LogicalSessionId, scope.Generation,
-                        now.AddHours(request.RetentionHours)))
+                        time.GetUtcNow().AddHours(request.RetentionHours)))
                     return Error(409, "scratch_allocation_unproven");
             }
 

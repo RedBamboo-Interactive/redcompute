@@ -42,7 +42,10 @@ internal sealed class ControllerRemoteSessionException(int status, string code) 
 
 internal sealed partial class ControllerRemoteSessions(SessionInputQueueStore queue,
     Func<ClaimsPrincipal, SessionRuntimeScope, SessionRuntimeOperation, string, byte[], CancellationToken,
-        Task<(HttpStatusCode Status, byte[] Body)>> send)
+        Task<(HttpStatusCode Status, byte[] Body)>> send,
+    Func<SessionRuntimeScope, string>? scratchPin = null,
+    Func<ControllerScratchRetirement, CancellationToken, Task<(HttpStatusCode Status, byte[] Body)>>? retireScratch = null,
+    TimeProvider? time = null)
 {
     private const string LogicalIdPrefix = "remote-";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -62,6 +65,7 @@ internal sealed partial class ControllerRemoteSessions(SessionInputQueueStore qu
         var preview = await InspectAsync(caller, scope, key, placement, ct);
         if (authorize is not null) await authorize(preview);
         await queue.ReserveControllerRemoteStartAsync(scope, placement, preview, ct);
+        await EnsureScratchNotFinalizedAsync(scope.LogicalSessionId, ct);
         if (await queue.ReadBindingSnapshotAsync(scope.LogicalSessionId, ct) is { } existing)
             return MatchStart(existing, scope, placement, preview);
 
@@ -88,6 +92,7 @@ internal sealed partial class ControllerRemoteSessions(SessionInputQueueStore qu
         if (!Identifier(key))
             throw new ControllerRemoteSessionException(422, "invalid_remote_request_key");
         var (_, session) = await ReadOwnedAsync(caller, logicalId, ct);
+        await EnsureScratchNotFinalizedAsync(logicalId, ct);
         if (session.ActivationPending)
             throw new ControllerRemoteSessionException(409, "binding_activation_pending");
 
@@ -105,6 +110,7 @@ internal sealed partial class ControllerRemoteSessions(SessionInputQueueStore qu
         if (!Identifier(inputUid) || string.IsNullOrWhiteSpace(text) || text.Length > SessionRuntimeGrant.MaxPayloadBytes)
             throw new ControllerRemoteSessionException(422, "invalid_remote_input");
         var (_, session) = await ReadOwnedAsync(caller, logicalId, ct);
+        await EnsureScratchNotFinalizedAsync(logicalId, ct);
         if (session.ActivationPending)
             throw new ControllerRemoteSessionException(409, "binding_activation_pending");
         var receipt = await ApplyAsync<RemoteInputReceipt>(caller, session.Scope, SessionRuntimeOperation.SendInput,

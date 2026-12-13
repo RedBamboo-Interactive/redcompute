@@ -86,23 +86,33 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
             Grant(SessionRuntimeOperation.RetireScratch, "retire", retire))).Status);
         probe.Info.Status = SessionStatus.Stopped;
         probe.Info.StopReason = SessionStopReasons.IdleTimeout;
+        var finalize = retire with { FinalizeIdle = true };
         Assert.Equal(409, (await Open().ApplyAsync(SessionRuntimeOperation.RetireScratch,
-            Grant(SessionRuntimeOperation.RetireScratch, "retire", retire))).Status);
+            Grant(SessionRuntimeOperation.RetireScratch, "retire", finalize))).Status);
         Assert.False(scratch.IsRetired("node", "sessions", "scratch-only", 0));
+        Assert.True(File.Exists(Path.Combine(first, "marker")));
 
-        probe.Info.StopReason = SessionStopReasons.UserStopped;
+        probe.Info.Status = SessionStatus.Active;
+        probe.Info.StopReason = null;
+        Assert.Equal(409, (await Open().ApplyAsync(SessionRuntimeOperation.RetireScratch,
+            Grant(SessionRuntimeOperation.RetireScratch, "retire", finalize))).Status);
+        Assert.True(File.Exists(Path.Combine(first, "marker")));
+        probe.Info.Status = SessionStatus.Idle;
         probe.Record(1, "assistant", "last-reply", "transcript kept");
         Assert.Equal(409, (await Open().ApplyAsync(SessionRuntimeOperation.RetireScratch,
-            Grant(SessionRuntimeOperation.RetireScratch, "retire", retire with { NativeThreadId = "other" }))).Status);
+            Grant(SessionRuntimeOperation.RetireScratch, "retire", finalize with { NativeThreadId = "other" }))).Status);
         Assert.Equal(202, (await Open().ApplyAsync(SessionRuntimeOperation.RetireScratch,
-            Grant(SessionRuntimeOperation.RetireScratch, "retire", retire))).Status);
+            Grant(SessionRuntimeOperation.RetireScratch, "retire", finalize))).Status);
+        Assert.Equal(SessionStopReasons.UserStopped, probe.Info.StopReason);
         Assert.True(scratch.IsRetired("node", "sessions", "scratch-only", 0));
         Assert.True(File.Exists(Path.Combine(first, "marker")));
         Assert.Equal(409, (await Open().ApplyAsync(SessionRuntimeOperation.Resume,
             Grant(SessionRuntimeOperation.Resume, "try-after-retirement", resume))).Status);
         clock.Now = clock.Now.AddHours(1);
         Assert.Equal(200, (await Open().ApplyAsync(SessionRuntimeOperation.RetireScratch,
-            Grant(SessionRuntimeOperation.RetireScratch, "retire", retire))).Status);
+            Grant(SessionRuntimeOperation.RetireScratch, "retire", finalize))).Status);
+        Assert.Equal(200, (await Open().ApplyAsync(SessionRuntimeOperation.RetireScratch,
+            Grant(SessionRuntimeOperation.RetireScratch, "retire", finalize))).Status);
         Assert.False(Directory.Exists(first));
         var replay = await Open().ApplyAsync(SessionRuntimeOperation.ReadEvents,
             Grant(SessionRuntimeOperation.ReadEvents, "read-after-expiry", resume with { AfterSeq = 0, Limit = 10 }));

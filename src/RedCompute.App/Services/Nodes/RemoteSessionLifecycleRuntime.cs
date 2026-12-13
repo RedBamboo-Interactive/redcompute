@@ -279,7 +279,8 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
                 : Error(409, "remote_session_busy");
         }
 
-        if (session.Status == SessionStatus.Stopped && SessionStopReasons.IsAutoResumable(session.StopReason))
+        if (session.Status == SessionStatus.Stopped && (SessionStopReasons.IsAutoResumable(session.StopReason)
+            || session.StopReason == SessionStopReasons.UserStopped))
         {
             if (!ScratchAvailable(grant.Scope)) return Error(503, "node_scratch_unavailable");
             if (request.LaunchTarget?.Workspace is { } targetWorkspace

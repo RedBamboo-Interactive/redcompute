@@ -13,6 +13,34 @@ public sealed partial class SessionInputQueueService
         Func<string, ClaimsPrincipal?> validateToken, string localNodeId = "")
         => _remoteController = new(sessions, transcript, validateToken, localNodeId);
 
+    internal async Task<ControllerScratchRetirementState> FinalizeRemoteScratchAsync(ClaimsPrincipal caller,
+        string id, long generation, string key, int retentionHours, CancellationToken ct)
+    {
+        var controller = _remoteController ?? throw new ControllerRemoteSessionException(503, "scratch_finalization_unavailable");
+        ControllerScratchRetirementState? state = null;
+        await WithSessionLockAsync(id, async () =>
+        {
+            state = await controller.Sessions.FinalizeScratchAsync(caller, id, generation, key, retentionHours, controller.Transcript, ct);
+        }, ct);
+        return state!;
+    }
+
+    private async Task ReconcileScratchRetirementsAsync(RemoteControllerInput controller, CancellationToken ct)
+    {
+        foreach (var id in await _store.ReadDueScratchRetirementsAsync(DateTimeOffset.UtcNow, ct))
+        {
+            try
+            {
+                await WithSessionLockAsync(id, () => controller.Sessions.RetryScratchRetirementAsync(id, ct), ct);
+            }
+            catch (Exception error) when (!ct.IsCancellationRequested
+                && error is NodeHubException or ControllerRemoteSessionException or HttpRequestException or TaskCanceledException)
+            {
+                // The persisted retry position was advanced before the command was issued.
+            }
+        }
+    }
+
     private async Task<bool> ProcessControllerRemoteInputAsync(string sessionId, CancellationToken ct)
     {
         if (_remoteController is not { } controller || await _store.ReadBindingSnapshotAsync(sessionId, ct) is not { } snapshot

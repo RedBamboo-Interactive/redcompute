@@ -23,6 +23,7 @@ public sealed partial class SessionInputQueueService
     {
         try
         {
+            await ReconcileScratchRetirementsAsync(controller, ct);
             foreach (var (sessionId, retired) in await _store.ReadPendingNodeRetirementsAsync(ct))
             {
                 if (retired.Native.Remote is not { } remote || retired.RetirementMoveId is not { } moveId

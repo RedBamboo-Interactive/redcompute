@@ -2511,6 +2511,21 @@ public static partial class UnifiedSessionEndpoints
             return Results.Json(WithNode(SessionAccessService.Overlay(session, provider), _nodes));
         });
 
+        endpoints.MapPost("/ai-session/sessions/{id}/finalize-scratch",
+            "The owner may permanently close a remote session's exact idle binding to new work and schedule scratch expiry. The canonical transcript is retained. Supply expectedGeneration, retentionHours and X-Idempotency-Key. Repeat the exact request to read progress.",
+            async (HttpContext ctx, string id) =>
+            {
+                if (_maintenance?.IsDraining == true)
+                    return Error(503, "maintenance_draining", "RedCompute is draining active turns for a planned deployment");
+                if (remote is null || !await remote.IsActiveAsync(id, ctx.RequestAborted))
+                    return Error(404, "session_not_found", "No remote session matches this id.");
+                return await remote.FinalizeScratchAsync(ctx, id);
+            })
+            .WithParam("id", "string", required: true, location: ParamLocation.Path)
+            .WithParam("expectedGeneration", "integer", required: true, location: ParamLocation.Body)
+            .WithParam("retentionHours", "integer", required: true, location: ParamLocation.Body)
+            .WithParam("X-Idempotency-Key", "string", required: true, location: ParamLocation.Header);
+
         endpoints.MapPost("/ai-session/sessions/{id}/stop",
             "Stop a running session gracefully", async (HttpContext ctx, string id) =>
         {

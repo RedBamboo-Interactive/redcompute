@@ -420,6 +420,8 @@ public sealed partial class SessionInputQueueStore
             }
         }
 
+        if (await ReadScratchRetirementAsync(connection, transaction, submission.SessionId, ct) is not null)
+            throw new SessionInputQueueStoreException("scratch_finalization_started", "The session's scratch finalization has started");
         if (submission.BindingChange is { ChangesNode: true } nodeChange)
             await GuardNodeMoveAdmissionAsync(connection, transaction, submission.SessionId, nodeChange, ct);
         if (submission.BindingChange is null && submission.InferenceChange is null
@@ -1498,6 +1500,15 @@ public sealed partial class SessionInputQueueStore
                 ActiveGeneration INTEGER NOT NULL,
                 ThreadsJson TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS ControllerScratchRetirements (
+                SessionId TEXT PRIMARY KEY NOT NULL,
+                RequestJson TEXT NOT NULL,
+                RetryAt INTEGER NULL,
+                Confirmed INTEGER NOT NULL DEFAULT 0,
+                Expired INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS IX_ControllerScratchRetirements_Due
+                ON ControllerScratchRetirements(RetryAt) WHERE RetryAt IS NOT NULL;
             """;
         cmd.ExecuteNonQuery();
 

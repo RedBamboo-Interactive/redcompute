@@ -649,7 +649,8 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
         return new HostRuntime(registration.Id, registration.Kind, registration.DisplayLabel, registration.Managed, registration.Enabled,
             entry.Status, entry.Detail, registration.Accelerator,
             registration is { Kind: SessionRuntimeProtocol.Kind, ProvisionedSessionWorker: true }
-                ? [.. RuntimeKinds.Capabilities(registration.Kind), SessionRuntimeProtocol.ManagedStartCapability]
+                ? [.. RuntimeKinds.Capabilities(registration.Kind), SessionRuntimeProtocol.ManagedStartCapability,
+                    SessionRuntimeProtocol.ScratchFinalizationCapability]
                 : RuntimeKinds.Capabilities(registration.Kind),
             [registration.Port],
             entry.Alive || !entry.Managed ? entry.StartedAt : null);

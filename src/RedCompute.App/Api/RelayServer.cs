@@ -489,7 +489,8 @@ public class RelayServer
         UnifiedSessionEndpoints.RemoteSessions? remoteSessions = null;
         if (_nodeHub is { } hub)
         {
-            var controller = new ControllerRemoteSessions(inputQueueStore, hub.SendSessionRuntimeCommandAsync);
+            var controller = new ControllerRemoteSessions(inputQueueStore, hub.SendSessionRuntimeCommandAsync,
+                hub.ScratchRetirementPin, hub.SendScratchRetirementAsync);
             inputQueue.AttachRemoteController(controller, transcriptPipeline, redLeafJwt.ValidateToken, _nodes?.LocalNodeId ?? "");
             remoteSessions = new(controller, redLeafReader, _streamClient, _jobTracker, inputQueue);
         }

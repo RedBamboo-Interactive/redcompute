@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http;
 using System.Security.Claims;
+using System.Security.Cryptography;
 using System.Text.Json;
 using RedCompute.Core.Nodes;
 using RedCompute.Core.Providers;
@@ -20,6 +21,36 @@ public sealed partial class NodeHub
             || !string.Equals(NodeAccess.Subject(caller), scope.OwnerId, StringComparison.OrdinalIgnoreCase))
             throw new NodeHubException("node_not_found", "No accessible node matches the session placement.");
 
+        return await SendSessionRuntimeCommandAsync(node, scope, operation, requestId, payload, ct);
+    }
+
+    internal string ScratchRetirementPin(SessionRuntimeScope scope)
+    {
+        if (_registry.Find(scope.NodeId) is not { Kind: NodeKind.Remote } node || node.OwnerUserId != scope.OwnerId
+            || _registry.LinkSecurity(node.Id).IdentitySpki is not { } key)
+            throw new NodeHubException("node_not_found", "The session owner and pinned node must still match.");
+        if (!_registry.RuntimesOf(node.Id).Any(runtime => runtime.Id == scope.RuntimeId && runtime.Kind == SessionRuntimeProtocol.Kind
+            && runtime.Capabilities.Contains(SessionRuntimeProtocol.ScratchFinalizationCapability, StringComparer.Ordinal)))
+            throw new NodeHubException("scratch_finalization_unsupported", "This paired node does not advertise scratch finalization.");
+        return Convert.ToHexString(SHA256.HashData(key));
+    }
+
+    internal async Task<(HttpStatusCode Status, byte[] Body)> SendScratchRetirementAsync(
+        ControllerScratchRetirement request, CancellationToken ct)
+    {
+        // A retry may use the stored owner decision for this operation only. It cannot recreate a user principal.
+        if (ScratchRetirementPin(request.Scope) != request.NodePin || _registry.Find(request.Scope.NodeId) is not { } node
+            || node.OwnerUserId != request.Scope.OwnerId)
+            throw new NodeHubException("scratch_pairing_changed", "The node pairing no longer matches the retirement record.");
+        var payload = JsonSerializer.SerializeToUtf8Bytes(new RemoteScratchRetirementRequest(
+            request.RuntimeSessionId, request.NativeThreadId, request.RetentionHours, FinalizeIdle: true),
+            JsonSerializerOptions.Web);
+        return await SendSessionRuntimeCommandAsync(node, request.Scope, SessionRuntimeOperation.RetireScratch, request.RequestId, payload, ct);
+    }
+
+    private async Task<(HttpStatusCode Status, byte[] Body)> SendSessionRuntimeCommandAsync(NodeDescriptor node,
+        SessionRuntimeScope scope, SessionRuntimeOperation operation, string requestId, byte[] payload, CancellationToken ct)
+    {
         if (Server.IsRevoked(node.Id) || _registry.Placement(node) is { Eligible: false })
             throw new NodeHubException("node_unavailable", "The session node is unavailable.");
 

@@ -501,7 +501,8 @@ public static class NodeEndpoints
     internal static IReadOnlyList<NodeCapabilityView> RemoteCapabilities(NodeRegistry nodes, NodeDescriptor node,
         CapabilityRegistry registry, NodePlacement placement)
         => nodes.RuntimesOf(node.Id)
-            .SelectMany(runtime => runtime.Capabilities.Where(slug => slug != SessionRuntimeProtocol.BindingMoveCapability)
+            .SelectMany(runtime => runtime.Capabilities.Where(slug => slug is not (SessionRuntimeProtocol.BindingMoveCapability
+                    or SessionRuntimeProtocol.ScratchFinalizationCapability))
                 .Select(slug => (Runtime: runtime, Slug: slug)))
             .Select(item =>
             {

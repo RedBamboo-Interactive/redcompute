@@ -302,6 +302,122 @@ public sealed class TranscriptMirrorOrderTests
     }
 
     [Fact]
+    public async Task Scratch_finalization_fences_the_exact_binding_and_retries_without_the_browser_after_restart()
+    {
+        await using var redLeaf = await FakeRedLeaf.Start();
+        using var fixture = new SessionRecoveryTests.Fixture("maintenance_restart");
+        var owner = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "owner")], "test-signed"));
+        var stranger = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "stranger")], "test-signed"));
+        var placement = new RemoteSessionPlacement("node", "runtime", "workspace", "revision", "codex", "probe", null, null);
+        var preview = new RemoteSessionPlacementPreview("node", "runtime", "workspace", "revision", "codex", "probe", "ask", "ask");
+        var thread = new RemoteSessionLifecycleThread("runtime-session", "native-thread", "probe", "revision");
+        var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var clock = new ScratchRetirementClock();
+        var requests = new List<ControllerScratchRetirement>();
+        var workerParked = true;
+        var lost = false;
+        var complete = false;
+        var acknowledged = 0L;
+        var output = new UnifiedMessageRecord
+        {
+            Id = 1, SessionId = thread.RuntimeSessionId, Role = "assistant", EventType = "text",
+            Content = "ordinary completed reply", MessageUid = "reply", Timestamp = clock.Now,
+        };
+        var events = new SequencedRemoteSessionEvent(1, new("native:1", null, null, JsonSerializer.SerializeToUtf8Bytes(output, json)));
+
+        ControllerRemoteSessions Open(SessionInputQueueStore store) => new(store,
+            (_, _, operation, _, bytes, _) => operation switch
+            {
+                SessionRuntimeOperation.Inspect => Reply(HttpStatusCode.OK, preview),
+                SessionRuntimeOperation.Start => Reply(HttpStatusCode.Created, thread),
+                SessionRuntimeOperation.ReadEvents => Reply(HttpStatusCode.OK,
+                    new RemoteSessionEventPage(acknowledged, 1, false, acknowledged == 0 ? [events] : [])),
+                SessionRuntimeOperation.AcknowledgeEvents => Reply(HttpStatusCode.OK, new
+                {
+                    acknowledgedThrough = acknowledged = JsonSerializer.Deserialize<RemoteSessionLifecycleRequest>(bytes, json)!.ThroughSeq!.Value,
+                }),
+                _ => throw new InvalidOperationException("Unexpected lifecycle request"),
+            }, _ => "pinned-node", (request, _) =>
+            {
+                requests.Add(request);
+                Assert.Equal("native-thread", request.NativeThreadId);
+                Assert.Equal("pinned-node", request.NodePin);
+                Assert.Equal(1, acknowledged);
+                if (workerParked) return Reply(HttpStatusCode.Conflict, new { code = "scratch_binding_not_terminal" });
+                if (!lost)
+                {
+                    lost = true;
+                    throw new HttpRequestException("Lost the worker's durable acceptance response");
+                }
+                return Reply(complete ? HttpStatusCode.OK : HttpStatusCode.Accepted, new { expired = complete });
+            }, clock);
+
+        var store = fixture.Store;
+        var controller = Open(store);
+        var binding = await controller.StartAsync(owner, "start", placement, default);
+        var id = binding.Scope.LogicalSessionId;
+        var transcript = redLeaf.Pipeline(sequences: new TranscriptSequenceStore(fixture.Attachments.DatabasePath));
+        Assert.Equal(404, (await Assert.ThrowsAsync<ControllerRemoteSessionException>(() =>
+            controller.FinalizeScratchAsync(stranger, id, 0, "foreign", 1, transcript, default))).Status);
+        Assert.Equal("binding_changed", (await Assert.ThrowsAsync<ControllerRemoteSessionException>(() =>
+            controller.FinalizeScratchAsync(owner, id, 1, "stale", 1, transcript, default))).Code);
+
+        var pending = (await store.EnqueueAsync(fixture.Submission("queued") with { SessionId = id })).Item;
+        Assert.Equal("scratch_binding_has_pending_input", (await Assert.ThrowsAsync<ControllerRemoteSessionException>(() =>
+            controller.FinalizeScratchAsync(owner, id, 0, "queued", 1, transcript, default))).Code);
+        Assert.Empty(requests);
+        await store.CancelAsync(id, pending.Id, "owner");
+        Assert.Equal("scratch_binding_not_terminal", (await Assert.ThrowsAsync<ControllerRemoteSessionException>(() =>
+            controller.FinalizeScratchAsync(owner, id, 0, "parked", 1, transcript, default))).Code);
+        Assert.Null(await store.ReadScratchRetirementAsync(id, default));
+
+        workerParked = false;
+        await Assert.ThrowsAsync<HttpRequestException>(() => controller.FinalizeScratchAsync(owner, id, 0, "final", 1, transcript, default));
+        store = new SessionInputQueueStore(fixture.Config, fixture.Attachments);
+        controller = Open(store);
+        Assert.Equal("scratch_finalization_started", (await Assert.ThrowsAsync<ControllerRemoteSessionException>(() =>
+            controller.ResumeAsync(owner, id, "resume", default))).Code);
+        Assert.Equal("scratch_finalization_started", (await Assert.ThrowsAsync<SessionInputQueueStoreException>(() =>
+            store.EnqueueAsync(fixture.Submission("later") with { SessionId = id }))).Code);
+        Assert.Equal("scratch_finalization_conflict", (await Assert.ThrowsAsync<ControllerRemoteSessionException>(() =>
+            controller.FinalizeScratchAsync(owner, id, 0, "different", 1, transcript, default))).Code);
+        await controller.RetryScratchRetirementAsync(id, default);
+        Assert.Equal(2, requests.Count);
+
+        clock.Now = clock.Now.AddMinutes(5);
+        Assert.Equal([id], await store.ReadDueScratchRetirementsAsync(clock.Now, default));
+        await controller.RetryScratchRetirementAsync(id, default);
+        Assert.Equal(requests[1], requests[2]);
+        var confirmed = await controller.FinalizeScratchAsync(owner, id, 0, "final", 1, transcript, default);
+        Assert.True(confirmed.Confirmed);
+        Assert.False(confirmed.Expired);
+        clock.Now = clock.Now.AddMinutes(59);
+        Assert.Empty(await store.ReadDueScratchRetirementsAsync(clock.Now, default));
+        await controller.RetryScratchRetirementAsync(id, default);
+        Assert.Equal(3, requests.Count);
+
+        clock.Now = clock.Now.AddMinutes(1);
+        complete = true;
+        await controller.RetryScratchRetirementAsync(id, default);
+        var retired = await controller.FinalizeScratchAsync(owner, id, 0, "final", 1, transcript, default);
+        Assert.True(retired.Expired);
+        Assert.Null(retired.RetryAt);
+        Assert.Equal(requests[1], requests[3]);
+        Assert.Empty(await store.ReadDueScratchRetirementsAsync(clock.Now.AddDays(1), default));
+        Assert.True((await controller.PollTranscriptAsync(owner, id, transcript, default)).CaughtUp);
+        Assert.Equal("ordinary completed reply", Assert.Single(redLeaf.Data).GetProperty("content").GetString());
+
+        Task<(HttpStatusCode Status, byte[] Body)> Reply<T>(HttpStatusCode status, T data)
+            => Task.FromResult((status, JsonSerializer.SerializeToUtf8Bytes(data, json)));
+    }
+
+    private sealed class ScratchRetirementClock : TimeProvider
+    {
+        internal DateTimeOffset Now { get; set; } = DateTimeOffset.UnixEpoch.AddDays(20);
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    [Fact]
     public async Task MirroredToolUseIsStoredBeforeItsFastSynchronousResult()
     {
         await using var redLeaf = await FakeRedLeaf.Start();

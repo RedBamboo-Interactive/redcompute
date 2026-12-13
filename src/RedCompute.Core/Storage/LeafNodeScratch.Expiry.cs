@@ -33,6 +33,15 @@ public sealed partial class LeafNodeScratch
     public bool IsRetired(string nodeId, string runtimeId, string logicalId, long generation)
         => ReadRetirement(Location(nodeId, runtimeId, logicalId, generation).Receipt) is not null;
 
+    /// <summary>Checks that an explicit finalization can associate this process with a tracked allocation.</summary>
+    public bool CanRecordRetirement(string nodeId, string runtimeId, string logicalId, long generation)
+    {
+        var (key, receipt) = Location(nodeId, runtimeId, logicalId, generation);
+        if (!Directory.Exists(Receipts)) return false;
+        using var allocationLock = LockAllocation(receipt);
+        return ReadRetirement(receipt) is not null || ReadRetirementCandidate(receipt, key) is not null;
+    }
+
     /// <summary>Records the exact allocation closed by an authenticated terminal binding decision.</summary>
     public bool RecordRetirement(string nodeId, string runtimeId, string logicalId, long generation, DateTimeOffset expiresAt)
     {
@@ -40,19 +49,24 @@ public sealed partial class LeafNodeScratch
         if (!Directory.Exists(Receipts)) return false;
         using var allocationLock = LockAllocation(receipt);
         if (ReadRetirement(receipt) is not null) return true;
-        if (ReadAllocation(receipt) is not { } directory) return false;
+        if (ReadRetirementCandidate(receipt, key) is not { } candidate) return false;
+
+        DurableFile.WriteAllText(receipt + ".terminal", JsonSerializer.Serialize(new Retirement(candidate.Directory, expiresAt, candidate.Identity), Json),
+            UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        return true;
+    }
+
+    private static (string Directory, string Identity)? ReadRetirementCandidate(string receipt, string key)
+    {
+        if (ReadAllocation(receipt) is not { } directory) return null;
         CheckDirectoryTree(directory);
         var lease = ProcessLeasePath(directory, key);
         var leaseDirectory = Path.GetDirectoryName(lease)!;
-        if (!Directory.Exists(leaseDirectory)) return false;
+        if (!Directory.Exists(leaseDirectory)) return null;
         CheckDirectoryTree(leaseDirectory);
-        if (!RegularFile(lease) || !RegularFile(lease + ".tracked")) return false;
+        if (!RegularFile(lease) || !RegularFile(lease + ".tracked")) return null;
         var identity = ReadText(lease + ".tracked");
-        if (!Guid.TryParseExact(identity, "N", out _) || !MatchesIdentity(directory, identity)) return false;
-
-        DurableFile.WriteAllText(receipt + ".terminal", JsonSerializer.Serialize(new Retirement(directory, expiresAt, identity), Json),
-            UnixFileMode.UserRead | UnixFileMode.UserWrite);
-        return true;
+        return Guid.TryParseExact(identity, "N", out _) && MatchesIdentity(directory, identity) ? (directory, identity) : null;
     }
 
     /// <summary>Reclaims one due terminal allocation under its exclusive provider writer lease.</summary>

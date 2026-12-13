@@ -205,6 +205,37 @@ public static partial class UnifiedSessionEndpoints
             catch (Exception ex) when (!ct.IsCancellationRequested && IsExpected(ex)) { return Failure(ex); }
         }
 
+        internal sealed record FinalizeScratchRequest(long? ExpectedGeneration, int? RetentionHours);
+
+        internal async Task<IResult> FinalizeScratchAsync(HttpContext ctx, string id)
+        {
+            if (!ComputeResourceAccess.IsPersonPresent(ctx))
+                return Error(403, "person_required", "The session owner must finalize scratch in person.");
+            var ct = ctx.RequestAborted;
+            try
+            {
+                var request = await ctx.Request.ReadFromJsonAsync<FinalizeScratchRequest>(ct);
+                var key = RequestKey(ctx);
+                if (request?.ExpectedGeneration is not >= 0 || request.RetentionHours is not (>= 1 and <= 2160)
+                    || !ControllerRemoteSessions.Identifier(key))
+                    return Error(422, "invalid_scratch_retirement",
+                        "Supply the current binding generation, retention hours and a stable X-Idempotency-Key.");
+                if (await ReadOwnedAsync(ctx, id) is null)
+                    throw new ControllerRemoteSessionException(404, "session_not_found");
+                var state = await queue.FinalizeRemoteScratchAsync(ctx.User, id, request.ExpectedGeneration.Value,
+                    key!, request.RetentionHours.Value, ct);
+                return Results.Json(new
+                {
+                    generation = state.Request.Scope.Generation, state.Confirmed, state.Expired, retryAt = state.RetryAt,
+                }, statusCode: state.Expired ? 200 : 202);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested && IsExpected(ex)) { return Failure(ex); }
+            catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+            {
+                return Error(503, "remote_session_unavailable", "Retry the exact scratch finalization request.");
+            }
+        }
+
         internal async Task<IResult> MessageAsync(HttpContext ctx, string id)
         {
             var ct = ctx.RequestAborted;
