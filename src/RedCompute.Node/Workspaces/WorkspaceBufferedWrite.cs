@@ -13,6 +13,13 @@ internal sealed class WorkspaceBufferedWrite(
     internal byte[] Content { get; private set; } = initialContent;
     internal Guid OperationId => _operation.OperationId!.Value;
     internal uint Revision => _operation.BaseRevision!.Value;
+    internal string TargetPath => _operation.Path;
+
+    internal void DiscardUnsent()
+    {
+        if (_dirty && _failure is null)
+            committer.DiscardUnsent(_operation, Content);
+    }
 
     internal bool Replace(byte[] content)
     {
@@ -43,7 +50,13 @@ internal sealed class WorkspaceBufferedWrite(
         }
 
         _dirty = false;
-        _operation = _operation with { OperationId = Guid.NewGuid(), BaseRevision = result.Revision };
+        _operation = _operation with
+        {
+            Operation = WorkspaceProjectionOperation.Commit,
+            OperationId = Guid.NewGuid(),
+            BaseRevision = result.Revision,
+            ParentId = null,
+        };
         return result;
     }
 }

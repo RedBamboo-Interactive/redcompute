@@ -69,7 +69,7 @@ internal sealed class WinFspWorkspaceMount(FileSystemHost host, Guid workspaceId
 }
 
 [SupportedOSPlatform("windows")]
-internal sealed class RemoteWorkspaceFileSystem(
+internal sealed partial class RemoteWorkspaceFileSystem(
     WorkspaceMountBinding binding,
     Guid workspaceId,
     Func<WorkspaceProjectionRequest, CancellationToken, Task<WorkspaceProjectionReply>> request,
@@ -80,6 +80,7 @@ internal sealed class RemoteWorkspaceFileSystem(
     private const uint DirectoryAttribute = 0x10;
     private const uint ReadOnlyAttribute = 0x01;
     private const uint DeleteAccess = 0x10000;
+    private const uint ReadDataAccess = 0x01;
     private const uint WriteDataAccess = 0x04 | 0x02;
     private const uint WritableAccess = DeleteAccess | 0x100 | 0x10 | WriteDataAccess;
     private const int AllocationUnit = 4096;
@@ -127,16 +128,46 @@ internal sealed class RemoteWorkspaceFileSystem(
         fileDesc = null!;
         fileInfo = default;
         normalizedName = fileName;
+        var path = Relative(fileName);
+        if (_temporaryFiles.TryGetValue(path, out var transient))
+        {
+            lock (transient)
+            {
+                if (!transient.Temporary) return STATUS_OBJECT_NAME_NOT_FOUND;
+                fileNode = transient;
+                fileInfo = OpenInfo(transient);
+                return STATUS_SUCCESS;
+            }
+        }
+
         var (status, entry) = Stat(fileName);
         if (entry is null) return status;
-        var path = Relative(fileName);
         var open = new OpenFile(path, entry);
-        if ((grantedAccess & WritableAccess) != 0)
+        if (entry.Directory)
         {
-            if (committer is null || !CanWrite(entry) || (grantedAccess & DeleteAccess) != 0
-                || (grantedAccess & WriteDataAccess) == 0)
+            // Win32 opens the destination's parent with FILE_ADD_FILE before a rename.
+            // Create and Rename authoritatively validate that the destination can be changed.
+            const uint addFile = 0x02;
+            var writeAccess = grantedAccess & WritableAccess;
+            if ((createOptions & FILE_DELETE_ON_CLOSE) != 0 || writeAccess != 0
+                && (writeAccess != addFile || committer is null || entry.PageId is null))
                 return STATUS_ACCESS_DENIED;
+            fileNode = open;
+            fileInfo = OpenInfo(open);
+            return STATUS_SUCCESS;
+        }
 
+        var writable = CanWrite(entry);
+        var writer = writable && (grantedAccess & (ReadDataAccess | WriteDataAccess)) != 0
+            ? CaptureWriter() : null;
+        // Windows may open the writable destination with DELETE access while preparing a rename.
+        // CanDelete and Rename decide what can actually change the workspace namespace.
+        if ((createOptions & FILE_DELETE_ON_CLOSE) != 0
+            || (grantedAccess & WritableAccess) != 0 && !writable
+            || (grantedAccess & (WritableAccess & ~DeleteAccess)) != 0 && (grantedAccess & WriteDataAccess) == 0)
+            return STATUS_ACCESS_DENIED;
+        if ((grantedAccess & WriteDataAccess) != 0)
+        {
             byte[] initial = [];
             if (entry.Size > 0)
             {
@@ -144,10 +175,12 @@ internal sealed class RemoteWorkspaceFileSystem(
                 if (status != STATUS_SUCCESS) return status;
                 if (initial.LongLength != entry.Size) return STATUS_UNEXPECTED_IO_ERROR;
             }
-            open.Write = new WorkspaceBufferedWrite(committer, new(binding, WorkspaceProjectionOperation.Commit, path,
+            open.Write = new WorkspaceBufferedWrite(committer!, new(binding, WorkspaceProjectionOperation.Commit, path,
                 OperationId: Guid.NewGuid(), PageId: entry.PageId, BaseRevision: entry.Revision, WorkspaceId: workspaceId), initial);
-            open.Writer = CaptureWriter();
+            open.Writer = writer;
         }
+        if (writer is not null)
+            RememberOpen(writer.Value, path, entry);
         fileNode = open;
         fileInfo = OpenInfo(open);
         return STATUS_SUCCESS;
@@ -248,7 +281,8 @@ internal sealed class RemoteWorkspaceFileSystem(
         if (fileNode is not OpenFile open) return STATUS_SUCCESS;
         lock (open)
         {
-            var status = Commit(open);
+            // A named temp remains local even when the editor flushes before replacing the destination.
+            var status = open.Temporary ? STATUS_SUCCESS : Commit(open);
             fileInfo = OpenInfo(open);
             return status;
         }
@@ -257,7 +291,16 @@ internal sealed class RemoteWorkspaceFileSystem(
     public override void Cleanup(object fileNode, object fileDesc, string fileName, uint flags)
     {
         var open = (OpenFile)fileNode;
-        lock (open) _ = Commit(open);
+        lock (open)
+        {
+            if (!open.Temporary)
+                _ = Commit(open);
+            else if ((flags & CleanupDelete) != 0)
+            {
+                _temporaryFiles.TryRemove(open.Path, out _);
+                open.Write?.DiscardUnsent();
+            }
+        }
     }
 
     private int Commit(OpenFile open)
@@ -265,6 +308,12 @@ internal sealed class RemoteWorkspaceFileSystem(
         if (open.Write is not { } write) return STATUS_SUCCESS;
         var result = write.FlushAsync(CancellationToken.None).GetAwaiter().GetResult();
         if (result.Committed) return STATUS_SUCCESS;
+        ReportSaveFailure(open, result);
+        return STATUS_UNEXPECTED_IO_ERROR;
+    }
+
+    private void ReportSaveFailure(OpenFile open, WorkspaceCommitOutcome result)
+    {
         if (open.Writer is { } writer && !open.Reported && result.StatusCode != 507)
         {
             var reason = result.Error switch
@@ -276,13 +325,12 @@ internal sealed class RemoteWorkspaceFileSystem(
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             try
             {
-                open.Reported = publishFailure(new(binding, workspaceId, write.OperationId, open.Path,
+                open.Reported = publishFailure(new(binding, workspaceId, open.Write!.OperationId, open.Write.TargetPath,
                     writer.OpenedAt, reason, writer.Pid, writer.CreatedUtcTicks), deadline.Token)
                     .WaitAsync(deadline.Token).GetAwaiter().GetResult();
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or OperationCanceledException) { }
         }
-        return STATUS_UNEXPECTED_IO_ERROR;
     }
 
     private (int Pid, long CreatedUtcTicks, DateTimeOffset OpenedAt)? CaptureWriter()
@@ -350,7 +398,15 @@ internal sealed class RemoteWorkspaceFileSystem(
 
     private (int Status, WorkspaceProjectionEntry? Entry) Stat(string fileName)
     {
-        var (status, body) = Exchange(new(binding, WorkspaceProjectionOperation.Stat, Relative(fileName)));
+        var path = Relative(fileName);
+        if (_temporaryFiles.TryGetValue(path, out var transient))
+        {
+            lock (transient)
+                if (transient.Temporary)
+                    return (STATUS_SUCCESS, transient.Entry with { Size = transient.Write!.Content.LongLength });
+        }
+
+        var (status, body) = Exchange(new(binding, WorkspaceProjectionOperation.Stat, path));
         if (status != STATUS_SUCCESS) return (status, null);
         var entry = Parse<WorkspaceProjectionEntry>(body);
         return entry is not null && ValidEntry(entry) ? (STATUS_SUCCESS, entry) : (STATUS_UNEXPECTED_IO_ERROR, null);
@@ -403,7 +459,8 @@ internal sealed class RemoteWorkspaceFileSystem(
         var size = (ulong)(writtenSize ?? entry.Size);
         return new VolumeFileInfo
         {
-            FileAttributes = entry.Directory ? DirectoryAttribute : CanWrite(entry) ? 0x80u : ReadOnlyAttribute,
+            FileAttributes = entry.Directory ? DirectoryAttribute
+                : CanWrite(entry) || committer is not null && entry is { Writable: true, Revision: 0 } ? 0x80u : ReadOnlyAttribute,
             FileSize = entry.Directory ? 0 : size,
             AllocationSize = entry.Directory ? 0 : (size + AllocationUnit - 1) / AllocationUnit * AllocationUnit,
             CreationTime = (ulong)entry.Created.ToFileTime(),
@@ -414,9 +471,13 @@ internal sealed class RemoteWorkspaceFileSystem(
         };
     }
 
-    private sealed record OpenFile(string Path, WorkspaceProjectionEntry Entry)
+    private sealed class OpenFile(string path, WorkspaceProjectionEntry entry)
     {
+        internal string Path = path;
+        internal WorkspaceProjectionEntry Entry = entry;
         internal WorkspaceBufferedWrite? Write;
+        internal bool Temporary;
+        internal WorkspaceProjectionEntry? ObservedTarget;
         internal (int Pid, long CreatedUtcTicks, DateTimeOffset OpenedAt)? Writer;
         internal bool Reported;
         internal IReadOnlyList<WorkspaceProjectionEntry>? Listing;

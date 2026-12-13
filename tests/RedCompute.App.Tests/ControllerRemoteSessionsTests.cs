@@ -259,8 +259,10 @@ public sealed class ControllerRemoteSessionsTests : IDisposable
         Assert.Equal(2, calls);
     }
 
-    [Fact]
-    public async Task Workspace_mutation_relays_require_an_active_binding_and_preserve_revision_conflicts_and_receipts()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Workspace_mutation_relays_require_an_active_binding_and_preserve_revision_conflicts_and_receipts(bool create)
     {
         var store = Queue();
         var agent = Guid.NewGuid();
@@ -272,8 +274,12 @@ public sealed class ControllerRemoteSessionsTests : IDisposable
         var content = "fixture é"u8.ToArray();
         var operation = Guid.NewGuid();
         var page = Guid.NewGuid();
-        var commit = new WorkspaceProjectionRequest(new(scope, agent), WorkspaceProjectionOperation.Commit, "memory/Fixture.md",
-            Length: content.Length, OperationId: operation, PageId: page, BaseRevision: 2, WorkspaceId: workspace);
+        var parent = create ? Guid.NewGuid() : (Guid?)null;
+        var revision = create ? 0u : 2u;
+        var commit = new WorkspaceProjectionRequest(new(scope, agent),
+            create ? WorkspaceProjectionOperation.Create : WorkspaceProjectionOperation.Commit, "memory/Fixture.md",
+            Length: content.Length, OperationId: operation, PageId: page, BaseRevision: revision, WorkspaceId: workspace,
+            ParentId: parent);
         var receipt = new WorkspaceProjectionRequest(commit.Binding, WorkspaceProjectionOperation.Receipt,
             OperationId: operation, WorkspaceId: workspace);
         var calls = 0;
@@ -294,7 +300,10 @@ public sealed class ControllerRemoteSessionsTests : IDisposable
                 Assert.Equal(content, root.GetProperty("content").GetBytesFromBase64());
                 Assert.Equal(page, root.GetProperty("pageId").GetGuid());
                 Assert.Equal(commit.Path, root.GetProperty("path").GetString());
-                Assert.Equal(2u, root.GetProperty("baseRevision").GetUInt32());
+                Assert.Equal(revision, root.GetProperty("baseRevision").GetUInt32());
+                var actualParent = root.GetProperty("parentId");
+                if (create) Assert.Equal(parent, actualParent.GetGuid());
+                else Assert.Equal(JsonValueKind.Null, actualParent.ValueKind);
                 if (calls == 1)
                     return new(HttpStatusCode.Conflict) { Content = new StringContent("""{"error":"workspace_revision_conflict"}""") };
             }

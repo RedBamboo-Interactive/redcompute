@@ -17,19 +17,26 @@ internal sealed class WorkspaceCommitter(
     internal void Stage(WorkspaceProjectionRequest request, ReadOnlyMemory<byte> content, bool replaceUnsent)
         => recovery.Stage(Draft(request, content), replaceUnsent);
 
+    internal void DiscardUnsent(WorkspaceProjectionRequest request, ReadOnlyMemory<byte> content)
+    {
+        var draft = Draft(request, content);
+        try { recovery.DiscardUnsent(draft); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+    }
+
     private static WorkspaceWriteDraft Draft(WorkspaceProjectionRequest request, ReadOnlyMemory<byte> content)
     {
         var binding = request.Binding;
         var scope = new WorkspaceRecoveryScope(binding.AgentId, request.WorkspaceId!.Value, binding.Scope.LogicalSessionId,
             binding.Scope.Generation, binding.Scope.OwnerId, binding.Scope.RuntimeId);
         return new(request.OperationId!.Value, scope, request.Path, request.BaseRevision!.Value, content.ToArray(),
-            request.PageId!.Value);
+            request.PageId!.Value, request.ParentId);
     }
 
     internal async Task<WorkspaceCommitOutcome> CommitAsync(WorkspaceProjectionRequest request,
         ReadOnlyMemory<byte> content, CancellationToken ct)
     {
-        if (request.Operation != WorkspaceProjectionOperation.Commit || !request.IsValid(request.Binding.Scope.NodeId)
+        if (!WorkspaceProjectionProtocol.IsSave(request.Operation) || !request.IsValid(request.Binding.Scope.NodeId)
             || request.Length != content.Length)
             throw new ArgumentException("The workspace save attempt is invalid.", nameof(request));
 

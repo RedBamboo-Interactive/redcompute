@@ -9,7 +9,7 @@ namespace RedCompute.Node.Workspaces;
 internal sealed record WorkspaceRecoveryScope(Guid AgentId, Guid WorkspaceId, string SessionId, long Generation, string OwnerId, string RuntimeId);
 
 internal sealed record WorkspaceWriteDraft(Guid OperationId, WorkspaceRecoveryScope Scope, string RelativePath,
-    uint BaseRevision, byte[] Content, Guid PageId);
+    uint BaseRevision, byte[] Content, Guid PageId, Guid? ParentId = null);
 
 /// <summary>Owner-private candidate bytes for one pairing, independent of both scratch and session retention.</summary>
 internal sealed class WorkspaceWriteRecoveryStore
@@ -50,7 +50,8 @@ internal sealed class WorkspaceWriteRecoveryStore
             if (ReadFile(path, draft.OperationId) is { } existing)
             {
                 var sameTarget = existing.Scope == draft.Scope && existing.RelativePath == draft.RelativePath
-                    && existing.BaseRevision == draft.BaseRevision && existing.PageId == draft.PageId;
+                    && existing.BaseRevision == draft.BaseRevision && existing.PageId == draft.PageId
+                    && existing.ParentId == draft.ParentId;
                 if (sameTarget && existing.Content.AsSpan().SequenceEqual(draft.Content))
                     return;
                 if (!replaceUnsent || !sameTarget)
@@ -100,6 +101,22 @@ internal sealed class WorkspaceWriteRecoveryStore
             File.Delete(PathFor(operationId));
             DurableFile.SyncDirectory(_root);
             return true;
+        }
+    }
+
+    /// <summary>Removes a local temporary file only on an explicit delete before it was sent.</summary>
+    internal void DiscardUnsent(WorkspaceWriteDraft draft)
+    {
+        lock (_gate)
+        {
+            if (Read(draft.Scope, draft.OperationId) is not { } candidate
+                || candidate.RelativePath != draft.RelativePath || candidate.PageId != draft.PageId
+                || candidate.BaseRevision != draft.BaseRevision || candidate.ParentId != draft.ParentId
+                || !candidate.Content.AsSpan().SequenceEqual(draft.Content))
+                return;
+
+            File.Delete(PathFor(draft.OperationId));
+            DurableFile.SyncDirectory(_root);
         }
     }
 

@@ -5,16 +5,22 @@ namespace RedCompute.NodeLink.Tests;
 
 public sealed class WorkspaceProjectionLinkTests
 {
-    [Fact]
-    public async Task Encrypted_node_link_exchanges_a_bounded_commit_and_checks_its_binding()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Encrypted_node_link_exchanges_a_bounded_save_and_checks_its_binding(bool create)
     {
         using var keys = new E2eKeys();
         var agent = Guid.NewGuid();
         var scope = new SessionRuntimeScope(LinkPair.NodeId, "runtime", "session", 0, "owner", $"workspace:{agent:D}");
         var content = new byte[WorkspaceProjectionProtocol.ChunkBytes * 3 + 3];
         new Random(11).NextBytes(content);
-        var request = new WorkspaceProjectionRequest(new(scope, agent), WorkspaceProjectionOperation.Commit,
-            "memory/fixture.md", Length: content.Length, OperationId: Guid.NewGuid(), PageId: Guid.NewGuid(), BaseRevision: 2, WorkspaceId: Guid.NewGuid());
+        var request = new WorkspaceProjectionRequest(new(scope, agent),
+            create ? WorkspaceProjectionOperation.Create : WorkspaceProjectionOperation.Commit,
+            "memory/fixture.md", Length: content.Length, OperationId: Guid.NewGuid(), PageId: Guid.NewGuid(),
+            BaseRevision: create ? 0u : 2u, WorkspaceId: Guid.NewGuid(), ParentId: create ? Guid.NewGuid() : null);
+        Assert.False((request with { BaseRevision = create ? 2u : 0u }).IsValid(LinkPair.NodeId));
+        Assert.False((request with { ParentId = create ? null : Guid.NewGuid() }).IsValid(LinkPair.NodeId));
         int calls = 0;
         var host = new WorkspaceHandler((incoming, bytes, _) =>
         {

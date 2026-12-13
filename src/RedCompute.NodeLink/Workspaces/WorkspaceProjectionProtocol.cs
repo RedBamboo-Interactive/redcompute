@@ -22,6 +22,9 @@ public static class WorkspaceProjectionProtocol
                 && part.Length <= 255 && !part.EndsWith('.') && !part.EndsWith(' '));
     }
 
+    public static bool IsSave(WorkspaceProjectionOperation operation)
+        => operation is WorkspaceProjectionOperation.Commit or WorkspaceProjectionOperation.Create;
+
     internal static JsonObject Metadata(WorkspaceProjectionRequest request)
         => new()
         {
@@ -30,7 +33,7 @@ public static class WorkspaceProjectionProtocol
         };
 }
 
-public enum WorkspaceProjectionOperation { Probe, Stat, List, Read, Commit, Receipt }
+public enum WorkspaceProjectionOperation { Probe, Stat, List, Read, Commit, Receipt, Create }
 
 public sealed record WorkspaceMountBinding(SessionRuntimeScope Scope, Guid AgentId)
 {
@@ -45,7 +48,7 @@ public sealed record WorkspaceMountBinding(SessionRuntimeScope Scope, Guid Agent
 }
 
 public sealed record WorkspaceProjectionRequest(WorkspaceMountBinding Binding, WorkspaceProjectionOperation Operation,
-    string Path = "", long Offset = 0, int Length = 0, Guid? OperationId = null, Guid? PageId = null, uint? BaseRevision = null, Guid? WorkspaceId = null)
+    string Path = "", long Offset = 0, int Length = 0, Guid? OperationId = null, Guid? PageId = null, uint? BaseRevision = null, Guid? WorkspaceId = null, Guid? ParentId = null)
 {
     public bool IsValid(string nodeId)
     {
@@ -55,7 +58,7 @@ public sealed record WorkspaceProjectionRequest(WorkspaceMountBinding Binding, W
             || (Operation == WorkspaceProjectionOperation.Probe ? WorkspaceId is not null : WorkspaceId is null || WorkspaceId == Guid.Empty))
             return false;
 
-        var hasMutation = OperationId is not null || PageId is not null || BaseRevision is not null;
+        var hasMutation = OperationId is not null || PageId is not null || BaseRevision is not null || ParentId is not null;
         return Operation switch
         {
             WorkspaceProjectionOperation.Probe => Path == "" && !hasMutation && Offset == 0 && Length == 0,
@@ -63,16 +66,20 @@ public sealed record WorkspaceProjectionRequest(WorkspaceMountBinding Binding, W
             WorkspaceProjectionOperation.List => !hasMutation && Length is > 0 and <= WorkspaceProjectionProtocol.MaxListingEntries,
             WorkspaceProjectionOperation.Read => !hasMutation && Length is > 0 and <= WorkspaceProjectionProtocol.MaxBodyBytes
                 && Offset <= long.MaxValue - Length,
-            WorkspaceProjectionOperation.Commit => OperationId is { } operation && operation != Guid.Empty
-                && PageId is { } page && page != Guid.Empty && BaseRevision is not null && Offset == 0
-                && Length <= WorkspaceProjectionProtocol.MaxBodyBytes,
+            WorkspaceProjectionOperation.Commit or WorkspaceProjectionOperation.Create
+                => OperationId is { } operation && operation != Guid.Empty
+                && PageId is { } page && page != Guid.Empty && Offset == 0
+                && Length <= WorkspaceProjectionProtocol.MaxBodyBytes
+                && (Operation == WorkspaceProjectionOperation.Create
+                    ? ParentId is { } parent && parent != Guid.Empty && BaseRevision == 0
+                    : ParentId is null && BaseRevision is > 0),
             WorkspaceProjectionOperation.Receipt => Path == "" && OperationId is { } operation && operation != Guid.Empty
-                && PageId is null && BaseRevision is null && Offset == 0 && Length == 0,
+                && PageId is null && BaseRevision is null && ParentId is null && Offset == 0 && Length == 0,
             _ => false,
         };
     }
 
-    internal int RequestBytes => Operation == WorkspaceProjectionOperation.Commit ? Length : 0;
+    internal int RequestBytes => WorkspaceProjectionProtocol.IsSave(Operation) ? Length : 0;
 }
 
 public sealed record WorkspaceProjectionStatus(int StatusCode, string? Error = null, uint? Revision = null,

@@ -31,8 +31,9 @@ internal sealed class KernelWorkspaceProjectionClient(SessionInputQueueStore que
     {
         if (!request.IsValid(authenticatedNodeId))
             return WorkspaceProjectionReply.Error(422, "workspace_request_invalid");
-        var mutation = request.Operation is WorkspaceProjectionOperation.Commit or WorkspaceProjectionOperation.Receipt;
-        if (bytes.Length != (request.Operation == WorkspaceProjectionOperation.Commit ? request.Length : 0))
+        var save = WorkspaceProjectionProtocol.IsSave(request.Operation);
+        var mutation = save || request.Operation == WorkspaceProjectionOperation.Receipt;
+        if (bytes.Length != (save ? request.Length : 0))
             return WorkspaceProjectionReply.Error(422, "workspace_request_invalid");
 
         // Generation zero can prepare its mount before start. Save authority begins with the active binding.
@@ -46,13 +47,14 @@ internal sealed class KernelWorkspaceProjectionClient(SessionInputQueueStore que
         using var message = request.Operation switch
         {
             WorkspaceProjectionOperation.Probe => Post("probe", scope),
-            WorkspaceProjectionOperation.Commit => Post("commit", new
+            WorkspaceProjectionOperation.Commit or WorkspaceProjectionOperation.Create => Post("commit", new
             {
                 Scope = scope,
                 request.WorkspaceId,
                 request.OperationId,
                 request.PageId,
                 request.BaseRevision,
+                request.ParentId,
                 request.Path,
                 Content = bytes.ToArray(),
             }),
