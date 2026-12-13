@@ -213,14 +213,15 @@ public static partial class UnifiedSessionEndpoints
                 var info = await ReadOwnedAsync(ctx, id) ?? throw new ControllerRemoteSessionException(404, "session_not_found");
                 var provenance = await AuthorizedProvenanceAsync(ctx, "/ai-session/sessions/{id}/message");
                 var body = await ctx.Request.ReadFromJsonAsync<JsonElement>(ct);
-                var text = ReadTextInput(body);
+                var input = ReadTextInput(body, provenance.Origin.App.Id);
                 var key = RequestKey(ctx);
                 var uid = body.TryGetProperty("messageUid", out var value) && value.ValueKind == JsonValueKind.String
                     ? value.GetString()! : key is null ? Guid.NewGuid().ToString("N")
                     : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key))).ToLowerInvariant();
                 if (!ControllerRemoteSessions.Identifier(uid) || key is not null && !ControllerRemoteSessions.Identifier(key))
                     throw new ControllerRemoteSessionException(422, "invalid_remote_request_key");
-                var submission = new SessionInputQueueSubmission(id, info.UserId!, [new("text", text)], text, null,
+                var submission = new SessionInputQueueSubmission(id, info.UserId!, [new("text", input.Text)],
+                    input.DisplayContent, input.MetadataJson,
                     provenance, SessionInputDeliveryPolicy.AfterCurrent, uid, [], key ?? uid);
                 var admitted = await queue.AdmitAsync(submission, ct, waitForDelivery: false);
                 return Results.Json(new
@@ -258,11 +259,15 @@ public static partial class UnifiedSessionEndpoints
 
         private static string? RequestKey(HttpContext ctx) => ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault();
 
-        private static string ReadTextInput(JsonElement body)
+        internal sealed record RemoteTextInput(string Text, string DisplayContent, string? MetadataJson);
+
+        internal static RemoteTextInput ReadTextInput(JsonElement body, string signedAppId)
         {
             if (body.ValueKind != JsonValueKind.Object) throw new JsonException();
-            var allowed = new[] { "content", "input", "messageUid", "delivery", "waitForDelivery", "displayContent" };
+            var allowed = new[] { "content", "input", "messageUid", "delivery", "waitForDelivery", "displayContent", "images", "metadata" };
             if (body.EnumerateObject().Any(p => !allowed.Contains(p.Name, StringComparer.Ordinal))
+                || body.TryGetProperty("images", out var images) && images.ValueKind != JsonValueKind.Null
+                    && (images.ValueKind != JsonValueKind.Array || images.GetArrayLength() != 0)
                 || body.TryGetProperty("delivery", out var delivery) && delivery.ValueKind != JsonValueKind.Null
                    && (delivery.ValueKind != JsonValueKind.String || delivery.GetString() != "after-current"))
                 throw new ControllerRemoteSessionException(422, "remote_input_not_supported");
@@ -282,11 +287,36 @@ public static partial class UnifiedSessionEndpoints
                     ? content.GetString() : null;
             }
 
-            if (string.IsNullOrWhiteSpace(text) || Encoding.UTF8.GetByteCount(text) > 100_000
-                || body.TryGetProperty("displayContent", out var display)
-                   && display.ValueKind != JsonValueKind.Null && (display.ValueKind != JsonValueKind.String || display.GetString() != text))
+            if (string.IsNullOrWhiteSpace(text) || Encoding.UTF8.GetByteCount(text) > 100_000)
                 throw new ControllerRemoteSessionException(422, "invalid_remote_input");
-            return text;
+
+            var displayContent = text;
+            if (body.TryGetProperty("displayContent", out var display) && display.ValueKind != JsonValueKind.Null)
+            {
+                if (display.ValueKind != JsonValueKind.String || display.GetString() is not { } displayText
+                    || Encoding.UTF8.GetByteCount(displayText) > 100_000 || signedAppId != "nova" && displayText != text)
+                    throw new ControllerRemoteSessionException(422, "invalid_remote_input");
+                displayContent = displayText;
+            }
+
+            string? metadataJson = null;
+            if (body.TryGetProperty("metadata", out var metadata) && metadata.ValueKind != JsonValueKind.Null)
+            {
+                metadataJson = metadata.GetRawText();
+                if (signedAppId != "nova" || metadataJson.Length > 2048 || metadata.ValueKind != JsonValueKind.Object
+                    || !metadata.TryGetProperty("app", out var app) || app.ValueKind != JsonValueKind.String || app.GetString() != signedAppId
+                    || !metadata.TryGetProperty("discussionId", out var discussionId) || discussionId.ValueKind != JsonValueKind.String
+                    || !ControllerRemoteSessions.Identifier(discussionId.GetString())
+                    || metadata.EnumerateObject().Any(property => property.Name switch
+                    {
+                        "app" or "discussionId" => false,
+                        "internalMessage" or "dedicatedTurn" => property.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False),
+                        "kind" => property.Value.ValueKind != JsonValueKind.String || property.Value.GetString() != "reaction-note",
+                        _ => true,
+                    }))
+                    throw new ControllerRemoteSessionException(422, "remote_input_not_supported");
+            }
+            return new(text, displayContent, metadataJson);
         }
 
         private static bool IsExpected(Exception ex) => ex is ControllerRemoteSessionException

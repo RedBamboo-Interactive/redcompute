@@ -161,7 +161,7 @@ internal sealed partial class ControllerRemoteSessions(SessionInputQueueStore qu
                 throw new ControllerRemoteSessionException(502, "remote_input_receipt_mismatch");
         }
 
-        var replay = await PollTranscriptAsync(caller, scope.LogicalSessionId, transcript, ct);
+        var replay = await PollTranscriptAsync(caller, scope.LogicalSessionId, transcript, ct, item);
         if (status.State == "delivered" && status.Turn is { } turn && replay.CaughtUp
             && await queue.CompleteControllerRemoteInputAsync(item, turn, CancellationToken.None))
             return new(item.Id, "delivered", replay.Changed);
@@ -175,7 +175,7 @@ internal sealed partial class ControllerRemoteSessions(SessionInputQueueStore qu
     }
 
     internal async Task<RemoteReplayProgress> PollTranscriptAsync(ClaimsPrincipal caller, string logicalId,
-        SessionTranscriptPipeline transcript, CancellationToken ct)
+        SessionTranscriptPipeline transcript, CancellationToken ct, SessionInputQueueItem? activeInput = null)
     {
         var (snapshot, session) = await ReadOwnedAsync(caller, logicalId, ct);
         var scope = session.Scope;
@@ -189,7 +189,7 @@ internal sealed partial class ControllerRemoteSessions(SessionInputQueueStore qu
             HttpStatusCode.OK, ct);
 
         var through = transcript.ImportRemoteReplay(storageProvider, logicalId, session.Placement.ProviderId,
-            thread.RuntimeSessionId, binding, page);
+            thread.RuntimeSessionId, binding, page, activeInput);
         if (through > page.AcknowledgedThrough)
         {
             var ack = await ApplyAsync<ReplayAcknowledgement>(caller, scope, SessionRuntimeOperation.AcknowledgeEvents,

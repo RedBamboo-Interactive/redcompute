@@ -17,7 +17,7 @@ public sealed partial class SessionTranscriptPipeline
 
     /// <summary>Returns an ACK position only after the canonical RedLeaf append and local receipt both commit.</summary>
     internal long ImportRemoteReplay(string storageProvider, string logicalId, string originProvider, string runtimeSessionId,
-        RemoteTranscriptBinding binding, RemoteSessionEventPage page)
+        RemoteTranscriptBinding binding, RemoteSessionEventPage page, SessionInputQueueItem? activeInput = null)
     {
         if (_sequences is not TranscriptSequenceStore sequences)
             throw new InvalidOperationException("Remote replay requires durable transcript sequences");
@@ -56,7 +56,10 @@ public sealed partial class SessionTranscriptPipeline
                     SessionId = logicalId,
                     Role = row.Role,
                     EventType = row.EventType,
-                    Content = row.Content,
+                    // The node receives provider input. The controller owns the user's original display copy.
+                    Content = row.Role == "user" && row.EventType == "text" && activeInput is not null && activeInput.SessionId == logicalId
+                        && row.MessageUid == activeInput.MessageUid
+                        && item.Event.InputUid == activeInput.MessageUid ? activeInput.DisplayContent : row.Content,
                     ToolName = row.ToolName,
                     ToolInput = row.ToolInput,
                     ToolResult = row.ToolResult,

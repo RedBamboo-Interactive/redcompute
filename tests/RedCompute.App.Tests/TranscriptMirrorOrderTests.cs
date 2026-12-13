@@ -194,10 +194,11 @@ public sealed class TranscriptMirrorOrderTests
         var preview = new RemoteSessionPlacementPreview("node-one", "runtime", "workspace", "revision", "codex", "probe", "ask", "ask");
         var native = new RemoteSessionLifecycleThread("native-session", "native-thread", "probe", "revision");
         var receipt = new RemoteInputReceipt("q_first_remote", "first", "first");
+        const string providerPrompt = "Enriched Nova context followed by first";
         var record = new UnifiedMessageRecord
         {
             Id = 1, SessionId = native.RuntimeSessionId, Role = "user", EventType = "text",
-            Content = "first", MessageUid = "first", Timestamp = DateTimeOffset.UnixEpoch,
+            Content = providerPrompt, MessageUid = "first", Timestamp = DateTimeOffset.UnixEpoch,
         };
         var wire = new SequencedRemoteSessionEvent(1, new("native:1", "first", "first",
             JsonSerializer.SerializeToUtf8Bytes(record, json)));
@@ -224,6 +225,7 @@ public sealed class TranscriptMirrorOrderTests
                         receipt, turn, payloadDigest = digest });
                 case SessionRuntimeOperation.SendInput:
                     Assert.Equal("first", key);
+                    Assert.Equal(providerPrompt, JsonSerializer.Deserialize<RemoteSessionLifecycleRequest>(bytes, json)!.Text);
                     submits++;
                     destinationAccepted = true;
                     digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
@@ -243,7 +245,10 @@ public sealed class TranscriptMirrorOrderTests
         var controller = Open(store);
         var started = await controller.StartAsync(caller, "start", placement, default);
         var logical = started.Scope.LogicalSessionId;
-        var first = (await store.EnqueueAsync(fixture.Submission("first") with { SessionId = logical })).Item;
+        var first = (await store.EnqueueAsync(fixture.Submission("first") with
+        {
+            SessionId = logical, Input = [new("text", providerPrompt)], DisplayContent = "first",
+        })).Item;
         var second = (await store.EnqueueAsync(fixture.Submission("second") with { SessionId = logical })).Item;
         var transcript = redLeaf.Pipeline(sequences: new TranscriptSequenceStore(fixture.Attachments.DatabasePath));
         await Assert.ThrowsAsync<HttpRequestException>(() => controller.AdvanceInputAsync(caller, started, first.Id, transcript, default));
@@ -271,7 +276,7 @@ public sealed class TranscriptMirrorOrderTests
         await worker.ProcessSessionAsync(logical, default);
         Assert.Equal("delivery_outcome_unknown", (await store.GetAsync(logical, first.Id, "owner"))!.ErrorCode);
         Assert.Equal(1, acknowledged);
-        Assert.Single(redLeaf.Data);
+        Assert.Equal("first", Assert.Single(redLeaf.Data).GetProperty("content").GetString());
         Assert.Equal(1, submits);
         Assert.Equal(SessionInputQueueState.Pending, (await store.GetAsync(logical, second.Id, "owner"))!.State);
 

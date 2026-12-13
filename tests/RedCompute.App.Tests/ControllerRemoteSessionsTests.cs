@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http;
 using System.Security.Claims;
 using System.Text.Json;
+using RedCompute.App.Api.Endpoints;
 using RedCompute.App.Services;
 using RedCompute.App.Services.Nodes;
 using RedCompute.Core.Configuration;
@@ -19,6 +20,33 @@ public sealed class ControllerRemoteSessionsTests : IDisposable
     private static readonly RemoteSessionPlacementPreview Preview = new("node", "sessions", "fixture", "revision",
         "probe", "probe-local", "ask", "ask");
     private static readonly RemoteSessionLifecycleThread Thread = new("runtime-session", "native-thread", "probe-local", "revision");
+
+    [Fact]
+    public void Remote_Nova_text_keeps_the_display_copy_separate_from_provider_context()
+    {
+        using var body = JsonDocument.Parse("""
+            {"content":"Nova context followed by user text","displayContent":"user text","images":null,
+             "metadata":{"app":"nova","discussionId":"0fdce5aa","internalMessage":false}}
+            """);
+        var input = UnifiedSessionEndpoints.RemoteSessions.ReadTextInput(body.RootElement, "nova");
+        Assert.Equal("Nova context followed by user text", input.Text);
+        Assert.Equal("user text", input.DisplayContent);
+        Assert.Equal(body.RootElement.GetProperty("metadata").GetRawText(), input.MetadataJson);
+        Assert.Throws<ControllerRemoteSessionException>(() =>
+            UnifiedSessionEndpoints.RemoteSessions.ReadTextInput(body.RootElement, "codered"));
+    }
+
+    [Theory]
+    [InlineData("{\"content\":\"prompt\",\"images\":[\"image\"]}")]
+    [InlineData("{\"content\":\"prompt\",\"delivery\":\"interrupt-current\"}")]
+    [InlineData("{\"content\":\"prompt\",\"metadata\":{\"app\":\"nova\",\"discussionId\":\"test\",\"expectedSteerMessageUid\":\"turn\"}}")]
+    public void Remote_Nova_text_still_rejects_attachments_and_control_options(string json)
+    {
+        using var body = JsonDocument.Parse(json);
+        var error = Assert.Throws<ControllerRemoteSessionException>(() =>
+            UnifiedSessionEndpoints.RemoteSessions.ReadTextInput(body.RootElement, "nova"));
+        Assert.Equal("remote_input_not_supported", error.Code);
+    }
 
     [Fact]
     public async Task A_lost_start_can_only_replay_the_same_destination_and_resumes_the_same_native_thread()
