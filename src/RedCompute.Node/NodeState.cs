@@ -14,9 +14,13 @@ public sealed record NodeState
 {
     public NodePairing? Pairing { get; init; }
     public NodeEnding? Ended { get; init; }
+    [JsonInclude]
+    internal PendingMoveAdoption? PendingAdoption { get; init; }
 
     public static NodeState Empty { get; } = new();
 }
+
+internal sealed record PendingMoveAdoption(string ReceiverOrigin, string KeyRef, string? ChallengeSha256 = null);
 
 public sealed record NodePairing
 {

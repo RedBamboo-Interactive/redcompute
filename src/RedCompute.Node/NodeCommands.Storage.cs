@@ -20,6 +20,9 @@ public sealed partial class NodeCommands
         if (args.Length < 1) throw new NodeCommandException("usage", Usage, NodeExitCodes.Usage);
         var sub = args[0];
         var options = ParseOptions(args.Skip(1).ToArray());
+        if (sub == "adoption-key") return PrepareAdoptionIdentity(options);
+        if (sub == "prepare-adoption") return await PrepareAdoptionCustodyAsync(options, ct);
+
         var pairing = env.StateStore.Load().Pairing
                       ?? throw new NodeCommandException("not_paired", "This node is not paired: the store belongs to a pairing.", NodeExitCodes.Refused);
         var store = new AssetStore(env.Paths, env.Time);

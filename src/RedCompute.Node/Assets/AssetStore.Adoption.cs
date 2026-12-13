@@ -6,6 +6,7 @@ using RedCompute.NodeLink.Assets;
 namespace RedCompute.Node.Assets;
 
 internal sealed record AssetAdoptionMember(string AssetId, long Generation, long Size, string Sha256);
+internal sealed record FencedAssetAdoptionInventory(int Version, List<AssetAdoptionMember> Assets);
 internal sealed record AssetAdoptionManifest(int Version, string NodeId, string LeafInstallId, List<AssetAdoptionMember> Assets);
 
 public sealed partial class AssetStore
@@ -31,8 +32,33 @@ public sealed partial class AssetStore
     /// Locally authorized enrollment of existing bytes. The asset payload stays at its original path. Only metadata and block hashes
     /// are written into the pairing's private store. A failed scan does not expose the folder through the pairing.
     /// </summary>
-    internal async Task<AssetStoreState> AdoptAsync(string nodeId, string installId, string folder, string manifestFile,
+    internal Task<AssetStoreState> AdoptAsync(string nodeId, string installId, string folder, string manifestFile,
         string manifestSha256, long? quota, CancellationToken ct)
+        => AdoptAsync(nodeId, folder, manifestFile, manifestSha256, quota, enable: true, async (input, token) =>
+        {
+            var manifest = await JsonSerializer.DeserializeAsync<AssetAdoptionManifest>(input, Json, token);
+            if (manifest is not { Version: 1, Assets.Count: > 0 } || manifest.NodeId != nodeId || manifest.LeafInstallId != installId)
+                throw new InvalidDataException("The adoption inventory names a different pairing or protocol version.");
+            return manifest.Assets;
+        }, ct);
+
+    internal Task<AssetStoreState> PrepareAdoptionAsync(string nodeId, string folder, string manifestFile,
+        MoveAdoptionCatalogue catalogue, long? quota, CancellationToken ct)
+        => AdoptAsync(nodeId, folder, manifestFile, catalogue.Sha256, quota, enable: false, async (input, token) =>
+        {
+            if (input.Length != catalogue.CatalogueBytes)
+                throw new InvalidDataException("The adoption catalogue has a different byte length.");
+            var inventory = await JsonSerializer.DeserializeAsync<FencedAssetAdoptionInventory>(input, Json, token);
+            if (inventory is not { Version: 1, Assets.Count: > 0 } || inventory.Assets.Count != catalogue.AssetCount
+                || inventory.Assets.Any(member => member is null || member.Size is < 0 or > (4L << 30))
+                || inventory.Assets.Sum(member => member.Size) != catalogue.AssetBytes)
+                throw new InvalidDataException("The adoption catalogue has different file or byte totals.");
+            return inventory.Assets;
+        }, ct);
+
+    private async Task<AssetStoreState> AdoptAsync(string nodeId, string folder, string manifestFile,
+        string manifestSha256, long? quota, bool enable, Func<FileStream, CancellationToken, Task<List<AssetAdoptionMember>>> read,
+        CancellationToken ct)
     {
         if (!AssetIds.IsSha256(manifestSha256) || quota is <= 0)
             throw new InvalidDataException("Adoption needs the signed inventory SHA-256 and a positive quota.");
@@ -51,21 +77,19 @@ public sealed partial class AssetStore
         if (!CryptographicOperations.FixedTimeEquals(actual, Convert.FromHexString(manifestSha256)))
             throw new InvalidDataException("The adoption inventory SHA-256 does not match the move manifest.");
         input.Position = 0;
-        var manifest = await JsonSerializer.DeserializeAsync<AssetAdoptionManifest>(input, Json, ct);
-        if (manifest is not { Version: 1, Assets.Count: > 0 } || manifest.NodeId != nodeId || manifest.LeafInstallId != installId)
-            throw new InvalidDataException("The adoption inventory names a different pairing or protocol version.");
-
-        var enrolled = new Dictionary<string, AssetAdoptionMember>(manifest.Assets.Count, StringComparer.OrdinalIgnoreCase);
-        foreach (var member in manifest.Assets)
-            if (!AssetIds.IsAssetId(member.AssetId) || !AssetIds.IsSha256(member.Sha256)
+        var members = await read(input, ct);
+        var enrolled = new Dictionary<string, AssetAdoptionMember>(members.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var member in members)
+            if (member is null || !AssetIds.IsAssetId(member.AssetId) || !AssetIds.IsSha256(member.Sha256)
                 || member.Generation <= 0 || member.Size < 0 || !enrolled.TryAdd(member.AssetId, member))
                 throw new InvalidDataException("The adoption inventory includes a malformed, duplicate or case-colliding asset.");
 
         EnsurePrivateRoot(nodeId);
         using var held = Lock(Path.Combine(privateRoot, LockFileName));
         var current = Load(nodeId);
-        if (current.AdoptedFiles == path && current.AdoptionManifestSha256 == manifestSha256) return current;
-        if (current.Enabled || current.Assets.Count != 0 || current.AdoptedFiles is not null)
+        var matches = current.AdoptedFiles == path && current.AdoptionManifestSha256 == manifestSha256;
+        if (matches && enable) return current;
+        if (current.Enabled || !matches && (current.Assets.Count != 0 || current.AdoptedFiles is not null))
             throw new InvalidDataException("Adoption requires an unused, disabled store for this pairing.");
 
         using var original = ConfinedFolder.Open(trustedBase, below);
@@ -99,7 +123,7 @@ public sealed partial class AssetStore
             throw new InvalidDataException("The quota is smaller than the existing enrolled asset set.");
         var adopted = current with
         {
-            Version = AdoptedStateVersion, Enabled = true, QuotaBytes = allowed, ChangedAt = _time.GetUtcNow(), Assets = entries,
+            Version = AdoptedStateVersion, Enabled = enable, QuotaBytes = allowed, ChangedAt = _time.GetUtcNow(), Assets = entries,
             AdoptedFiles = path, AdoptionManifestSha256 = manifestSha256,
         };
         Save(adopted);

@@ -52,6 +52,32 @@ public sealed class AssetStoreAdoptionTests : IDisposable
         Assert.Equal(changed, File.ReadAllBytes(Path.Combine(originals, "fixture.bin")));
     }
 
+    [Fact]
+    public async Task Preparing_fenced_adoption_keeps_the_store_disabled_and_rechecks_originals_on_retry()
+    {
+        var store = new AssetStore(Paths());
+        var originals = _root.CreateSubdirectory("existing-assets").FullName;
+        byte[] sample = [1, 3, 6, 10];
+        var original = Path.Combine(originals, "fixture.bin");
+        File.WriteAllBytes(original, sample);
+        var inventory = new FencedAssetAdoptionInventory(1,
+            [new("fixture.bin", 2, sample.Length, Convert.ToHexStringLower(SHA256.HashData(sample)))]);
+        var metadata = JsonSerializer.SerializeToUtf8Bytes(inventory, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        var path = Path.Combine(_root.FullName, "inventory.json");
+        File.WriteAllBytes(path, metadata);
+        var pointer = new MoveAdoptionCatalogue(new string('a', 64),
+            Convert.ToHexStringLower(SHA256.HashData(metadata)), metadata.Length, 1, sample.Length);
+
+        var prepared = await store.PrepareAdoptionAsync(NodeId, originals, path, pointer, null, default);
+        Assert.False(prepared.Enabled);
+        Assert.Equal(originals, prepared.AdoptedFiles);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(store.Root(NodeId), AssetStore.FilesFolderName)));
+        File.WriteAllBytes(original, [1, 3, 6, 11]);
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            store.PrepareAdoptionAsync(NodeId, originals, path, pointer, null, default));
+        Assert.False(store.Load(NodeId).Enabled);
+    }
+
     private NodePaths Paths() => NodePaths.Resolve(name => name == NodePaths.HomeVariable ? Path.Combine(_root.FullName, "private") : null,
         _ => _root.FullName, OperatingSystem.IsWindows());
 
