@@ -332,7 +332,7 @@ internal sealed class PipelineConversation : IAsyncDisposable
         budget.CancelAfter(_timeoutMs);
         try
         {
-            var result = await _calls.ComposeVoiceDeliveryAsync(_authorization, system, messages, budget.Token)
+            var result = await _calls.ClassifyVoiceWorkAsync(_authorization, system, messages, budget.Token)
                 .WaitAsync(budget.Token).ConfigureAwait(false);
             if (result is null) _trace?.Invoke("work_intent_unavailable");
             return ParseWorkChoice(result?.Speech, utterances.Count, activeTask is not null);

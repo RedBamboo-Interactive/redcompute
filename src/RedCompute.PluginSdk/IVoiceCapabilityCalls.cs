@@ -151,4 +151,9 @@ public interface IVoiceCapabilityCalls
     Task<VoiceConversationDecision?> ComposeVoiceDeliveryAsync(VoiceCallAuthorization authorization, string system,
         IReadOnlyList<VoiceHistoryMessage> messages, CancellationToken ct)
         => DecideVoiceTurnAsync(authorization, system, messages, ct);
+
+    /// <summary>Classify committed speech for work without applying spoken reply instructions.</summary>
+    Task<VoiceConversationDecision?> ClassifyVoiceWorkAsync(VoiceCallAuthorization authorization, string system,
+        IReadOnlyList<VoiceHistoryMessage> messages, CancellationToken ct)
+        => ComposeVoiceDeliveryAsync(authorization, system, messages, ct);
 }

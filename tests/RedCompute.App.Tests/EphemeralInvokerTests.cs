@@ -77,6 +77,21 @@ public sealed class EphemeralInvokerTests
         Assert.Equal(emotion, result.Emotion);
     }
 
+    [Theory]
+    [InlineData("codex")]
+    [InlineData("claude-code")]
+    public void Voice_work_classification_keeps_the_classifier_prompt_and_an_empty_tool_surface(string provider)
+    {
+        const string classifier = "Return exactly none or start 1.";
+        var target = new VoiceInferenceTarget(provider, "voice-model", null);
+        var request = CapabilityInvoker.VoiceGenerateRequest(target, classifier,
+            [new("user", "1. Check my calendar.")], CapabilityInvoker.VoiceInferenceKind.WorkIntent);
+
+        Assert.Equal(classifier, request.System);
+        Assert.True(request.RequireToolFree);
+        Assert.Null(request.ResponseSchema);
+    }
+
     // ---- who may call -------------------------------------------------------------------------------------
 
     [Fact]
