@@ -66,6 +66,9 @@ public sealed class NetworkSeamGuardTests
         ("music source credentials go only to RedLeaf on loopback, with redirects, proxy and cookies disabled", [
             "RedCompute.App.Services.Jobs.LeafMusicSourceAssets",
         ]),
+        ("Agent workspace operations reach the authoritative kernel on this server's loopback using a service bearer, with proxies and redirects disabled", [
+            "RedCompute.App.Services.Nodes.KernelWorkspaceProjectionClient",
+        ]),
         ("node-side: leaf-node dials the kernel and calls its pairing API from the node's own machine", [
             "RedCompute.Node.Link.NodeDialer",
             "RedCompute.Node.Pairing.NodeServerClient",

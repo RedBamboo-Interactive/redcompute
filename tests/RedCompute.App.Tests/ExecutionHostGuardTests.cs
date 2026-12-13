@@ -59,6 +59,14 @@ public sealed class ExecutionHostGuardTests
             "RedCompute.Node.Assets.ConfinedFile",
             "RedCompute.Node.Assets.ConfinedFolder",
         ]),
+        ("node-side: the Agent workspace adapter checks for WinFsp, owns its mount directory, and identifies the local writing process for save notices", [
+            "RedCompute.Node.Workspaces.RemoteWorkspaceFileSystem",
+            "RedCompute.Node.Workspaces.WinFspWorkspaceMount",
+            "RedCompute.Node.Workspaces.WorkspaceNodeProjection",
+        ]),
+        ("node-side: interrupted workspace saves are retained in bounded, owner-private recovery storage under Leaf Node data", [
+            "RedCompute.Node.Workspaces.WorkspaceWriteRecoveryStore",
+        ]),
         ("node-side: Leaf Node scratch settings and allocation receipts use private modes, same-user ACLs, exclusive file leases and write probes on the selected volume", [
             "RedCompute.Core.Storage.LeafNodeScratch",
         ]),
