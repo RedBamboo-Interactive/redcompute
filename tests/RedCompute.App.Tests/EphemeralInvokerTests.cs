@@ -390,9 +390,17 @@ public sealed class EphemeralInvokerTests
         kit.Harness.Proxy.PrepareGate = gate;
         var pending = kit.TtsAsync(session.Token, "stuck");
         await kit.Harness.Proxy.PrepareEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        _ = Task.Run(async () => { await Task.Delay(300); gate.SetResult(); });
-
-        await kit.CloseAsync(session);
+        // Close waits synchronously for the trace. Leave the test scheduler free for the
+        // pending provider continuation and release it only after session cancellation.
+        var grant = Assert.IsType<VoiceCallGrant>(kit.Coordinator.Authorize(session.Token));
+        var closing = Task.Run(() => kit.CloseAsync(session));
+        try
+        {
+            await WaitUntilAsync(() => grant.SessionToken.IsCancellationRequested);
+            Assert.False(closing.IsCompleted);
+        }
+        finally { gate.TrySetResult(); }
+        await closing;
 
         var trace = kit.Harness.AllJobs().Single(j => j.CapabilitySlug == "tts");
         var result = JsonDocument.Parse(trace.ResultJson!).RootElement;
