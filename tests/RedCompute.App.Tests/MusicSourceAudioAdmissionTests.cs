@@ -54,6 +54,7 @@ public sealed class MusicSourceAudioAdmissionTests : IAsyncLifetime
     private int _uploads;
     private int _recordReads;
     private int _byteReads;
+    private int _providerCalls;
     private readonly List<byte[]> _providerUploads = [];
     private readonly List<string> _projections = [];
     private string Hash => Convert.ToHexStringLower(SHA256.HashData(_audio));
@@ -120,6 +121,11 @@ public sealed class MusicSourceAudioAdmissionTests : IAsyncLifetime
                 Content = new ByteArrayContent([1, 2, 3]) { Headers = { ContentType = new("audio/mpeg") } },
             });
         }));
+        await StartComputeAsync();
+    }
+
+    private async Task StartComputeAsync()
+    {
         var config = new ProviderConfig { Type = "Suno", ApiKey = ProviderToken, KeyBinding = new(ProviderToken, "https://api.sunoapi.org:443") };
         _provider = new SunoProvider(config, "music-gen", _ => { }, _providerHttp, _outputHttp,
             new SunoProviderTiming(TimeSpan.FromMilliseconds(1), TimeSpan.FromSeconds(2)));
@@ -140,6 +146,16 @@ public sealed class MusicSourceAudioAdmissionTests : IAsyncLifetime
         GlobalEndpoints.Map(endpoints, registry, _jobs, null!);
         await _app.StartAsync();
         _client = new HttpClient { BaseAddress = new Uri(_app.Urls.Single()) };
+    }
+
+    private async Task RestartComputeAsync()
+    {
+        _client.Dispose();
+        await _app.DisposeAsync();
+        await _provider.DisposeAsync();
+        _jobs = new JobTrackingService(OpenDb);
+        Assert.Equal(1, _jobs.RecoverOrphanedJobs());
+        await StartComputeAsync();
     }
 
     [Fact]
@@ -214,6 +230,115 @@ public sealed class MusicSourceAudioAdmissionTests : IAsyncLifetime
         Assert.All(_providerUploads, bytes => Assert.Equal(_audio, bytes));
         Assert.Equal(legacy.InputJson, _jobs.GetJob(legacy.Id)!.InputJson);
         await AssertCompactMirrorsAsync([failed, completed]);
+    }
+
+    [Theory]
+    [InlineData(false, "admitted")]
+    [InlineData(false, "waiting")]
+    [InlineData(false, "executing")]
+    [InlineData(true, "admitted")]
+    [InlineData(true, "waiting")]
+    [InlineData(true, "executing")]
+    public async Task Startup_marks_interrupted_music_failed_and_signed_rerun_admits_it_again(bool inline, string stage)
+    {
+        var input = Inline(AssetId);
+        if (!inline)
+        {
+            input.Remove(MusicSourceAudio.LegacyBase64);
+            input[MusicSourceAudio.SizeBytes] = _audio.Length;
+        }
+        var now = DateTimeOffset.UtcNow;
+        var job = new JobRecord
+        {
+            CapabilitySlug = "music-gen", ProviderName = "Suno", UserId = User,
+            InputJson = JsonSerializer.Serialize(input), QueuedAt = now,
+            Status = stage == "admitted" ? JobStatus.Queued : JobStatus.Running,
+            StartedAt = stage == "admitted" ? null : now,
+            ProviderStartedAt = stage == "executing" ? now : null,
+        };
+        using (var db = OpenDb()) { db.Jobs.Add(job); db.SaveChanges(); }
+        Assert.Equal(stage, (await GetJobJsonAsync($"/jobs/{job.Id}")).GetProperty("stage").GetString());
+
+        await RestartComputeAsync();
+        var afterRestart = await GetJobJsonAsync($"/jobs/{job.Id}");
+        Assert.Equal("Failed", afterRestart.GetProperty("status").GetString());
+        Assert.Equal("Interrupted by application restart", afterRestart.GetProperty("errorMessage").GetString());
+        Assert.Equal(job.InputJson, afterRestart.GetProperty("input").GetString());
+        var lifecycle = await GetJobJsonAsync($"/jobs/{job.Id}/lifecycle-events");
+        var failure = Assert.Single(lifecycle.GetProperty("items").EnumerateArray());
+        Assert.Equal("job.failed", failure.GetProperty("kind").GetString());
+        Assert.Equal("application-restart", failure.GetProperty("data").GetProperty("reason").GetString());
+        Assert.Empty(_providerUploads);
+        Assert.Equal(0, _recordReads);
+        Assert.Equal(0, _providerCalls);
+
+        using (var noIdentity = await RerunAsync(job.Id, bearer: false))
+        {
+            Assert.Equal(HttpStatusCode.Forbidden, noIdentity.StatusCode);
+            var error = await noIdentity.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal("source_audio_identity_required", error.GetProperty("error").GetString());
+        }
+        Assert.Equal(0, _recordReads);
+
+        _recordStatus = HttpStatusCode.NotFound;
+        using (var revoked = await RerunAsync(job.Id)) Assert.Equal(HttpStatusCode.NotFound, revoked.StatusCode);
+        Assert.Empty(_providerUploads);
+        Assert.Single(OpenDbAndReadJobs());
+        Assert.Equal(0, _providerCalls);
+
+        _recordStatus = HttpStatusCode.OK;
+        using var signed = await RerunAsync(job.Id);
+        var rerunId = await JobIdAsync(signed);
+        await WaitForTerminalAsync(rerunId, "Completed");
+        Assert.NotEqual(job.Id, rerunId);
+        Assert.Equal(0, _uploads);
+        Assert.Equal(_audio, Assert.Single(_providerUploads));
+        var rerun = _jobs.GetJob(rerunId)!;
+        Assert.Equal(job.Id, rerun.ParentJobId);
+        Assert.DoesNotContain(MusicSourceAudio.LegacyBase64, rerun.InputJson);
+        Assert.Equal(job.InputJson, _jobs.GetJob(job.Id)!.InputJson);
+    }
+
+    [Fact]
+    public async Task Same_key_retry_after_startup_returns_failed_job_without_resubmitting()
+    {
+        var input = Inline(AssetId);
+        input.Remove(MusicSourceAudio.LegacyBase64);
+        using var first = await PostAsync(input, "interrupted-intent");
+        var jobId = await JobIdAsync(first);
+        await WaitForTerminalAsync(jobId, "Completed");
+        var firstProviderCalls = _providerCalls;
+        using (var db = OpenDb())
+        {
+            // Keep the real admission's input and idempotency receipt. Model its state at process loss.
+            var interrupted = db.Jobs.Single();
+            interrupted.Status = JobStatus.Running;
+            interrupted.CompletedAt = null;
+            db.SaveChanges();
+        }
+        _providerUploads.Clear();
+        await RestartComputeAsync();
+        using var retry = await PostAsync(input, "interrupted-intent");
+        Assert.Equal(jobId, await JobIdAsync(retry));
+        Assert.Equal(JobStatus.Failed, _jobs.GetJob(jobId)!.Status);
+        Assert.Equal(firstProviderCalls, _providerCalls);
+        Assert.Empty(_providerUploads);
+        Assert.Single(OpenDbAndReadJobs());
+        await AssertCompactMirrorsAsync([jobId]);
+    }
+
+    [Fact]
+    public async Task Provider_refuses_an_unadmitted_asset_reference_before_contacting_Suno()
+    {
+        var input = Inline(AssetId);
+        input.Remove(MusicSourceAudio.LegacyBase64);
+        var result = await _provider.ExecuteAsync(new JobRequest { CapabilitySlug = "music-gen", Parameters = input });
+        Assert.NotNull(result);
+        Assert.False(result.Success);
+        Assert.Equal("source_audio_readmission_required", result.ErrorCode);
+        Assert.Equal(0, _providerCalls);
+        Assert.Empty(_providerUploads);
+        Assert.Empty(OpenDbAndReadJobs());
     }
 
     [Theory]
@@ -316,11 +441,21 @@ public sealed class MusicSourceAudioAdmissionTests : IAsyncLifetime
         return await _client.SendAsync(request);
     }
 
-    private async Task<HttpResponseMessage> RerunAsync(Guid id)
+    private async Task<HttpResponseMessage> RerunAsync(Guid id, bool bearer = true)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, $"/jobs/{id}/rerun");
-        request.Headers.Authorization = new("Bearer", _bearer);
+        if (bearer) request.Headers.Authorization = new("Bearer", _bearer);
+        else request.Headers.Add("X-System-Reason", "synthetic unsigned rerun");
         return await _client.SendAsync(request);
+    }
+
+    private async Task<JsonElement> GetJobJsonAsync(string path)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, path);
+        request.Headers.Authorization = new("Bearer", _bearer);
+        using var response = await _client.SendAsync(request);
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+        return await response.Content.ReadFromJsonAsync<JsonElement>();
     }
 
     private static async Task<Guid> JobIdAsync(HttpResponseMessage response)
@@ -362,6 +497,7 @@ public sealed class MusicSourceAudioAdmissionTests : IAsyncLifetime
 
     private async Task<HttpResponseMessage> ProviderResponseAsync(HttpRequestMessage request)
     {
+        Interlocked.Increment(ref _providerCalls);
         Assert.Equal(ProviderToken, request.Headers.Authorization?.Parameter);
         var path = request.RequestUri!.AbsolutePath;
         if (path == "/api/file-stream-upload")

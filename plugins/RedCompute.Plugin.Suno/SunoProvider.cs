@@ -221,12 +221,22 @@ public sealed class SunoProvider : IPluginProvider
     public async Task<JobResult?> ExecuteAsync(JobRequest request, CancellationToken ct = default)
     {
         var validation = ValidateParameters(request.Parameters);
+        if (validation.Count > 0)
+            return Failure(string.Join("; ", validation.Select(pair => $"{pair.Key}: {pair.Value}")));
         if (MusicSourceAudio.UsesAsset(request.Parameters)
             && Nonblank(request.Parameters, MusicSourceAudio.LegacyBase64) is null
             && request.Parameters.GetValueOrDefault(MusicSourceAudio.AssetId) is not MusicSourceAudio.VerifiedAsset)
-            validation[MusicSourceAudio.AssetId] = "the Leaf asset must be resolved before execution";
-        if (validation.Count > 0)
-            return Failure(string.Join("; ", validation.Select(pair => $"{pair.Key}: {pair.Value}")));
+        {
+            // Job input JSON carries the asset ID. Only authenticated admission can
+            // provide the verified bytes this executor needs, including on a rerun.
+            return new JobResult
+            {
+                Success = false,
+                ErrorCode = "source_audio_readmission_required",
+                ErrorStatusCode = 422,
+                ErrorMessage = "Suno source audio requires a new authenticated submission or rerun to resolve the Leaf asset.",
+            };
+        }
         // Serialize submission and balance measurements, but let admitted jobs wait
         // for the current operation instead of failing after five seconds.
         // Cancellation before acquisition must not release another job's permit.
