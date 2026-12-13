@@ -31,7 +31,7 @@ public sealed record NodeAssetDescriptor(string AssetId, string NodeId, long Gen
 
     /// <summary>
     /// A whole read's descriptor in <paramref name="json"/>, or null with the problem: exactly the six members, each once,
-    /// with its type and grammar (the kernel's asset-id grammar, a node id, a SHA-256 in lower-case hex, a size of 1 byte
+    /// with its type and grammar (the kernel's asset-id grammar, a node id, a SHA-256 in lower-case hex, a size of 0 bytes
     /// to <see cref="AssetGrant.MaxWholeReadBytes"/>: a larger file is read in ranges). An unknown member (a path, say) is
     /// refused, never ignored. The problem names the member, never its value.
     /// </summary>
@@ -55,7 +55,7 @@ public sealed record NodeAssetDescriptor(string AssetId, string NodeId, long Gen
                     return Fail($"'{member.Name}' must be {(number ? "an integer" : "a string")}.", out problem);
                 values[member.Name] = number ? member.Value.GetRawText() : member.Value.GetString()!;
             }
-            return From(values, Members, AssetGrant.MaxWholeReadBytes, out problem);
+            return From(values, Members, AssetGrant.MaxWholeReadBytes, out problem, minSize: 0);
         }
         catch (JsonException)
         {
@@ -81,8 +81,8 @@ public sealed record NodeAssetDescriptor(string AssetId, string NodeId, long Gen
         return From(values, WriteMembers, AssetGrant.MaxBytes, out problem);
     }
 
-    /// <summary>The descriptor in <paramref name="values"/>, its size (when a member) 1 to <paramref name="maxSize"/>.</summary>
-    internal static NodeAssetDescriptor? From(IReadOnlyDictionary<string, string> values, string[] members, long maxSize, out string? problem)
+    /// <summary>The descriptor in <paramref name="values"/>, its size (when a member) <paramref name="minSize"/> to <paramref name="maxSize"/>.</summary>
+    internal static NodeAssetDescriptor? From(IReadOnlyDictionary<string, string> values, string[] members, long maxSize, out string? problem, long minSize = 1)
     {
         problem = null;
         var missing = members.Where(name => !values.ContainsKey(name)).ToArray();
@@ -96,9 +96,11 @@ public sealed record NodeAssetDescriptor(string AssetId, string NodeId, long Gen
             return Fail("'generation' must be 0 or more.", out problem);
         if (!IsOperationId(operationId)) return Fail("'operationId' must be 1 to 128 of A-Z a-z 0-9 . _ : -.", out problem);
         if (!members.Contains("size")) return new NodeAssetDescriptor(assetId, nodeId, generation, 0, AssetGrant.EmptySha256, operationId);
-        if (!long.TryParse(values["size"], NumberStyles.None, CultureInfo.InvariantCulture, out var size) || size < 1 || size > maxSize)
-            return Fail($"'size' must be between 1 and {maxSize}.", out problem);
+        if (!long.TryParse(values["size"], NumberStyles.None, CultureInfo.InvariantCulture, out var size) || size < minSize || size > maxSize)
+            return Fail($"'size' must be between {minSize} and {maxSize}.", out problem);
         if (!AssetIds.IsSha256(values["sha256"])) return Fail("'sha256' must be 64 lower-case hex digits.", out problem);
+        if (size == 0 && values["sha256"] != AssetGrant.EmptySha256)
+            return Fail("A zero-byte read must use the SHA-256 of an empty file.", out problem);
         if (!members.Contains("blockSize")) return new NodeAssetDescriptor(assetId, nodeId, generation, size, values["sha256"], operationId);
         if (!long.TryParse(values["blockSize"], NumberStyles.None, CultureInfo.InvariantCulture, out var blockSize) || blockSize != AssetBlocks.BlockSize)
             return Fail($"'blockSize' must be {AssetBlocks.BlockSize}.", out problem);

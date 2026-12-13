@@ -63,6 +63,29 @@ public sealed class NodeAssetStoreRouteTests : NodeAssetRouteRig
     }
 
     [Fact]
+    public async Task A_whole_read_checks_the_node_before_returning_an_empty_file()
+    {
+        const string id = "empty.bin";
+        Seed([], id, 7);
+        await LinkAsync();
+        var routes = Routes();
+        var descriptor = Descriptor(assetId: id, generation: 7, size: 0, sha: AssetGrant.EmptySha256);
+
+        var answer = await ReadAsync(routes, descriptor);
+
+        Assert.Equal(200, answer.Status);
+        Assert.Equal(0, answer.Headers.ContentLength);
+        Assert.Empty(answer.Body);
+        await WaitForAuditAsync(outcome => outcome == "ok");
+        await AssertNodeSettledAsync();
+        AssertSpoolEmpty();
+
+        var wrongGeneration = await ReadAsync(routes,
+            Descriptor(assetId: id, generation: 8, size: 0, sha: AssetGrant.EmptySha256));
+        Assert.Equal(AssetErrors.GenerationMismatch, wrongGeneration.Error);
+    }
+
+    [Fact]
     public async Task Reads_over_one_mebibyte_are_spooled_verified_and_exact()
     {
         var large = Png(5 * 1024 * 1024 + 3, seed: 12);
@@ -293,7 +316,7 @@ public sealed class NodeAssetStoreRouteTests : NodeAssetRouteRig
         { "a path-shaped id", $$"""{"assetId":"../{{id}}","nodeId":"{{node}}","generation":1,"size":700000,"sha256":"{{sha}}","operationId":"op-1"}""" },
         { "a stream id", $$"""{"assetId":"{{id}}:x","nodeId":"{{node}}","generation":1,"size":700000,"sha256":"{{sha}}","operationId":"op-1"}""" },
         { "a size over the 64 MiB cap", $$"""{"assetId":"{{id}}","nodeId":"{{node}}","generation":1,"size":67108865,"sha256":"{{sha}}","operationId":"op-1"}""" },
-        { "a zero size", $$"""{"assetId":"{{id}}","nodeId":"{{node}}","generation":1,"size":0,"sha256":"{{sha}}","operationId":"op-1"}""" },
+        { "zero size with a nonempty digest", $$"""{"assetId":"{{id}}","nodeId":"{{node}}","generation":1,"size":0,"sha256":"{{sha}}","operationId":"op-1"}""" },
         { "a size as text", $$"""{"assetId":"{{id}}","nodeId":"{{node}}","generation":1,"size":"700000","sha256":"{{sha}}","operationId":"op-1"}""" },
         { "a fractional generation", $$"""{"assetId":"{{id}}","nodeId":"{{node}}","generation":1.5,"size":700000,"sha256":"{{sha}}","operationId":"op-1"}""" },
         { "a negative generation", $$"""{"assetId":"{{id}}","nodeId":"{{node}}","generation":-1,"size":700000,"sha256":"{{sha}}","operationId":"op-1"}""" },
