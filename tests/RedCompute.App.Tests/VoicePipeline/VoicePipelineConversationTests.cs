@@ -85,6 +85,29 @@ public sealed class VoicePipelineConversationTests
         finally { await provider.CloseVoiceSessionAsync(id, default); }
     }
 
+    [Fact(Timeout = 30_000)]
+    public async Task Work_classification_can_outlast_the_spoken_reply_budget()
+    {
+        var calls = new FakeCalls { SttDefaultText = "Check the current build." };
+        calls.Compose = async (system, _, ct) =>
+        {
+            if (!system.StartsWith("Classify only", StringComparison.Ordinal))
+                return new("I’ll check the current build.");
+            await Task.Delay(TimeSpan.FromMilliseconds(400), ct);
+            return new("start 1");
+        };
+        using var peer = new FakePeer();
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, Enable, parallelConversation: true);
+        try
+        {
+            peer.Say();
+            var work = await log.WaitForType("session.delegation.created");
+            Assert.Equal("Check the current build.", work.Delta);
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
     [Theory(Timeout = 30_000)]
     [InlineData(true)]
     [InlineData(false)]

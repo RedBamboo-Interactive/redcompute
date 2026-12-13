@@ -172,7 +172,7 @@ public sealed partial class CapabilityInvoker
             return null;
 
         using var call = CancellationTokenSource.CreateLinkedTokenSource(ct, grant.SessionToken);
-        call.CancelAfter(TimeSpan.FromSeconds(5));
+        call.CancelAfter(TimeSpan.FromSeconds(kind == VoiceInferenceKind.WorkIntent ? 12 : 5));
         try
         {
             call.Token.ThrowIfCancellationRequested();
