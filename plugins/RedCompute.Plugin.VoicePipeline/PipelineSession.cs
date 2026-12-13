@@ -769,7 +769,8 @@ internal sealed class PipelineSession
         }
         var direct = TryDirectAsync(batch, earlierStillRecognizing);
         if (newTurns.Length > 0 && (newTurns.Length != 1
-            || GreetingFallback(newTurns[0].Text, newTurns[0].Job.Speech.Settings.TtsLanguage) is null))
+            || (AudibilityReply(newTurns[0].Text, newTurns[0].Job.Speech.Settings.TtsLanguage) is null
+                && GreetingFallback(newTurns[0].Text, newTurns[0].Job.Speech.Settings.TtsLanguage) is null)))
         {
             Interlocked.Increment(ref _pendingWorkIntents);
             _workTurns.Writer.TryWrite(newTurns);
@@ -971,9 +972,13 @@ internal sealed class PipelineSession
         CancellationTokenSource? firstSentenceLife = null;
         try
         {
-            Mark("model_start", job.UtteranceId);
-            var choice = await _conversation!.ChooseAsync(text, pending, routing.Token, speech.Settings,
-                earlierStillRecognizing, [.. earlier.Select(turn => turn.Text)]).ConfigureAwait(false);
+            var audibilityReply = _parallelConversation && earlier.Length == 0
+                ? AudibilityReply(text, speech.Settings.TtsLanguage) : null;
+            Mark(audibilityReply is null ? "model_start" : "direct_audibility_check", job.UtteranceId);
+            var choice = audibilityReply is null
+                ? await _conversation!.ChooseAsync(text, pending, routing.Token, speech.Settings,
+                    earlierStillRecognizing, [.. earlier.Select(turn => turn.Text)]).ConfigureAwait(false)
+                : new TurnChoice(audibilityReply, null, true, VoiceEmotion.Neutral);
             routing.Token.ThrowIfCancellationRequested();
             if (!choice.HasDecision) Mark("model_decision_unavailable", job.UtteranceId);
             if (choice.Listen)
@@ -1045,6 +1050,19 @@ internal sealed class PipelineSession
             lock (_state)
                 if (ReferenceEquals(_routing, routing)) _routing = null;
         }
+    }
+
+    private static IReadOnlyList<string>? AudibilityReply(string text, string language)
+    {
+        var phrase = text.Trim().TrimEnd('.', '!', '?').Replace(",", "").Replace('’', '\'').ToLowerInvariant();
+        return (language, phrase) switch
+        {
+            ("English", "can you hear me" or "hello can you hear me" or "hey can you hear me"
+                or "did you hear me" or "nova can you hear me") => ["Yes, I hear you."],
+            ("French", "tu m'entends" or "est-ce que tu m'entends" or "salut tu m'entends"
+                or "bonjour tu m'entends") => ["Oui, je t'entends."],
+            _ => null,
+        };
     }
 
     private static IReadOnlyList<string>? GreetingFallback(string text, string language)
@@ -1400,7 +1418,10 @@ internal sealed class PipelineSession
                 {
                     if (!OwnsDelegation(delegation) || delegation.ScopeUnconfirmed) continue;
                     if (!UserQuiet() || routing.IsCancellationRequested)
+                    {
                         delegation.PendingAnswer = answer;
+                        Mark("answer_deferred_for_user", delegation.UtteranceId, delegationId: delegation.Id);
+                    }
                     else if (delivered is null)
                         // Luna judged the conversation has moved on. The written answer is already in the discussion.
                         Emit("session.notice", delegationId: delegation.Id, errorCode: "answer_in_chat",

@@ -165,6 +165,32 @@ public sealed class VoicePipelineConversationTests
     }
 
     [Fact(Timeout = 30_000)]
+    public async Task Confirming_audibility_plays_without_starting_either_model_path()
+    {
+        using var peer = new FakePeer(manualPlayback: true);
+        var log = new EventLog();
+        var calls = new FakeCalls
+        {
+            SttDefaultText = "Hello, can you hear me?",
+            Compose = (_, _, _) => throw new InvalidOperationException("This input needs neither model call."),
+        };
+        var (provider, id) = await OpenAsync(calls, peer, log, options =>
+        {
+            Enable(options);
+            options["language"] = "en";
+        }, parallelConversation: true);
+        try
+        {
+            peer.Say();
+            await DrainItemAsync(peer, log, "Yes, I hear you.");
+            Assert.Single(log.Of("session.input_transcript.delta"));
+            Assert.Empty(log.Of("session.delegation.created"));
+            Assert.Empty(calls.Systems);
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    [Fact(Timeout = 30_000)]
     public async Task Parallel_greeting_still_plays_when_Luna_returns_no_decision()
     {
         using var peer = new FakePeer(manualPlayback: true);
