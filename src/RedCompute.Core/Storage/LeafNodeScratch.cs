@@ -34,6 +34,8 @@ public sealed partial class LeafNodeScratch(string nodeData, string? storageAnch
         var root = ValidateRoot(location);
         using var reservation = NodeStorageRoots.Reserve(Anchor);
         EnsureScratchRoot(root);
+        if (RecordedAllocations().Any(unit => NodeStorageRoots.Contains(unit, root)))
+            throw new IOException("The new Scratch folder is inside an existing session allocation.");
         // Only create the selected subfolder on an available volume. Existing folder permissions are left alone.
         var parent = Path.GetDirectoryName(root)!;
         CheckDirectoryTree(parent);
@@ -54,6 +56,13 @@ public sealed partial class LeafNodeScratch(string nodeData, string? storageAnch
             if (NodeStorageRoots.Overlaps(root, location.Path))
                 throw new IOException($"Scratch overlaps the protected {location.Kind} directory {location.Path}.");
         }
+    }
+
+    private IEnumerable<string> RecordedAllocations()
+    {
+        if (!Directory.Exists(Receipts)) yield break;
+        foreach (var receipt in Directory.EnumerateFiles(Receipts, "*.json", SearchOption.TopDirectoryOnly))
+            if (ReadAllocation(receipt) is { } directory) yield return directory;
     }
 
     /// <summary>Allocates one directory per signed session binding. The receipt precedes provider start and survives root changes.</summary>

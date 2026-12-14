@@ -58,6 +58,15 @@ public sealed class LeafNodeScratchTests : IDisposable
     }
 
     [Fact]
+    public void ScratchRootCannotBeReassignedInsideAnAllocation()
+    {
+        var scratch = new LeafNodeScratch(_home.Paths.Data);
+        var allocation = scratch.Prepare("node", "runtime", "session", 0);
+        Assert.Throws<IOException>(() => scratch.SetRoot(Path.Combine(allocation, "nested")));
+        Assert.Equal(Path.Combine(_home.Paths.Data, "scratch"), scratch.Root);
+    }
+
+    [Fact]
     public void Expiry_keeps_an_allocation_with_a_registered_recovery_root()
     {
         var scratch = new LeafNodeScratch(_home.Paths.Data);

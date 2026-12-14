@@ -101,8 +101,8 @@ public sealed class NodeInstaller(NodePaths paths, IExecutionHost host, INodeIns
             foreach (var folder in paths.OwnedFolders())
             {
                 var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
-                if (full == Path.GetPathRoot(full) || new DirectoryInfo(full).LinkTarget is not null)
-                    throw new IOException($"The uninstall directory {full} is a volume root or link.");
+                if (full == Path.GetPathRoot(full) || new DirectoryInfo(full).LinkTarget is not null || NodeStorageRoots.HasNestedMount(full))
+                    throw new IOException($"The uninstall directory {full} is a volume root, link or contains a nested mount.");
             }
             foreach (var root in NodeStorageRoots.Read(paths.Data))
             {

@@ -94,6 +94,9 @@ public sealed partial class LeafNodeScratch
 
             var quarantine = Path.Combine(root, ".leaf-node-scratch-retired");
             var retired = Path.Combine(quarantine, SessionPrefix + key);
+            // Old releases could place another Scratch root inside a live allocation.
+            if (NodeStorageRoots.Contains(directory, Root) || NodeStorageRoots.Contains(retired, Root))
+                return false;
             foreach (var location in NodeStorageRoots.Read(Anchor, nodeData))
             {
                 if (location.Kind is NodeStorageRootKind.Data or NodeStorageRootKind.Anchor
@@ -181,6 +184,7 @@ public sealed partial class LeafNodeScratch
 
     private static bool ContainsOnlyRegularEntries(string directory)
     {
+        if (NodeStorageRoots.HasNestedMount(directory)) return false;
         var pending = new Stack<string>();
         pending.Push(directory);
         while (pending.TryPop(out var parent))
@@ -188,6 +192,8 @@ public sealed partial class LeafNodeScratch
             {
                 var attributes = File.GetAttributes(entry);
                 if ((attributes & FileAttributes.ReparsePoint) != 0) return false;
+                // A nested allocation has its own identity and writer fence.
+                if (parent != directory && Path.GetFileName(entry) == AllocationIdentityFile) return false;
                 if ((attributes & FileAttributes.Directory) != 0) pending.Push(entry);
             }
         return true;

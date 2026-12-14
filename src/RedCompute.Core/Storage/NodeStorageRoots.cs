@@ -88,6 +88,13 @@ public static class NodeStorageRoots
         return Includes(PhysicalLocation(a), PhysicalLocation(b));
     }
 
+    public static bool HasNestedMount(string directory)
+    {
+        if (!OperatingSystem.IsLinux() || !Directory.Exists(directory)) return false;
+        var path = LinuxRealPath(directory);
+        return LinuxMounts().Any(row => row.Mount != path && Includes(path, row.Mount));
+    }
+
     public static bool HasAssetCustody(string root)
     {
         foreach (var pairing in PlainChildFolders(root))
@@ -187,20 +194,26 @@ public static class NodeStorageRoots
         }
 
         if (!OperatingSystem.IsLinux()) throw new IOException("This platform cannot verify storage directory identity.");
-        var pointer = RealPath(ancestor, IntPtr.Zero);
-        if (pointer == IntPtr.Zero) throw new IOException($"Cannot identify {ancestor}.");
-        string canonical;
-        try { canonical = Marshal.PtrToStringUTF8(pointer) ?? throw new IOException($"Cannot identify {ancestor}."); }
-        finally { Free(pointer); }
-        var mount = File.ReadLines("/proc/self/mountinfo").Select(line => line.Split(' '))
-            .Where(fields => fields.Length > 6)
-            .Select(fields => (Device: fields[2], Root: DecodeMount(fields[3]), Mount: DecodeMount(fields[4])))
-            .Where(row => Includes(row.Mount, canonical)).OrderBy(row => row.Mount.Length).LastOrDefault();
+        var canonical = LinuxRealPath(ancestor);
+        var mount = LinuxMounts().Where(row => Includes(row.Mount, canonical)).OrderBy(row => row.Mount.Length).LastOrDefault();
         if (mount.Mount is null) throw new IOException($"Cannot verify the mount for {ancestor}.");
         var relative = Path.GetRelativePath(mount.Mount, canonical);
         var onDevice = FullPath(Path.Combine(mount.Root, relative, suffix));
         return "/" + mount.Device + onDevice;
     }
+
+    private static string LinuxRealPath(string path)
+    {
+        var pointer = RealPath(path, IntPtr.Zero);
+        if (pointer == IntPtr.Zero) throw new IOException($"Cannot identify {path}.");
+        try { return Marshal.PtrToStringUTF8(pointer) ?? throw new IOException($"Cannot identify {path}."); }
+        finally { Free(pointer); }
+    }
+
+    private static IEnumerable<(string Device, string Root, string Mount)> LinuxMounts()
+        => File.ReadLines("/proc/self/mountinfo").Select(line => line.Split(' '))
+            .Where(fields => fields.Length > 6)
+            .Select(fields => (fields[2], DecodeMount(fields[3]), DecodeMount(fields[4])));
 
     private static string DecodeMount(string path)
         => path.Replace(@"\040", " ").Replace(@"\011", "\t").Replace(@"\012", "\n").Replace(@"\134", "\\");
