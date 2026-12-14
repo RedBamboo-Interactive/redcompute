@@ -23,14 +23,57 @@ public static class NodeStorageRoots
     public static NodeStoragePlacementRecord? ReadPlacement(string anchor)
     {
         anchor = FullPath(anchor);
-        using var document = ReadOptional(Path.Combine(anchor, StateFileName));
-        if (document is null)
-        {
-            if (Directory.Exists(anchor) && Directory.EnumerateFileSystemEntries(anchor, StateFileName + ".*.tmp").Any())
-                throw new InvalidDataException("A previous node storage settings write needs recovery.");
-            return null;
-        }
+        var placement = ReadPlacementFile(Path.Combine(anchor, StateFileName));
+        if (placement is null && Directory.Exists(anchor) && PendingPlacementFiles(anchor).Any())
+            throw new InvalidDataException("A previous node storage settings write needs recovery. Run leaf-node storage recover-placement.");
+        return placement;
+    }
 
+    /// <summary>Publishes an unambiguous interrupted write or archives invalid temps at the owner's request.</summary>
+    public static NodeStoragePlacementRecord? RecoverPlacement(string anchor, bool discardInvalid = false)
+    {
+        anchor = FullPath(anchor);
+        using var reservation = Reserve(anchor);
+        var published = Path.Combine(anchor, StateFileName);
+        if (ReadPlacementFile(published) is { } existing) return existing;
+
+        var temporaries = PendingPlacementFiles(anchor).ToArray();
+        if (temporaries.Length == 0) return null;
+        var valid = new List<(string Path, NodeStoragePlacementRecord State)>();
+        foreach (var path in temporaries)
+        {
+            try
+            {
+                if (ReadPlacementFile(path) is { } state) valid.Add((path, state));
+            }
+            catch (Exception error) when (error is JsonException or InvalidDataException or ArgumentException)
+            {
+                // A partial record can be archived explicitly. Unreadable files still refuse recovery.
+            }
+        }
+        if (valid.Count > 1)
+            throw new InvalidDataException("Multiple complete Node storage settings are recoverable. Review the files before choosing a placement.");
+        if (valid.Count == 1)
+        {
+            var candidate = valid[0];
+            File.Move(candidate.Path, published, overwrite: false);
+            DurableFile.SyncDirectory(anchor);
+            return candidate.State;
+        }
+        if (!discardInvalid)
+            throw new InvalidDataException("No complete placement record could be recovered. Use --discard-invalid to archive the incomplete records after checking their locations.");
+        foreach (var path in temporaries)
+            DurableFile.SetAside(path, DateTimeOffset.UtcNow);
+        return null;
+    }
+
+    private static IEnumerable<string> PendingPlacementFiles(string anchor)
+        => Directory.EnumerateFileSystemEntries(anchor, StateFileName + ".*.tmp");
+
+    private static NodeStoragePlacementRecord? ReadPlacementFile(string path)
+    {
+        using var document = ReadOptional(path);
+        if (document is null) return null;
         var state = document.RootElement.Deserialize<NodeStoragePlacementRecord>(Json);
         if (state is not { Version: 1, Generation: > 0 }
             || state.DataRoot is { } data && !IsNormalizedDestination(data))
@@ -94,7 +137,7 @@ public static class NodeStorageRoots
     public static IDisposable Reserve(string anchor)
     {
         var full = FullPath(anchor);
-        if (!PlainDirectory(full)) throw new DirectoryNotFoundException($"The Node storage anchor {full} is missing.");
+        if (!Directory.Exists(full)) throw new DirectoryNotFoundException($"The Node storage anchor {full} is missing or unavailable.");
         var path = Path.Combine(full, ReservationFileName);
         var deadline = Environment.TickCount64 + (long)TransientFileLocks.SmallFile.TotalMilliseconds;
         while (true)
@@ -108,8 +151,10 @@ public static class NodeStorageRoots
                 return File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite,
                     OperatingSystem.IsWindows() ? FileShare.Delete : FileShare.None);
             }
-            catch (IOException error) when (IsReservationContended(error) && Environment.TickCount64 < deadline)
+            catch (IOException error) when (IsReservationContended(error))
             {
+                if (Environment.TickCount64 >= deadline)
+                    throw new IOException($"Timed out waiting for the Node storage reservation at {full}. Retry after the other operation finishes.", error);
                 Thread.Sleep(25);
             }
         }

@@ -332,6 +332,28 @@ public sealed class ControlAndCommandTests : IDisposable
     }
 
     [Fact]
+    public async Task StorageRecoveryArchivesInvalidTempsOnlyOnExplicitRequest()
+    {
+        var data = _home.Paths.Data;
+        Directory.CreateDirectory(data);
+        var temporary = Path.Combine(data, RedCompute.Core.Storage.NodeStorageRoots.StateFileName + "." + Guid.NewGuid().ToString("N") + ".tmp");
+        File.WriteAllText(temporary, "{interrupted");
+        var output = new StringWriter();
+        var commands = new NodeCommands(_home.Environment(), output);
+
+        Assert.Equal(NodeExitCodes.Refused,
+            await commands.RunAsync(["storage", "recover-placement"], CancellationToken.None));
+        Assert.True(File.Exists(temporary));
+        Assert.Contains("--discard-invalid", output.ToString());
+
+        Assert.Equal(NodeExitCodes.Ok,
+            await commands.RunAsync(["storage", "recover-placement", "--discard-invalid"], CancellationToken.None));
+        Assert.False(File.Exists(temporary));
+        Assert.Equal("{interrupted", File.ReadAllText(Assert.Single(Directory.GetFiles(data, "*.unreadable-*"))));
+        Assert.Null(RedCompute.Core.Storage.NodeStorageRoots.ReadPlacement(data));
+    }
+
+    [Fact]
     public async Task Uninstall_stops_the_runtimes_leaf_node_started()
     {
         var platform = new FakeInstallPlatform();

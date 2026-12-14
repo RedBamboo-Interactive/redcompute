@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using RedCompute.Core.Storage;
 using RedCompute.Node.Assets;
 using RedCompute.Node.Control;
 using RedCompute.NodeLink.Assets;
@@ -20,6 +21,24 @@ public sealed partial class NodeCommands
         if (args.Length < 1) throw new NodeCommandException("usage", Usage, NodeExitCodes.Usage);
         var sub = args[0];
         var options = ParseOptions(args.Skip(1).ToArray());
+        if (sub == "recover-placement")
+        {
+            if (options.Any(option => option.Key != "discard-invalid" || option.Value is not null))
+                throw new NodeCommandException("usage", "Use leaf-node storage recover-placement [--discard-invalid].", NodeExitCodes.Usage);
+            try
+            {
+                var placement = NodeStorageRoots.RecoverPlacement(env.Paths.Data, options.ContainsKey("discard-invalid"));
+                output.WriteLine(placement is null
+                    ? "No published placement record. Leaf Node uses its default storage locations."
+                    : $"Node storage placement is available at generation {placement.Generation}.");
+                return NodeExitCodes.Ok;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException
+                or System.Text.Json.JsonException or ArgumentException)
+            {
+                throw new NodeCommandException("node_placement_recovery_refused", error.Message, NodeExitCodes.Refused, error);
+            }
+        }
         if (sub == "adoption-key") return PrepareAdoptionIdentity(options);
         if (sub == "prepare-adoption") return await PrepareAdoptionCustodyAsync(options, ct);
 

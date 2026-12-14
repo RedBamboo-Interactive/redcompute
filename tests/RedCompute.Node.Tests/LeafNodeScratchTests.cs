@@ -109,6 +109,33 @@ public sealed class LeafNodeScratchTests : IDisposable
     }
 
     [Fact]
+    public void RecoveryPublishesTheOnlyWholePlacementAndKeepsItsRootsProtected()
+    {
+        var anchor = _home.Paths.Data;
+        var data = Path.Combine(_home.Root, "external-data");
+        Directory.CreateDirectory(anchor);
+        Directory.CreateDirectory(data);
+        var published = Path.Combine(anchor, NodeStorageRoots.StateFileName);
+        var temp = published + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        File.WriteAllText(temp, System.Text.Json.JsonSerializer.Serialize(new { version = 1, generation = 1, dataRoot = data }));
+        Assert.Throws<InvalidDataException>(() => NodeStorageRoots.ReadPlacement(anchor));
+        var other = published + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        File.WriteAllText(other, """{"version":1,"generation":2}""");
+        Assert.Throws<InvalidDataException>(() => NodeStorageRoots.RecoverPlacement(anchor, discardInvalid: true));
+        Assert.True(File.Exists(temp));
+        Assert.True(File.Exists(other));
+        Assert.False(File.Exists(published));
+        File.Delete(other);
+
+        var recovered = NodeStorageRoots.RecoverPlacement(anchor);
+
+        Assert.Equal(data, recovered?.DataRoot);
+        Assert.Equal(recovered, NodeStorageRoots.ReadPlacement(anchor));
+        Assert.False(File.Exists(temp));
+        Assert.Contains(NodeStorageRoots.Read(anchor), root => root.Kind == NodeStorageRootKind.Data && root.Path == data);
+    }
+
+    [Fact]
     public void ExpiryRefusesMalformedPlacementAndRetainsTheAllocation()
     {
         var scratch = new LeafNodeScratch(_home.Paths.Data);
@@ -127,23 +154,16 @@ public sealed class LeafNodeScratchTests : IDisposable
     }
 
     [Fact]
-    public async Task ReservationWaitsForAnotherOperationAndIsLocalToTheAnchor()
+    public void ReservationWaitsForAnotherOperationAndIsLocalToTheAnchor()
     {
         Directory.CreateDirectory(_home.Paths.Data);
-        using var first = NodeStorageRoots.Reserve(_home.Paths.Data);
-        Assert.True(File.Exists(Path.Combine(_home.Paths.Data, NodeStorageRoots.ReservationFileName)));
-
-        var attempting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var waiter = Task.Run(() =>
+        using (NodeStorageRoots.Reserve(_home.Paths.Data))
         {
-            attempting.SetResult();
-            using var second = NodeStorageRoots.Reserve(_home.Paths.Data);
-        });
-        await attempting.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        await Task.Delay(100);
-        Assert.False(waiter.IsCompleted);
-        first.Dispose();
-        await waiter.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(File.Exists(Path.Combine(_home.Paths.Data, NodeStorageRoots.ReservationFileName)));
+            var refusal = Assert.Throws<IOException>(() => NodeStorageRoots.Reserve(_home.Paths.Data));
+            Assert.Contains("Timed out waiting", refusal.Message);
+        }
+        using var released = NodeStorageRoots.Reserve(_home.Paths.Data);
     }
 
     [Fact]

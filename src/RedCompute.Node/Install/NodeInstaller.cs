@@ -144,7 +144,29 @@ public sealed class NodeInstaller(NodePaths paths, IExecutionHost host, INodeIns
                 removed.Add(shim);
             }
         }
-        foreach (var folder in paths.OwnedFolders())
+        var folders = paths.OwnedFolders();
+        if (OperatingSystem.IsLinux())
+        {
+            // Renaming the outer owned directory detaches the path to the held lock atomically.
+            // A new installation at the original path cannot acquire a second lock in the tree
+            // that is still being removed.
+            var anchorTree = folders.Where(folder => IsUnder(paths.Data, folder)).MinBy(folder => folder.Length)!;
+            var retired = anchorTree + ".uninstall-" + Guid.NewGuid().ToString("N");
+            try
+            {
+                Directory.Move(anchorTree, retired);
+                Directory.Delete(retired, recursive: true);
+                removed.Add(anchorTree);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                var left = Directory.Exists(retired) ? retired : anchorTree;
+                throw new NodeCommandException("uninstall_incomplete", $"Could not remove {left}: {error.Message}", inner: error);
+            }
+            folders = folders.Where(folder => !IsUnder(folder, anchorTree)).ToList();
+        }
+
+        foreach (var folder in folders)
         {
             if (!Directory.Exists(folder)) continue;
             try

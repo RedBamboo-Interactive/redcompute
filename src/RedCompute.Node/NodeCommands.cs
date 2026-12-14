@@ -49,6 +49,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
           leaf-node storage prepare-adoption --challenge <signed challenge> --receiver-fingerprint <fingerprint>
                 --folder <original folder> --inventory <adoption catalogue> [--quota 150GB]
           leaf-node storage disable | status
+          leaf-node storage recover-placement [--discard-invalid]
 
         Session scratch on this machine:
           leaf-node scratch location
