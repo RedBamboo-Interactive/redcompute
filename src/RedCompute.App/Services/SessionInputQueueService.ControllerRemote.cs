@@ -79,16 +79,8 @@ public sealed partial class SessionInputQueueService
         {
             var applied = await controller.Sessions.AdvanceInputAsync(principal, binding, head.Id, controller.Transcript, ct);
             if (applied is null) return true;
-            if (applied.TranscriptChanged)
-            {
-                _broadcaster.Broadcast("ai-session.changed", new
-                {
-                    sessionId,
-                    provider = binding.Placement.ProviderId,
-                    confidential = _isConfidential(sessionId),
-                    timestamp = DateTimeOffset.UtcNow.ToString("O"),
-                });
-            }
+            if (applied.ProjectionChanged)
+                BroadcastRemoteSessionChanged(sessionId, binding.Placement.ProviderId);
             if (applied.State == "delivered")
             {
                 await PublishAsync(sessionId, [head.Id], "delivered", ct, deliveredMessageUid: head.MessageUid);
@@ -107,6 +99,8 @@ public sealed partial class SessionInputQueueService
         catch (Exception ex) when (!ct.IsCancellationRequested
             && ex is NodeHubException or ControllerRemoteSessionException or HttpRequestException)
         {
+            if (controller.Sessions.ClearPendingPermissions(binding.Scope))
+                BroadcastRemoteSessionChanged(sessionId, binding.Placement.ProviderId);
             var error = ex switch
             {
                 NodeHubException failure => failure.Code,
@@ -119,6 +113,15 @@ public sealed partial class SessionInputQueueService
         }
         return true;
     }
+
+    internal void BroadcastRemoteSessionChanged(string sessionId, string provider) =>
+        _broadcaster.Broadcast("ai-session.changed", new
+        {
+            sessionId,
+            provider,
+            confidential = _isConfidential(sessionId),
+            timestamp = DateTimeOffset.UtcNow.ToString("O"),
+        });
 
     private sealed record RemoteControllerInput(ControllerRemoteSessions Sessions, SessionTranscriptPipeline Transcript,
         Func<string, ClaimsPrincipal?> ValidateToken, string LocalNodeId);

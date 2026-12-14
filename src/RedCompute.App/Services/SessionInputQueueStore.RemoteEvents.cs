@@ -2,6 +2,8 @@ using System.Globalization;
 using System.Security.Cryptography;
 using Microsoft.Data.Sqlite;
 using RedCompute.NodeLink;
+using RedCompute.Core.Sessions;
+using System.Text.Json.Serialization;
 
 namespace RedCompute.App.Services;
 
@@ -9,7 +11,9 @@ internal sealed record RemoteSessionEvent(string EventId, string? TurnId, string
 internal sealed record RemoteEventAppend(long Sequence);
 internal sealed record SequencedRemoteSessionEvent(long Sequence, RemoteSessionEvent Event);
 internal sealed record RemoteSessionEventPage(long AcknowledgedThrough, long LastSequence, bool Gap,
-    IReadOnlyList<SequencedRemoteSessionEvent> Events);
+    IReadOnlyList<SequencedRemoteSessionEvent> Events,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<PendingSessionQuestion>? PendingPermissions = null);
 
 public sealed partial class SessionInputQueueStore
 {

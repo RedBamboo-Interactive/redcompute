@@ -25,7 +25,9 @@ internal sealed record RemoteSessionLifecycleRequest(string Revision, string Pro
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     bool MoveCatalogue = false,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    RemoteSessionLaunchTarget? LaunchTarget = null);
+    RemoteSessionLaunchTarget? LaunchTarget = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    RemotePermissionDecision? PermissionDecision = null);
 
 internal sealed record RemoteSessionStartFence(string ProviderId, string AccessLevel, string MaxAccessLevel);
 
@@ -92,6 +94,7 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
         var inspectPlacement = operation == SessionRuntimeOperation.Inspect
             && request is { RuntimeSessionId: null, NativeThreadId: null, InputUid: null };
         if (request is null || request.MovePreview && !inspectPlacement
+            || (request.PermissionDecision is not null) != (operation == SessionRuntimeOperation.ResolvePermission)
             || string.IsNullOrWhiteSpace(request.Revision) || string.IsNullOrWhiteSpace(request.ProviderInstanceId)
             || (operation == SessionRuntimeOperation.Start || inspectPlacement
                 ? request.RuntimeSessionId is not null || request.NativeThreadId is not null
@@ -401,6 +404,8 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
                 if (request.AfterSeq is not >= 0 || request.Limit is not (>= 1 and <= 128))
                     return Error(400, "invalid_event_cursor");
                 return await ReplayEventsAsync(grant.Scope, workspace, thread, request.AfterSeq.Value, request.Limit.Value, ct);
+            case SessionRuntimeOperation.ResolvePermission:
+                return await ResolvePermissionAsync(grant, request.PermissionDecision!, workspace, thread, ct);
             case SessionRuntimeOperation.AcknowledgeEvents:
                 if (request.ThroughSeq is not >= 0)
                     return Error(400, "invalid_event_cursor");
@@ -415,8 +420,11 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
         RemoteSessionRuntimeWorkspace workspace, RemoteSessionLifecycleThread thread, long after, int limit, CancellationToken ct)
     {
         var page = await queue.ReadRemoteEventsAsync(scope, after, limit, ct);
-        if (page.Gap || page.Events.Count > 0 || await IsSealedAsync(scope, ct))
+        if (page.Gap || await IsSealedAsync(scope, ct))
             return Reply(page.Gap ? 409 : 200, page);
+        var pending = ReadPendingPermissions(workspace, thread);
+        if (page.Events.Count > 0)
+            return Reply(200, page with { PendingPermissions = pending });
 
         // Native records are committed at the provider before they enter the spool.
         // Reading the same durable prefix after a crash converges on the same record IDs.
@@ -449,7 +457,7 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
         }
 
         var replay = await queue.ReadRemoteEventsAsync(scope, after, limit, ct);
-        return Reply(replay.Gap ? 409 : 200, replay);
+        return Reply(replay.Gap ? 409 : 200, replay with { PendingPermissions = pending });
     }
 
     private async Task<RemoteLifecycleReceipt> AdmitInputAsync(SessionRuntimeGrant grant, string text,

@@ -26,6 +26,7 @@ public static class SessionRuntimeProtocol
             [SessionRuntimeOperation.ActivateMove] = "/ai-session/v1/activate-move",
             [SessionRuntimeOperation.DiscardMove] = "/ai-session/v1/discard-move",
             [SessionRuntimeOperation.RetireScratch] = "/ai-session/v1/retire-scratch",
+            [SessionRuntimeOperation.ResolvePermission] = "/ai-session/v1/resolve-permission",
         };
 
     public static bool IsMoveOperation(SessionRuntimeOperation operation) => operation is SessionRuntimeOperation.PrepareMove

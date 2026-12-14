@@ -31,6 +31,75 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     [Fact]
+    public async Task Approval_is_live_thread_state_and_the_worker_replays_only_the_original_decision()
+    {
+        Directory.CreateDirectory(_root);
+        using var signer = NoiseKeyPair.Generate();
+        var provider = DispatchProxy.Create<IFixtureProvider, Provider>();
+        var probe = (Provider)(object)provider;
+        var scope = new SessionRuntimeScope("node", "sessions", "logical", 0, "owner", "workspace");
+        var clock = new ScratchTestClock();
+        var queue = new SessionInputQueueStore(_config,
+            new InputAttachmentStore(_config, Path.Combine(_root, "bytes"), Path.Combine(_root, "input.db")));
+        var runtime = new RemoteSessionLifecycleRuntime(queue, () => new("node", "sessions", signer.PublicKey),
+            (_, _, _) => Task.FromResult<RemoteSessionRuntimeWorkspace?>(new("owner", "workspace", "rev", _root,
+                "probe", provider, new SessionAccessState(SessionAccessLevels.Ask, SessionAccessLevels.Ask, false))), clock);
+        var request = new RemoteSessionLifecycleRequest("rev", "probe");
+        var started = await Apply(SessionRuntimeOperation.Start, "start", request, scope);
+        Assert.Equal(201, started.Status);
+        var thread = JsonSerializer.Deserialize<RemoteSessionLifecycleThread>(started.Body, Json)!;
+        var target = request with { RuntimeSessionId = thread.RuntimeSessionId, NativeThreadId = thread.NativeThreadId };
+        var pages = target with { AfterSeq = 0, Limit = 8 };
+        var input = JsonSerializer.SerializeToElement(new { command = "echo fixture" });
+        var parked = new PendingSessionQuestion
+        {
+            RequestId = "first", Kind = PendingSessionQuestion.PermissionKind, ToolName = "Bash",
+            Permission = new() { ToolName = "Bash", Input = input, Summary = "echo fixture" },
+            Input = input, Questions = JsonSerializer.SerializeToElement(Array.Empty<object>()),
+            AskedAt = clock.Now, ExpiresAt = clock.Now.AddMinutes(1),
+        };
+        probe.Pending.Add(parked);
+        probe.Pending.Add(parked with { RequestId = "old", ExpiresAt = clock.Now });
+        probe.Pending.Add(parked with { RequestId = "question", Kind = PendingSessionQuestion.QuestionKind, Permission = null });
+        var read = await Apply(SessionRuntimeOperation.ReadEvents, "poll", pages, scope);
+        var page = JsonSerializer.Deserialize<RemoteSessionEventPage>(read.Body, Json)!;
+        Assert.Empty(page.Events);
+        Assert.Equal(0, page.LastSequence);
+        Assert.Equal("first", Assert.Single(page.PendingPermissions!).RequestId);
+
+        var answer = new RemotePermissionDecision("first", SessionPermissionDecisions.AllowOnce);
+        var op = SessionRuntimeOperation.ResolvePermission;
+        var decision = target with { PermissionDecision = answer };
+        Assert.Equal(409, (await Apply(op, answer.CommandId, decision, scope with { Generation = 1 })).Status);
+        Assert.Equal(409, (await Apply(op, answer.CommandId, decision with { NativeThreadId = "other" }, scope)).Status);
+        Assert.Equal(422, (await Apply(op, "different-command", decision, scope)).Status);
+        Assert.Empty(probe.Answers);
+        await using var host = await RemoteSessionRuntimeHost.StartAsync(runtime, () => true, 0, CancellationToken.None);
+        using var client = new HttpClient { BaseAddress = host.Address };
+        using var payload = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(Grant(op, answer.CommandId, decision, scope)));
+        payload.Headers.ContentType = new("application/json");
+        var accepted = await client.PostAsync(SessionRuntimeProtocol.PathFor(op), payload);
+        Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
+        Assert.Equal(new RemotePermissionReceipt("first", SessionPermissionDecisions.AllowOnce),
+            JsonSerializer.Deserialize<RemotePermissionReceipt>(await accepted.Content.ReadAsByteArrayAsync(), Json));
+        var replay = await Apply(op, answer.CommandId, decision, scope);
+        Assert.Equal(200, replay.Status);
+        Assert.Equal(await accepted.Content.ReadAsByteArrayAsync(), replay.Body);
+        Assert.Equal(409, (await Apply(op, answer.CommandId,
+            decision with { PermissionDecision = answer with { Decision = SessionPermissionDecisions.Deny } }, scope)).Status);
+        Assert.Equal("first", Assert.Single(probe.Answers).RequestId);
+        var cleared = await Apply(SessionRuntimeOperation.ReadEvents, "poll", pages, scope);
+        Assert.Empty(JsonSerializer.Deserialize<RemoteSessionEventPage>(cleared.Body, Json)!.PendingPermissions!);
+
+        Task<RemoteLifecycleReceipt> Apply(SessionRuntimeOperation operation, string id, RemoteSessionLifecycleRequest body,
+            SessionRuntimeScope requestedScope) => runtime.ApplyAsync(operation, Grant(operation, id, body, requestedScope));
+
+        SessionRuntimeGrant Grant(SessionRuntimeOperation operation, string id, RemoteSessionLifecycleRequest body,
+            SessionRuntimeScope requestedScope) => SessionRuntimeGrant.Issue(signer, requestedScope, operation, id,
+                clock.Now.AddSeconds(30), JsonSerializer.SerializeToUtf8Bytes(body, Json));
+    }
+
+    [Fact]
     public async Task A_workspace_free_typed_start_runs_in_its_node_scratch_and_reuses_it_after_reopen()
     {
         Directory.CreateDirectory(_root);
@@ -1021,6 +1090,8 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
         public ClaudeWorkspaceSaveHook? ResumeHook { get; private set; }
         public string? ExactSteeringTurn { get; set; }
         public List<(string Turn, string Text)> ExactSteers { get; } = [];
+        public List<PendingSessionQuestion> Pending { get; } = [];
+        public List<SessionQuestionAnswer> Answers { get; } = [];
 
         protected override object? Invoke(MethodInfo? method, object?[]? args) => method?.Name switch
         {
@@ -1037,7 +1108,8 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
             nameof(ISessionProvider.GetAccessState) => new SessionAccessState(Info!.AccessLevel,
                 Info.MaxAccessLevel, Info.Unattended, Info.AccessLevelBeforePlan, Info.AccessLevelSource),
             nameof(ISessionProvider.SetAccessState) => ApplyAccess((SessionAccessState)args![1]!),
-            nameof(ISessionProvider.GetPendingQuestions) => Array.Empty<PendingSessionQuestion>(),
+            nameof(ISessionProvider.GetPendingQuestions) => Pending.ToArray(),
+            nameof(ISessionProvider.SubmitQuestionAnswer) => Answer((string)args![0]!, (SessionQuestionAnswer)args[1]!),
             nameof(ISessionProvider.GetBackgroundTasks) => Array.Empty<BackgroundTaskInfo>(),
             nameof(ISessionInferenceSettings.BindingModelId) => (string?)args![0],
             nameof(ISessionInferenceSettings.GetInferenceOptionsAsync) => Task.FromResult(
@@ -1046,6 +1118,14 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
             nameof(IIdleSessionParkingProvider.TryParkIdleSessionAsync) => Park((string)args![1]!),
             _ => throw new InvalidOperationException(method?.Name),
         };
+
+        private QuestionAnswerResult Answer(string sessionId, SessionQuestionAnswer answer)
+        {
+            if (sessionId != Info?.Id || Pending.RemoveAll(question => question.RequestId == answer.RequestId) != 1)
+                return QuestionAnswerResult.RequestNotFound;
+            Answers.Add(answer);
+            return answer.Decision == SessionPermissionDecisions.Deny ? QuestionAnswerResult.Denied : QuestionAnswerResult.Allowed;
+        }
 
         private Task<UnifiedSessionInfo?> Start(object?[] args)
         {

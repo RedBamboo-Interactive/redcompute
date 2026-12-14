@@ -7,7 +7,10 @@ using Microsoft.AspNetCore.Routing;
 using RedBamboo.AppHost.Auth;
 using RedBamboo.AppHost.Discovery;
 using RedCompute.App.Api.Endpoints;
+using RedCompute.App.Services;
 using RedCompute.App.Services.Nodes;
+using RedCompute.App.Services.SessionBindings;
+using RedCompute.Core.Sessions;
 using RedCompute.App.Services.Placement;
 using RedCompute.Core.Providers;
 using RedCompute.PluginSdk.Hosting;
@@ -33,6 +36,9 @@ public sealed class RemoteSessionEndpointsTests
             "resolved-probe-model", "low", DateTimeOffset.UnixEpoch);
         var starts = 0;
         var resumes = 0;
+        var permissionDecisions = 0;
+        SessionRuntimeScope? activeScope = null;
+        var browserPrompt = JsonSerializer.SerializeToElement(new { command = "echo test fixture" });
         var controller = new ControllerRemoteSessions(fixture.Store, (_, scope, operation, _, bytes, _) =>
         {
             Assert.Equal("owner", scope.OwnerId);
@@ -63,7 +69,25 @@ public sealed class RemoteSessionEndpointsTests
                 case SessionRuntimeOperation.Inspect: return Reply(HttpStatusCode.OK, preview);
                 case SessionRuntimeOperation.Start:
                     starts++;
+                    activeScope = scope;
                     return Reply(HttpStatusCode.Created, thread);
+                case SessionRuntimeOperation.ReadEvents:
+                    Assert.Equal(activeScope, scope);
+                    var pending = new PendingSessionQuestion
+                    {
+                        RequestId = "tool-request", Kind = PendingSessionQuestion.PermissionKind, ToolName = "Bash",
+                        Permission = new() { ToolName = "Bash", Summary = "echo test fixture", Input = browserPrompt },
+                        AskedAt = DateTimeOffset.UtcNow, Questions = JsonSerializer.SerializeToElement(Array.Empty<object>()),
+                        Input = browserPrompt,
+                    };
+                    return Reply(HttpStatusCode.OK, new RemoteSessionEventPage(0, 0, false, [], [pending]));
+                case SessionRuntimeOperation.ResolvePermission:
+                    Assert.Equal(activeScope, scope);
+                    Assert.Equal(thread.RuntimeSessionId, request.RuntimeSessionId);
+                    Assert.Equal(thread.NativeThreadId, request.NativeThreadId);
+                    Assert.Equal(new RemotePermissionDecision("tool-request", SessionPermissionDecisions.AllowOnce), request.PermissionDecision);
+                    permissionDecisions++;
+                    return Reply(HttpStatusCode.OK, new RemotePermissionReceipt("tool-request", request.PermissionDecision!.Decision));
                 case SessionRuntimeOperation.Resume:
                     resumes++;
                     Assert.Equal(thread.NativeThreadId, JsonSerializer.Deserialize<RemoteSessionLifecycleRequest>(bytes, json)!.NativeThreadId);
@@ -74,6 +98,8 @@ public sealed class RemoteSessionEndpointsTests
         });
         var jobs = new ClaudeDeveloperInstructionsTests.MemoryJobTracker();
         var queue = fixture.Service();
+        var bindingRoutes = new SessionBindingTranscriptRoutes(fixture.Store);
+        queue.BindingCommands = new SessionBindingCommands(fixture.Registry, bindingRoutes);
         var reader = leaf.SessionReader(fixture);
         var remote = new UnifiedSessionEndpoints.RemoteSessions(controller, reader, leaf.StreamClient, jobs, queue);
         await using var app = WebApplication.CreateSlimBuilder().Build();
@@ -101,6 +127,39 @@ public sealed class RemoteSessionEndpointsTests
         Assert.Equal(200, (await Call("POST", "/ai-session/sessions/{id}/resume", null, id)).Status);
         Assert.Equal(1, resumes);
         Assert.Equal(1, starts);
+
+        var readContext = new DefaultHttpContext();
+        SessionRollbackTests.Identify(readContext, "agent");
+        var polled = await controller.PollTranscriptAsync(readContext.User, id, leaf.Pipeline(bindingRoutes,
+            new TranscriptSequenceStore(fixture.Attachments.DatabasePath)), default);
+        Assert.True(polled.Changed);
+        Assert.True(polled.CaughtUp);
+        const string detailRoute = "/ai-session/sessions/{id}";
+        var detail = await Call("GET", detailRoute, null, id, tail: 0);
+        Assert.Equal(200, detail.Status);
+        Assert.Equal((int)SessionStatus.Active, detail.Body.GetProperty("session").GetProperty("status").GetInt32());
+        Assert.Equal("awaiting_answer", detail.Body.GetProperty("session").GetProperty("workState").GetString());
+        var approval = Assert.Single(detail.Body.GetProperty("pendingQuestions").EnumerateArray());
+        var requestId = approval.GetProperty("requestId").GetString();
+        Assert.Equal($"remote-permission:{id}:0:tool-request", requestId);
+        Assert.Equal("echo test fixture", approval.GetProperty("permission").GetProperty("summary").GetString());
+        const string approvalRoute = "/ai-session/sessions/{id}/question";
+        var decision = new { requestId, decision = "allow_once" };
+        var agentApproval = await Call("POST", approvalRoute, decision, id);
+        Assert.Equal(403, agentApproval.Status);
+        Assert.Equal("approval_requires_person", agentApproval.Body.GetProperty("error").GetString());
+        Assert.Equal(404, (await Call("POST", approvalRoute, decision, id, owner: "another", caller: "nova through the kernel")).Status);
+        Assert.Equal(409, (await Call("POST", approvalRoute, new { requestId = $"remote-permission:{id}:1:tool-request", decision = "allow_once" },
+            id, caller: "nova through the kernel")).Status);
+        Assert.Equal(409, (await Call("POST", approvalRoute, new { requestId = "remote-permission:another-session:0:tool-request", decision = "allow_once" },
+            id, caller: "nova through the kernel")).Status);
+        Assert.Equal(0, permissionDecisions);
+        var approved = await Call("POST", approvalRoute, decision, id, caller: "nova through the kernel");
+        Assert.Equal(200, approved.Status);
+        Assert.Equal("allowed_once", approved.Body.GetProperty("outcome").GetString());
+        Assert.Equal(1, permissionDecisions);
+        var cleared = await Call("GET", detailRoute, null, id, tail: 0);
+        Assert.Empty(cleared.Body.GetProperty("pendingQuestions").EnumerateArray());
 
         const string offlineRoute = "/ai-session/sessions/offline-nodes";
         var offline = await Call("GET", offlineRoute, null, sessionIds: [id, id, "unknown"]);
@@ -157,7 +216,8 @@ public sealed class RemoteSessionEndpointsTests
             => Task.FromResult((status, JsonSerializer.SerializeToUtf8Bytes(body, json)));
 
         async Task<(int Status, JsonElement Body)> Call(string method, string path, object? body, string? id = null,
-            string? itemId = null, string? key = null, bool signed = true, string owner = "owner", string[]? sessionIds = null)
+            string? itemId = null, string? key = null, bool signed = true, string owner = "owner", string[]? sessionIds = null,
+            string caller = "agent", int? tail = null)
         {
             var endpoint = ((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints).OfType<RouteEndpoint>()
                 .Single(value => value.RoutePattern.RawText == path
@@ -166,7 +226,7 @@ public sealed class RemoteSessionEndpointsTests
             ExecutionIdentity? identity = null;
             if (signed)
             {
-                SessionRollbackTests.Identify(context, "agent", owner);
+                SessionRollbackTests.Identify(context, caller, owner);
                 identity = (ExecutionIdentity)context.Items[ExecutionIdentityClaims.HttpContextItemKey]!;
                 ((ClaimsIdentity)context.User.Identity!).AddClaim(new Claim("execution_identity", JsonSerializer.Serialize(identity, json)));
             }
@@ -176,6 +236,7 @@ public sealed class RemoteSessionEndpointsTests
             context.Request.Path = path.Replace("{id}", id ?? "").Replace("{itemId}", itemId ?? "");
             if (sessionIds is not null) context.Request.QueryString = QueryString.Create(
                 sessionIds.Select(value => new KeyValuePair<string, string?>("sessionId", value)));
+            if (tail is not null) context.Request.QueryString = QueryString.Create("tail", tail.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
             if (id is not null) context.Request.RouteValues["id"] = id;
             if (itemId is not null) context.Request.RouteValues["itemId"] = itemId;
             if (key is not null) context.Request.Headers["X-Idempotency-Key"] = key;

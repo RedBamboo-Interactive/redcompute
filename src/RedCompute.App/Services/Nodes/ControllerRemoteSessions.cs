@@ -30,7 +30,7 @@ internal sealed record ControllerRemoteSession(SessionRuntimeScope Scope, Remote
 internal sealed record RemoteSessionInputStatus(string State, RemoteInputReceipt? Receipt, SessionTurnSummary? Turn,
     string? ErrorCode, string? PayloadDigest);
 
-internal sealed record ControllerRemoteInputAdvance(string ItemId, string State, bool TranscriptChanged, string? ErrorCode = null);
+internal sealed record ControllerRemoteInputAdvance(string ItemId, string State, bool ProjectionChanged, string? ErrorCode = null);
 
 internal sealed record RemoteReplayProgress(long Through, bool Changed, bool CaughtUp);
 
@@ -204,7 +204,8 @@ internal sealed partial class ControllerRemoteSessions(SessionInputQueueStore qu
                 || ack.AcknowledgedThrough > transcript.RemoteReplayPosition(storageProvider, logicalId, binding))
                 throw new ControllerRemoteSessionException(502, "remote_transcript_receipt_mismatch");
         }
-        return new(through, through > after, page.Events.Count == 0 && page.LastSequence == through);
+        var permissionsChanged = ObservePendingPermissions(scope, page.PendingPermissions);
+        return new(through, through > after || permissionsChanged, page.Events.Count == 0 && page.LastSequence == through);
     }
 
     private async Task<(SessionBindingSnapshot Snapshot, ControllerRemoteSession Session)> ReadOwnedAsync(

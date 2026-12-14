@@ -182,7 +182,8 @@ public sealed partial class SessionInputQueueStore
 
     private static void CheckRemoteLifecycleOperation(SessionRuntimeOperation operation)
     {
-        if (operation is not (SessionRuntimeOperation.Start or SessionRuntimeOperation.Resume or SessionRuntimeOperation.Park)
+        if (operation is not (SessionRuntimeOperation.Start or SessionRuntimeOperation.Resume or SessionRuntimeOperation.Park
+                or SessionRuntimeOperation.ResolvePermission)
             && !SessionRuntimeProtocol.IsMoveOperation(operation))
             throw new ArgumentOutOfRangeException(nameof(operation), "Expected a lifecycle operation.");
     }

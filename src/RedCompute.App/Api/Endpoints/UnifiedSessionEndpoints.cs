@@ -200,8 +200,12 @@ public static partial class UnifiedSessionEndpoints
         // only after the next session.updated event.
         UnifiedSessionInfo WithLiveCapabilities(UnifiedSessionInfo session)
         {
-            if (inputQueue.BindingCommands?.Binding(session.Id) is { Active.Native.Remote: not null } remoteBinding)
+            if (inputQueue.BindingCommands?.Binding(session.Id) is { Active.Native.Remote: { } worker } remoteBinding)
+            {
                 session = RemoteSessions.ProjectRemoteBinding(session, remoteBinding);
+                if (remote?.PendingPermissions(worker.Scope).Count > 0)
+                    session.Status = SessionStatus.Active;
+            }
             var (provider, binding) = inputQueue.BindingCommands?.IsBound(session.Id) == true ? FindSession(session.Id)
                 : (FindSessionOwner(registry.FindProviders<ISessionProvider>(), session.Provider, session.Id), null);
             if (binding is not null) session = session.WithActiveBinding(binding);
@@ -234,6 +238,8 @@ public static partial class UnifiedSessionEndpoints
         // unaffected.
         IReadOnlyList<PendingSessionQuestion> PendingQuestions(UnifiedSessionInfo session)
         {
+            if (inputQueue.BindingCommands?.Binding(session.Id)?.Active.Native.Remote is { } binding)
+                return remote?.PendingPermissions(binding.Scope) ?? [];
             var provider = inputQueue.BindingCommands?.IsBound(session.Id) == true ? FindSession(session.Id).Provider
                 : FindSessionOwner(registry.FindProviders<ISessionProvider>(), session.Provider, session.Id);
             try
@@ -2292,6 +2298,9 @@ public static partial class UnifiedSessionEndpoints
             "(cancelled, session_ended) has no decision.",
             async (HttpContext ctx, string id) =>
         {
+            if (remote is not null && await remote.IsActiveAsync(id, ctx.RequestAborted))
+                return await remote.ResolvePermissionAsync(ctx, id, info => CanReadSession(ctx, info));
+
             var (provider, info) = FindSession(id);
             if (info == null)
                 return Results.Json(new ErrorResponse { Error = "not_found", Message = $"Session '{id}' not found" }, statusCode: 404);
@@ -2326,11 +2335,7 @@ public static partial class UnifiedSessionEndpoints
             if (isPermission)
             {
                 if (!ComputeResourceAccess.IsPersonPresent(ctx))
-                    return Results.Json(new
-                    {
-                        error = "approval_requires_person",
-                        message = "Approving a tool call needs you, signed in. Agents can't approve it, and neither can automatic local access, because any program on this computer can use that.",
-                    }, statusCode: StatusCodes.Status403Forbidden);
+                    return ApprovalRequiresPerson();
                 if (decision is null)
                     return Error(422, "validation_failed",
                         $"This request is a permission: decision ({string.Join(", ", SessionPermissionDecisions.All)}) is required");

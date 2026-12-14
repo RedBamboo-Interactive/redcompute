@@ -62,6 +62,7 @@ public sealed partial class SessionInputQueueStore
             return await ReadBindingSnapshotAsync(connection, transaction, id, ct)
                 ?? throw new ControllerRemoteSessionException(409, "remote_start_conflict");
         await transaction.CommitAsync(ct);
+        BindingCommitted?.Invoke(snapshot);
         return snapshot;
     }
 
