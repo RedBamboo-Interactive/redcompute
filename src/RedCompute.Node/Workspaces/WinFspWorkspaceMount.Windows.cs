@@ -80,10 +80,13 @@ internal sealed partial class RemoteWorkspaceFileSystem(
     byte[] security,
     WorkspaceCommitter? committer,
     Func<WorkspaceSaveFailure, CancellationToken, Task<bool>> publishFailure,
-    bool child = false) : FileSystemBase
+    bool child = false,
+    Func<int>? operationProcessId = null) : FileSystemBase
 {
     private const uint DirectoryAttribute = 0x10;
     private const uint ReadOnlyAttribute = 0x01;
+    private const uint ArchiveAttribute = 0x20;
+    private const uint NormalAttribute = 0x80;
     private const uint DeleteAccess = 0x10000;
     private const uint ReadDataAccess = 0x01;
     private const uint WriteDataAccess = 0x04 | 0x02;
@@ -123,6 +126,13 @@ internal sealed partial class RemoteWorkspaceFileSystem(
     {
         var (status, entry) = StatNativePath(fileName);
         fileAttributes = entry is null ? 0 : Info(entry).FileAttributes;
+        if (entry is { Writable: true, Revision: 0 } && WorkspacePath(fileName) is { } path
+            && _temporaryFiles.TryGetValue(path, out var transient))
+        {
+            lock (transient)
+                if (transient.Temporary)
+                    fileAttributes = OpenInfo(transient).FileAttributes;
+        }
         if (status == STATUS_SUCCESS && securityDescriptor is not null) securityDescriptor = security;
         return status;
     }
@@ -205,6 +215,30 @@ internal sealed partial class RemoteWorkspaceFileSystem(
         var open = (OpenFile)fileNode;
         lock (open) fileInfo = OpenInfo(open);
         return STATUS_SUCCESS;
+    }
+
+    public override int SetBasicInfo(object fileNode, object fileDesc, uint fileAttributes, ulong creationTime,
+        ulong lastAccessTime, ulong lastWriteTime, ulong changeTime, out VolumeFileInfo fileInfo)
+    {
+        var open = (OpenFile)fileNode;
+        lock (open)
+        {
+            fileInfo = OpenInfo(open);
+            // Claude preserves the writable target's mode on its staged file before renaming it.
+            // The staging file owns these attributes and times until it is replaced by the Page.
+            if (!open.Temporary || (fileAttributes != uint.MaxValue
+                    && (fileAttributes & ~(ArchiveAttribute | NormalAttribute)) != 0))
+                return STATUS_ACCESS_DENIED;
+
+            if (fileAttributes != uint.MaxValue)
+                fileInfo.FileAttributes = (fileAttributes & ArchiveAttribute) != 0 ? ArchiveAttribute : NormalAttribute;
+            if (creationTime != 0) fileInfo.CreationTime = creationTime;
+            if (lastAccessTime != 0) fileInfo.LastAccessTime = lastAccessTime;
+            if (lastWriteTime != 0) fileInfo.LastWriteTime = lastWriteTime;
+            if (changeTime != 0) fileInfo.ChangeTime = changeTime;
+            open.TemporaryInfo = fileInfo;
+            return STATUS_SUCCESS;
+        }
     }
 
     public override int Read(object fileNode, object fileDesc, IntPtr buffer, ulong offset, uint length,
@@ -349,7 +383,7 @@ internal sealed partial class RemoteWorkspaceFileSystem(
 
     private (int Pid, long CreatedUtcTicks, DateTimeOffset OpenedAt)? CaptureWriter()
     {
-        var pid = unchecked((int)GetOperationProcessId());
+        var pid = operationProcessId?.Invoke() ?? GetOperationProcessId();
         if (pid <= 0) return null;
         try
         {
@@ -485,7 +519,19 @@ internal sealed partial class RemoteWorkspaceFileSystem(
         { Directory: false, Writable: true, PageId: { } id, Revision: > 0, Size: <= WorkspaceProjectionProtocol.MaxBodyBytes }
         && id != Guid.Empty;
 
-    private VolumeFileInfo OpenInfo(OpenFile open) => Info(open.Entry, open.Write?.Content.LongLength);
+    private VolumeFileInfo OpenInfo(OpenFile open)
+    {
+        var info = Info(open.Entry, open.Write?.Content.LongLength);
+        if (open.Temporary && open.TemporaryInfo is { } metadata)
+        {
+            info.FileAttributes = metadata.FileAttributes;
+            info.CreationTime = metadata.CreationTime;
+            info.LastAccessTime = metadata.LastAccessTime;
+            info.LastWriteTime = metadata.LastWriteTime;
+            info.ChangeTime = metadata.ChangeTime;
+        }
+        return info;
+    }
 
     private VolumeFileInfo Info(WorkspaceProjectionEntry entry, long? writtenSize = null)
     {
@@ -494,7 +540,7 @@ internal sealed partial class RemoteWorkspaceFileSystem(
         return new VolumeFileInfo
         {
             FileAttributes = entry.Directory ? DirectoryAttribute
-                : CanWrite(entry) || committer is not null && entry is { Writable: true, Revision: 0 } ? 0x80u : ReadOnlyAttribute,
+                : CanWrite(entry) || committer is not null && entry is { Writable: true, Revision: 0 } ? NormalAttribute : ReadOnlyAttribute,
             FileSize = entry.Directory ? 0 : size,
             AllocationSize = entry.Directory ? 0 : (size + AllocationUnit - 1) / AllocationUnit * AllocationUnit,
             CreationTime = (ulong)entry.Created.ToFileTime(),
@@ -511,6 +557,7 @@ internal sealed partial class RemoteWorkspaceFileSystem(
         internal WorkspaceProjectionEntry Entry = entry;
         internal WorkspaceBufferedWrite? Write;
         internal bool Temporary;
+        internal VolumeFileInfo? TemporaryInfo;
         internal bool IsVolumeRoot;
         internal WorkspaceProjectionEntry? ObservedTarget;
         internal (int Pid, long CreatedUtcTicks, DateTimeOffset OpenedAt)? Writer;
