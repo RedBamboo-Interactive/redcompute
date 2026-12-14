@@ -27,7 +27,8 @@ public sealed partial class NodeCommands
                 throw new NodeCommandException("usage", "Use leaf-node storage recover-placement [--discard-invalid].", NodeExitCodes.Usage);
             try
             {
-                var placement = NodeStorageRoots.RecoverPlacement(env.Paths.Data, options.ContainsKey("discard-invalid"));
+                NodeStoragePlacement.RefuseRedirected(env.Paths.Anchor);
+                var placement = NodeStorageRoots.RecoverPlacement(env.Paths.Anchor, options.ContainsKey("discard-invalid"));
                 output.WriteLine(placement is null
                     ? "No published placement record. Leaf Node uses its default storage locations."
                     : $"Node storage placement is available at generation {placement.Generation}.");

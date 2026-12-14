@@ -199,7 +199,7 @@ public sealed class NodeStoragePlacementTests : IDisposable
         var lockFile = Path.Combine(paths.Anchor, NodeStorageRoots.ReservationFileName);
         var platform = new InspectingInstallPlatform(() =>
         {
-            Assert.False(File.Exists(program));
+            Assert.Equal(OperatingSystem.IsLinux(), File.Exists(program));
             Assert.False(File.Exists(data));
             Assert.True(File.Exists(settings));
             Assert.True(File.Exists(lockFile));
@@ -213,7 +213,7 @@ public sealed class NodeStoragePlacementTests : IDisposable
 
         Assert.Empty(result.Leftovers);
         Assert.Empty(result.ScheduledAfterExit);
-        Assert.Contains(paths.Anchor, result.Removed);
+        Assert.Contains(OperatingSystem.IsLinux() ? _home.Root : paths.Anchor, result.Removed);
         Assert.False(Directory.Exists(paths.Data));
         Assert.False(Directory.Exists(_home.Root));
     }

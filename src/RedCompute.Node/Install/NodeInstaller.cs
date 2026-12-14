@@ -110,6 +110,16 @@ public sealed class NodeInstaller(NodePaths paths, IExecutionHost host, INodeIns
                 if (!IsUnder(paths.Anchor, full) && NodeStorageRoots.Contains(full, paths.Anchor))
                     throw new IOException($"The uninstall directory {full} aliases an ancestor of the storage anchor.");
             }
+            if (OperatingSystem.IsLinux())
+            {
+                var anchorTree = LinuxAnchorTree();
+                var volume = DriveInfo.GetDrives().Where(drive => IsUnder(anchorTree, drive.RootDirectory.FullName))
+                    .MaxBy(drive => drive.RootDirectory.FullName.Length);
+                if (volume?.DriveFormat is "9p" or "v9fs" or "drvfs")
+                    throw new IOException($"Linux cannot safely detach the Node storage anchor on {volume.DriveFormat}.");
+                if (volume is not null && IsUnder(volume.RootDirectory.FullName, anchorTree))
+                    throw new IOException($"The Node storage anchor tree {anchorTree} is a mount point.");
+            }
             foreach (var root in NodeStorageRoots.Read(paths.Anchor, paths.Data))
             {
                 if (root.Kind == NodeStorageRootKind.AssetStore && NodeStorageRoots.HasAssetCustody(root.Path))
@@ -150,20 +160,43 @@ public sealed class NodeInstaller(NodePaths paths, IExecutionHost host, INodeIns
         var deferredFolders = new HashSet<string>(pathComparer);
         var lockFile = Path.Combine(paths.Anchor, NodeStorageRoots.ReservationFileName);
         var settings = NodeStoragePlacement.SettingsPath(paths);
-        foreach (var folder in paths.OwnedFolders())
-            RemoveOwnedFolder(folder);
+        var folders = paths.OwnedFolders();
+        var linuxAnchorTree = OperatingSystem.IsLinux() ? LinuxAnchorTree() : null;
+
+        foreach (var folder in folders)
+            if (linuxAnchorTree is null || !IsUnder(folder, linuxAnchorTree))
+                RemoveOwnedFolder(folder);
 
         var leftovers = platform.Leftovers();
         if (leftovers.Count == 0 && scheduled.Count == 0)
         {
-            NodeStoragePlacement.RemoveAnchorPointer(paths);
-            File.Delete(lockFile);
-            deferredFolders.Add(paths.Anchor);
-            foreach (var folder in deferredFolders.OrderByDescending(folder => folder.Length))
+            if (linuxAnchorTree is not null)
             {
-                if (!Directory.Exists(folder) || Directory.EnumerateFileSystemEntries(folder).Any()) continue;
-                Directory.Delete(folder);
-                removed.Add(folder);
+                // Detach the path to the held lock only after the other owned roots are gone.
+                var retired = linuxAnchorTree + ".uninstall-" + Guid.NewGuid().ToString("N");
+                try
+                {
+                    Directory.Move(linuxAnchorTree, retired);
+                    Directory.Delete(retired, recursive: true);
+                    removed.Add(linuxAnchorTree);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    var left = Directory.Exists(retired) ? retired : linuxAnchorTree;
+                    throw new NodeCommandException("uninstall_incomplete", $"Could not remove {left}: {error.Message}", inner: error);
+                }
+            }
+            else
+            {
+                NodeStoragePlacement.RemoveAnchorPointer(paths);
+                File.Delete(lockFile);
+                deferredFolders.Add(paths.Anchor);
+                foreach (var folder in deferredFolders.OrderByDescending(folder => folder.Length))
+                {
+                    if (!Directory.Exists(folder) || Directory.EnumerateFileSystemEntries(folder).Any()) continue;
+                    Directory.Delete(folder);
+                    removed.Add(folder);
+                }
             }
         }
         return new UninstallResult(removed, scheduled, leftovers);
@@ -205,6 +238,10 @@ public sealed class NodeInstaller(NodePaths paths, IExecutionHost host, INodeIns
             }
         }
     }
+
+    private string LinuxAnchorTree()
+        => paths.OwnedFolders().Where(folder => IsUnder(paths.Anchor, folder)).MinBy(folder => folder.Length)
+            ?? paths.Anchor;
 
     private string WriteShim(string bin)
     {
