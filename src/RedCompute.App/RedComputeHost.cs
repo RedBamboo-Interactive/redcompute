@@ -187,6 +187,8 @@ public static class RedComputeHost
                 Log($"[App] Added Jobs.NodeId in {added.TotalMilliseconds:0.#} ms");
             if (db.JobListIndexBuiltIn is { } built)
                 Log($"[App] Built the job list index {RedComputeDbContext.JobListIndex} in {built.TotalMilliseconds:0} ms");
+            if (db.JobConcurrencyIndexBuiltIn is { } concurrency)
+                Log($"[App] Built the job concurrency index {RedComputeDbContext.JobConcurrencyIndex} in {concurrency.TotalMilliseconds:0} ms");
             Log("[App] Database initialized");
         }
         catch (Exception ex)

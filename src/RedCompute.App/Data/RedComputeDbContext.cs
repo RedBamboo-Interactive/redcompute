@@ -195,6 +195,15 @@ public class RedComputeDbContext : DbContext
             cmd.ExecuteNonQuery();
             JobListIndexBuiltIn = timer.Elapsed;
         }
+
+        cmd.CommandText = $"SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = '{JobConcurrencyIndex}'";
+        if (cmd.ExecuteScalar() is null)
+        {
+            timer.Restart();
+            cmd.CommandText = CreateJobConcurrencyIndexSql;
+            cmd.ExecuteNonQuery();
+            JobConcurrencyIndexBuiltIn = timer.Elapsed;
+        }
     }
 
     /// <summary>
@@ -217,6 +226,20 @@ public class RedComputeDbContext : DbContext
     /// it already existed. Logged at boot.
     /// </summary>
     public TimeSpan? JobListIndexBuiltIn { get; private set; }
+
+    /// <summary>
+    /// The index the concurrency aggregate reads (GET /jobs/concurrency): every job that ended since a moment, with when it
+    /// started, its status, capability and node, without paging in its input or result.
+    /// </summary>
+    internal const string JobConcurrencyIndex = "IX_Jobs_Concurrency";
+
+    internal const string CreateJobConcurrencyIndexSql = """
+        CREATE INDEX IF NOT EXISTS IX_Jobs_Concurrency ON Jobs(
+            CompletedAt, StartedAt, Status, CapabilitySlug, NodeId, Confidential, Id)
+        """;
+
+    /// <summary>How long building <see cref="JobConcurrencyIndex"/> took, when this <see cref="MigrateSchema"/> built it; null when it already existed.</summary>
+    public TimeSpan? JobConcurrencyIndexBuiltIn { get; private set; }
 
     /// <summary>
     /// SQLite <c>json_extract</c>, for queries that must read one scalar out of a JSON column

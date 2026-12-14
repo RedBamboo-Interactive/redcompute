@@ -213,7 +213,65 @@ public static class GlobalEndpoints
             .WithParam("limit", "integer", description: "Max jobs to return", defaultValue: 50, location: ParamLocation.Query)
             .WithParam("offset", "integer", description: "Pagination offset", defaultValue: 0, location: ParamLocation.Query);
 
-        var jobDetailEndpoint = endpoints.MapGet("/jobs/{id:guid}",
+        endpoints.MapGet("/jobs/concurrency",
+            "How many jobs of each capability ran at once, bucket by bucket over [since, until): {since, until, bucketSeconds, buckets, now, "
+            + "capabilities: {<slug>: [{peak, byNode: {<nodeId>: jobs}, failures}, one per bucket]}}. A job is in flight from startedAt to "
+            + "completedAt (now while it runs); peak is the most in flight at any instant of the bucket and byNode its split at that instant; "
+            + "failures counts jobs that failed or timed out in the bucket. Only capabilities with activity are listed. An AI session open "
+            + "and waiting for input does not count, nor a job stamped in the future by a clock jump, nor a confidential job the caller "
+            + "may not read. Bucket i starts at since + i x bucketSeconds; the last one may end after until. 400 for an unreadable or "
+            + "reversed range, a range over 31 days, a bucket under 10 s or over 1000 buckets.",
+            (HttpContext ctx, string? since, string? until, int? bucketSeconds) =>
+        {
+            if (string.IsNullOrEmpty(since))
+                return Results.BadRequest(new { error = "since_required", message = "since is required" });
+            if (!JobTimeRange.TryParse(since, until, out var range, out var rangeError))
+                return rangeError!;
+            var now = DateTimeOffset.UtcNow;
+            var from = range.Since!.Value;
+            var to = range.Until ?? now;
+            if (to < from)
+                return Results.BadRequest(new { error = "invalid_range", message = "since must not be after until" });
+            if (to - from > JobConcurrency.MaxRange)
+                return Results.BadRequest(new { error = "range_too_long", message = "the range may cover at most 31 days" });
+            var bucket = TimeSpan.FromSeconds(bucketSeconds ?? 60);
+            if (bucket < JobConcurrency.MinBucket)
+                return Results.BadRequest(new { error = "invalid_bucket", message = "bucketSeconds must be at least 10" });
+            var count = JobConcurrency.BucketCount(from, to, bucket);
+            if (count > JobConcurrency.MaxBuckets)
+                return Results.BadRequest(new { error = "too_many_buckets", message = $"at most {JobConcurrency.MaxBuckets} buckets; use a larger bucketSeconds" });
+
+            var candidates = jobTracker.GetConcurrencyCandidates(from, from + bucket * count,
+                job => ComputeResourceAccess.CanReadJob(ctx, job));
+
+            // An open AI session waiting for input is not work in flight.
+            var running = candidates.Where(j => j.Status == JobStatus.Running).Select(j => j.Id).ToList();
+            var idle = new HashSet<Guid>();
+            if (running.Count > 0)
+            {
+                foreach (var ext in registry.FindProviders<IJobExtendedProvider>())
+                    foreach (var (id, sub) in ext.GetJobSubStatuses(running))
+                        if (sub is "Idle" or "Stopped" or "Error") idle.Add(id);
+            }
+
+            var series = JobConcurrency.Series(candidates, from, bucket, count, now,
+                now + JobTrackingService.FutureTimestampTolerance,
+                nodeId => (nodes is null ? nodeId : nodes.Resolve(nodeId)) ?? "", idle);
+            return Results.Ok(new
+            {
+                since = from.ToUniversalTime(),
+                until = to.ToUniversalTime(),
+                bucketSeconds = (int)bucket.TotalSeconds,
+                buckets = count,
+                now,
+                capabilities = series,
+            });
+        })
+            .WithParam("since", "string", required: true, description: "ISO 8601 instant: the first bucket starts here. A value with no offset is read as UTC.", location: ParamLocation.Query)
+            .WithParam("until", "string", description: "ISO 8601 instant: the end of the range (default now).", location: ParamLocation.Query)
+            .WithParam("bucketSeconds", "integer", description: "Bucket length in seconds, at least 10.", defaultValue: 60, location: ParamLocation.Query);
+
+        var jobDetailEndpoint =endpoints.MapGet("/jobs/{id:guid}",
             "Get job details with terminal, stage, parsed result, service-relative outputs, and navigational links. Opt in to digests of the original stored input and result strings. Stage values: admitted, waiting, executing, completed, failed, cancelled, skipped, timed_out.",
             async (Guid id, HttpContext ctx, bool? includeBodyDigests) =>
         {

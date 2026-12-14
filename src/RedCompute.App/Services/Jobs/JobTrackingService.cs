@@ -15,7 +15,7 @@ namespace RedCompute.App.Services.Jobs;
 public class JobTrackingService : IJobTracker
 {
     private static readonly JsonSerializerOptions JsonOptions = JobProvenance.JsonOptions;
-    private static readonly TimeSpan FutureTimestampTolerance = TimeSpan.FromMinutes(5);
+    internal static readonly TimeSpan FutureTimestampTolerance = TimeSpan.FromMinutes(5);
     private static readonly Expression<Func<JobRecord, JobRecord>> JobListProjection = j => new JobRecord
     {
         Id = j.Id,
@@ -880,6 +880,45 @@ public class JobTrackingService : IJobTracker
             SignalTerminal(job.Id);
         }
         return changed.Count;
+    }
+
+    /// <summary>
+    /// The jobs that can have been in flight, or ended, in [since, until): every Running job, plus every job that ended
+    /// at or after since. Read from <see cref="RedComputeDbContext.JobConcurrencyIndex"/> and the Status index alone,
+    /// so no job's input or result is paged in. A confidential job counts only when <paramref name="canRead"/> admits it.
+    /// </summary>
+    public List<JobConcurrencyCandidate> GetConcurrencyCandidates(
+        DateTimeOffset since, DateTimeOffset until, Func<JobRecord, bool>? canRead = null)
+    {
+        using var db = _dbFactory();
+        var to = until.ToUniversalTime();
+        var candidates = ConcurrencyCandidates(db.Jobs, since)
+            .ToList()
+            .Where(j => (j.StartedAt ?? j.CompletedAt) < to)
+            .ToList();
+
+        if (canRead is null || !candidates.Any(j => j.Confidential)) return candidates;
+        var confidentialIds = candidates.Where(j => j.Confidential).Select(j => j.Id).ToList();
+        var readable = db.Jobs
+            .Where(j => confidentialIds.Contains(j.Id))
+            .AsNoTracking()
+            .Select(JobListProjection)
+            .ToList()
+            .Where(canRead)
+            .Select(j => j.Id)
+            .ToHashSet();
+        return candidates.Where(j => !j.Confidential || readable.Contains(j.Id)).ToList();
+    }
+
+    /// <summary>The statement <see cref="GetConcurrencyCandidates"/> runs: Running jobs, and those that ended at or after since.</summary>
+    internal static IQueryable<JobConcurrencyCandidate> ConcurrencyCandidates(IQueryable<JobRecord> jobs, DateTimeOffset since)
+    {
+        // Stored timestamps are UTC round-trip text and compare as strings: the bound must be UTC too.
+        DateTimeOffset? from = since.ToUniversalTime();
+        return jobs
+            .Where(j => j.Status == JobStatus.Running || (j.CompletedAt != null && j.CompletedAt >= from))
+            .AsNoTracking()
+            .Select(j => new JobConcurrencyCandidate(j.Id, j.CapabilitySlug, j.Status, j.StartedAt, j.CompletedAt, j.NodeId, j.Confidential));
     }
 
     public (List<JobRecord> Items, int TotalCount) GetJobs(
