@@ -9,6 +9,42 @@ namespace RedCompute.Node.Tests;
 
 public sealed class RemoteWorkspaceFileSystemTests
 {
+    [Theory]
+    [InlineData(false, 24)]
+    [InlineData(true, 0)]
+    public void Workspace_anchor_stat_and_open_have_a_bounded_remote_request_count(bool child, int expectedRequests)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var agent = Guid.NewGuid();
+        var workspace = Guid.NewGuid();
+        var binding = new WorkspaceMountBinding(new SessionRuntimeScope("node", "sessions", "anchor", 0, "owner",
+            $"workspace:{agent:D}"), agent);
+        var entry = new WorkspaceProjectionEntry("", true, 0, DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch,
+            workspace, FileId: 59);
+        var reply = new WorkspaceProjectionReply(new(200),
+            JsonSerializer.SerializeToUtf8Bytes(entry, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        var calls = 0;
+        var filesystem = new RemoteWorkspaceFileSystem(binding, workspace, (request, _) =>
+        {
+            Assert.Equal(WorkspaceProjectionOperation.Stat, request.Operation);
+            Assert.Equal("", request.Path);
+            calls++;
+            return Task.FromResult(reply);
+        }, [], null, (_, _) => Task.FromResult(false), child: child);
+
+        var native = child ? @"\workspace" : @"\";
+        for (var i = 0; i < 12; i++)
+        {
+            byte[] descriptor = null!;
+            Assert.Equal(0, filesystem.GetSecurityByName(native, out var attributes, ref descriptor));
+            Assert.Equal(0x10u, attributes);
+            Assert.Equal(0, filesystem.Open(native, 0, 0, out _, out _, out var info, out _));
+            Assert.NotEqual(0UL, info.IndexNumber);
+        }
+        Assert.Equal(expectedRequests, calls);
+    }
+
     [Fact]
     public void Child_volume_paths_use_the_original_workspace_namespace_and_distinct_directory_id()
     {
@@ -33,7 +69,6 @@ public sealed class RemoteWorkspaceFileSystemTests
             Assert.Equal(WorkspaceProjectionOperation.Stat, request.Operation);
             WorkspaceProjectionEntry entry = request.Path switch
             {
-                "" => new("", true, 0, now, now, workspace, FileId: 59),
                 "CLAUDE.md" => new("CLAUDE.md", false, bytes.Length, now, now, FileId: 60),
                 "workspace/note.md" => new("note.md", false, bytes.Length, now, now, FileId: 61),
                 _ => throw new InvalidOperationException($"Unexpected kernel path {request.Path}."),
@@ -69,7 +104,6 @@ public sealed class RemoteWorkspaceFileSystemTests
 
         Assert.Equal(new[]
         {
-            (WorkspaceProjectionOperation.Stat, ""),
             (WorkspaceProjectionOperation.Stat, "CLAUDE.md"),
             (WorkspaceProjectionOperation.Read, "CLAUDE.md"),
             (WorkspaceProjectionOperation.Stat, "workspace/note.md"),

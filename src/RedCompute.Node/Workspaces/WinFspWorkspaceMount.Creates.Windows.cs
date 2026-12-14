@@ -161,12 +161,12 @@ internal sealed partial class RemoteWorkspaceFileSystem
         }
     }
 
-    private static ulong PageFileId(Guid pageId)
+    private static ulong PageFileId(Guid pageId, bool directory = false)
     {
         // Same stable file range and entity encoding as the authoritative kernel.
         Span<byte> identity = stackalloc byte[17];
         pageId.TryWriteBytes(identity[..16]);
-        identity[16] = 0;
+        identity[16] = directory ? (byte)1 : (byte)0;
         Span<byte> hash = stackalloc byte[32];
         SHA256.HashData(identity, hash);
         return (BinaryPrimitives.ReadUInt64LittleEndian(hash) & ((1UL << 61) - 1)) | (1UL << 61);

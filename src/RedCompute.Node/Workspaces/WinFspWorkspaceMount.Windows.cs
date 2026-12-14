@@ -93,6 +93,11 @@ internal sealed partial class RemoteWorkspaceFileSystem(
     private static readonly WorkspaceProjectionEntry VolumeRoot = new("", true, 0,
         DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, null, 0, false, 1);
 
+    // The child is part of the mount layout. Its identity comes from the authorized workspace probe.
+    // Its contents and all mutation checks still use fresh requests to the controller.
+    private readonly WorkspaceProjectionEntry _workspaceDirectory = new(WorkspaceMountControl.WorkspaceDirectory, true, 0,
+        VolumeRoot.Created, VolumeRoot.Updated, workspaceId, FileId: PageFileId(workspaceId, directory: true));
+
     public override int Init(object hostObject)
     {
         var host = (FileSystemHost)hostObject;
@@ -149,7 +154,7 @@ internal sealed partial class RemoteWorkspaceFileSystem(
             }
         }
 
-        var (status, entry) = volumeRoot ? (STATUS_SUCCESS, VolumeRoot) : StatWorkspacePath(path!);
+        var (status, entry) = volumeRoot ? (STATUS_SUCCESS, VolumeRoot) : StatVisiblePath(path!);
         if (entry is null) return status;
         var open = new OpenFile(path ?? "", entry) { IsVolumeRoot = volumeRoot };
         if (entry.Directory)
@@ -362,9 +367,7 @@ internal sealed partial class RemoteWorkspaceFileSystem(
         if (!open.Entry.Directory) return STATUS_NOT_A_DIRECTORY;
         if (open.IsVolumeRoot)
         {
-            var (status, entry) = StatWorkspacePath("");
-            if (entry is null) return status;
-            open.Listing = [entry with { Name = WorkspaceMountControl.WorkspaceDirectory }];
+            open.Listing ??= [_workspaceDirectory];
         }
         else if (open.Listing is null || marker is null)
         {
@@ -413,7 +416,10 @@ internal sealed partial class RemoteWorkspaceFileSystem(
 
     private (int Status, WorkspaceProjectionEntry? Entry) StatNativePath(string fileName)
         => IsVolumeRoot(fileName) ? (STATUS_SUCCESS, VolumeRoot)
-            : WorkspacePath(fileName) is { } path ? StatWorkspacePath(path) : (STATUS_OBJECT_NAME_NOT_FOUND, null);
+            : WorkspacePath(fileName) is { } path ? StatVisiblePath(path) : (STATUS_OBJECT_NAME_NOT_FOUND, null);
+
+    private (int Status, WorkspaceProjectionEntry? Entry) StatVisiblePath(string path)
+        => child && path.Length == 0 ? (STATUS_SUCCESS, _workspaceDirectory) : StatWorkspacePath(path);
 
     private (int Status, WorkspaceProjectionEntry? Entry) StatWorkspacePath(string path)
     {
