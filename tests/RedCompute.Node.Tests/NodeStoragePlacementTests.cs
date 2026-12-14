@@ -170,13 +170,15 @@ public sealed class NodeStoragePlacementTests : IDisposable
         using (NodeStorageRoots.Reserve(_home.Paths.Anchor))
         {
             Assert.Equal(original, scratch.Prepare("node", "runtime", "original", 0));
-            creation = Task.Run(() =>
+            // Keep the contender independent of the test runner's thread pool during the full suite.
+            creation = Task.Factory.StartNew(() =>
             {
                 attempted.SetResult();
                 return scratch.Prepare("node", "runtime", "new", 0);
-            });
-            await attempted.Task.WaitAsync(TimeSpan.FromSeconds(1));
-            Assert.False(creation.IsCompleted);
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            await attempted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var pending = Task.Delay(TimeSpan.FromMilliseconds(100));
+            Assert.Same(pending, await Task.WhenAny(creation, pending));
         }
         Assert.Equal(await creation.WaitAsync(TimeSpan.FromSeconds(3)), scratch.ReadActive("node", "runtime", "new", 0));
     }
