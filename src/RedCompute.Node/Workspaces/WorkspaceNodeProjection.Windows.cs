@@ -43,7 +43,8 @@ internal sealed class WorkspaceNodeProjection(
         => !string.IsNullOrWhiteSpace(directory) && File.Exists(Path.Combine(directory, "bin", "winfsp-x64.dll"));
 
     public static bool IsControlVerb(string? verb)
-        => verb is WorkspaceMountControl.Probe or WorkspaceMountControl.Prepare or WorkspaceMountControl.Release;
+        => verb is WorkspaceMountControl.Probe or WorkspaceMountControl.Prepare or WorkspaceMountControl.PrepareChild
+            or WorkspaceMountControl.Release;
 
     public async Task<JsonObject> HandleControlAsync(JsonObject message, CancellationToken ct)
     {

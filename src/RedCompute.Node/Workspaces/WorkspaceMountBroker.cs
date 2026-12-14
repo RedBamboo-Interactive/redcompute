@@ -7,7 +7,7 @@ internal sealed class WorkspaceMountBroker(
     string nodeId,
     Func<bool> isAvailable,
     Func<WorkspaceMountBinding, CancellationToken, Task<Guid?>> authorize,
-    Func<WorkspaceMountBinding, Guid, CancellationToken, Task<IWorkspaceMount?>> mount) : IAsyncDisposable
+    Func<WorkspaceMountControlRequest, Guid, CancellationToken, Task<IWorkspaceMount?>> mount) : IAsyncDisposable
 {
     private readonly SemaphoreSlim _changes = new(1, 1);
     private readonly Dictionary<WorkspaceMountBinding, IWorkspaceMount> _active = [];
@@ -28,18 +28,19 @@ internal sealed class WorkspaceMountBroker(
                 case WorkspaceMountControl.Probe:
                     if (!isAvailable()) return new(false, binding);
                     return request.CurrentPath is null ? new(true, binding)
-                        : existing is { IsMounted: true } && PathsEqual(existing.Path, request.CurrentPath)
+                        : existing is { IsMounted: true } && WorkspaceMountControl.PathsEqual(existing.Path, request.CurrentPath)
                             ? new(true, binding, existing.Path) : new(false, binding);
                 case WorkspaceMountControl.Prepare:
+                case WorkspaceMountControl.PrepareChild:
                     if (!isAvailable() || await authorize(binding, ct) is not { } workspaceId || workspaceId == Guid.Empty)
                         return new(false, binding);
                     if (existing is { IsMounted: true })
-                        return existing.WorkspaceId == workspaceId ? new(true, binding, existing.Path) : new(false, binding);
+                        return MatchesRequest(existing, workspaceId, request) ? new(true, binding, existing.Path) : new(false, binding);
                     if (existing is not null)
                         await UnmountAsync(binding, existing);
-                    var projected = await mount(binding, workspaceId, ct);
+                    var projected = await mount(request, workspaceId, ct);
                     if (projected is null) return new(false, binding);
-                    if (projected.WorkspaceId != workspaceId || !projected.IsMounted || !Path.IsPathFullyQualified(projected.Path))
+                    if (!projected.IsMounted || !MatchesRequest(projected, workspaceId, request))
                     {
                         await projected.DisposeAsync();
                         return new(false, binding);
@@ -86,17 +87,10 @@ internal sealed class WorkspaceMountBroker(
         }
     }
 
-    private static bool PathsEqual(string a, string b)
-    {
-        if (!Path.IsPathFullyQualified(a) || !Path.IsPathFullyQualified(b)) return false;
-        try
-        {
-            return string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(a)),
-                Path.TrimEndingDirectorySeparator(Path.GetFullPath(b)),
-                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
-        }
-        catch (ArgumentException) { return false; }
-    }
+    private static bool MatchesRequest(IWorkspaceMount mount, Guid workspaceId, WorkspaceMountControlRequest request)
+        => mount.WorkspaceId == workspaceId && Path.IsPathFullyQualified(mount.Path)
+           && WorkspaceMountControl.IsChildPath(mount.Path) == (request.Verb == WorkspaceMountControl.PrepareChild)
+           && (request.CurrentPath is null || WorkspaceMountControl.PathsEqual(mount.Path, request.CurrentPath));
 }
 
 internal interface IWorkspaceMount : IAsyncDisposable

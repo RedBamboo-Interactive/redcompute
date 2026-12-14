@@ -748,6 +748,7 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
         {
             Assert.Equal(new WorkspaceMountBinding(scope, agent), request.Binding);
             Assert.Equal(WorkspaceMountControl.Prepare, request.Verb);
+            Assert.Equal(prepares == 0 ? null : originalPath, request.CurrentPath);
             prepares++;
             Directory.CreateDirectory(projectedPath);
             return Task.FromResult<WorkspaceMountControlReply?>(new(true, request.Binding, projectedPath));
@@ -802,7 +803,10 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
         scratch.SetRoot(Path.Combine(_root, "node-scratch"));
         var attachments = new InputAttachmentStore(_config, Path.Combine(_root, "bytes"), Path.Combine(_root, "input.db"));
         var queue = new SessionInputQueueStore(_config, attachments);
-        var preparer = new NoticeFixturePreparer(_root);
+        var volumePath = Path.Combine(_root, "projected");
+        var launchPath = claude ? Path.Combine(volumePath, WorkspaceMountControl.WorkspaceDirectory) : volumePath;
+        Directory.CreateDirectory(launchPath);
+        var preparer = new NoticeFixturePreparer(launchPath);
         var registry = new CapabilityRegistry();
         var delivery = new SessionInputQueueService(queue, attachments, registry, null!, new WebSocketBroadcaster(), (_, _) => { })
         {
@@ -822,6 +826,8 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
         var start = new RemoteSessionLifecycleRequest("revision", "probe", LaunchTarget: target);
         var accepted = await runtime.ApplyAsync(SessionRuntimeOperation.Start, Grant(SessionRuntimeOperation.Start, "start", start));
         Assert.Equal(201, accepted.Status);
+        Assert.Equal(claude, preparer.PreferredChild);
+        Assert.Equal(launchPath, probe.Info!.ProjectPath);
         var thread = JsonSerializer.Deserialize<RemoteSessionLifecycleThread>(accepted.Body, Json)!;
         probe.KeepInputActive = true;
         probe.ExactSteeringTurn = claude ? null : "original-native-turn";
@@ -915,7 +921,7 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
                 Content = new StringContent(JsonSerializer.Serialize(new
                 {
                     session_id = native ?? thread.NativeThreadId, hook_event_name = hookEvent, tool_use_id = toolUse,
-                    tool_name = "Write", cwd = _root, tool_input = new { file_path = Path.Combine(_root, path) },
+                    tool_name = "Write", cwd = launchPath, tool_input = new { file_path = Path.Combine(launchPath, path) },
                 }), System.Text.Encoding.UTF8, "application/json"),
             };
             message.Headers.Add(ClaudeWorkspaceSaveHook.Header, token);
@@ -924,7 +930,7 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
         }
 
         RemoteSessionRuntimeWorkspace Workspace(SessionRuntimeScope current, RemoteSessionLifecycleRequest command)
-            => new(current.OwnerId, current.AccessScope, command.Revision, _root, "probe", provider, new("ask", "ask"), null);
+            => new(current.OwnerId, current.AccessScope, command.Revision, launchPath, "probe", provider, new("ask", "ask"), null);
 
         SessionRuntimeGrant Grant(SessionRuntimeOperation kind, string id, object request)
             => SessionRuntimeGrant.Issue(controller, scope, kind, id, DateTimeOffset.UtcNow.AddSeconds(30),
@@ -948,9 +954,14 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
     private sealed class NoticeFixturePreparer(string path) : IRemoteSessionWorkspacePreparer
     {
         internal bool Ready { get; set; } = true;
+        internal bool? PreferredChild { get; private set; }
         public bool IsReady(SessionRuntimeScope scope, WorkspacePlacement workspace, string? currentPath) => Ready;
-        public Task<string?> PrepareAsync(SessionRuntimeScope scope, WorkspacePlacement workspace, CancellationToken ct)
-            => Task.FromResult<string?>(path);
+        public Task<string?> PrepareAsync(SessionRuntimeScope scope, WorkspacePlacement workspace, string? currentPath,
+            bool preferChild, CancellationToken ct)
+        {
+            PreferredChild = preferChild;
+            return Task.FromResult<string?>(path);
+        }
     }
 
     public class NoticeContainment : DispatchProxy

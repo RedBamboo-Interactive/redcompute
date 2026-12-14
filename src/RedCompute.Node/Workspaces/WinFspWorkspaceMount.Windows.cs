@@ -21,7 +21,7 @@ internal sealed class WinFspWorkspaceMount(FileSystemHost host, Guid workspaceId
     public string Path => path;
     public bool IsMounted => Volatile.Read(ref _host) is not null;
 
-    internal static IWorkspaceMount? Open(NodePaths paths, WorkspaceMountBinding binding, Guid workspaceId,
+    internal static IWorkspaceMount? Open(NodePaths paths, WorkspaceMountControlRequest control, Guid workspaceId,
         Func<WorkspaceProjectionRequest, CancellationToken, Task<WorkspaceProjectionReply>> request,
         WorkspaceCommitter? committer, Func<WorkspaceSaveFailure, CancellationToken, Task<bool>> publishFailure)
     {
@@ -32,20 +32,24 @@ internal sealed class WinFspWorkspaceMount(FileSystemHost host, Guid workspaceId
         if (parent.Exists) parent.SetAccessControl(security);
         else parent.Create(security);
 
+        var binding = control.Binding;
+        var child = control.Verb == WorkspaceMountControl.PrepareChild;
         var name = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(binding))).ToLowerInvariant();
         var path = System.IO.Path.Combine(parent.FullName, name);
+        var workingDirectory = child ? System.IO.Path.Combine(path, WorkspaceMountControl.WorkspaceDirectory) : path;
+        if (control.CurrentPath is { } expected && !WorkspaceMountControl.PathsEqual(workingDirectory, expected)) return null;
         var target = new DirectoryInfo(path);
         if (target.Exists || target.LinkTarget is not null || File.Exists(path)) return null;
 
         // The on-disk ACL has the owner and primary group WinFsp needs in its descriptor.
         var descriptor = parent.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner | AccessControlSections.Group);
         var fileSystem = new RemoteWorkspaceFileSystem(binding, workspaceId, request, descriptor.GetSecurityDescriptorBinaryForm(),
-            committer, publishFailure);
+            committer, publishFailure, child);
         var host = new FileSystemHost(fileSystem);
         try
         {
             if (host.Preflight(path) >= 0 && host.Mount(path, null, false, 0) >= 0)
-                return new WinFspWorkspaceMount(host, workspaceId, path);
+                return new WinFspWorkspaceMount(host, workspaceId, workingDirectory);
         }
         catch (Exception)
         {
@@ -75,7 +79,8 @@ internal sealed partial class RemoteWorkspaceFileSystem(
     Func<WorkspaceProjectionRequest, CancellationToken, Task<WorkspaceProjectionReply>> request,
     byte[] security,
     WorkspaceCommitter? committer,
-    Func<WorkspaceSaveFailure, CancellationToken, Task<bool>> publishFailure) : FileSystemBase
+    Func<WorkspaceSaveFailure, CancellationToken, Task<bool>> publishFailure,
+    bool child = false) : FileSystemBase
 {
     private const uint DirectoryAttribute = 0x10;
     private const uint ReadOnlyAttribute = 0x01;
@@ -85,6 +90,8 @@ internal sealed partial class RemoteWorkspaceFileSystem(
     private const uint WritableAccess = DeleteAccess | 0x100 | 0x10 | WriteDataAccess;
     private const int AllocationUnit = 4096;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private static readonly WorkspaceProjectionEntry VolumeRoot = new("", true, 0,
+        DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, null, 0, false, 1);
 
     public override int Init(object hostObject)
     {
@@ -109,7 +116,7 @@ internal sealed partial class RemoteWorkspaceFileSystem(
 
     public override int GetSecurityByName(string fileName, out uint fileAttributes, ref byte[] securityDescriptor)
     {
-        var (status, entry) = Stat(fileName);
+        var (status, entry) = StatNativePath(fileName);
         fileAttributes = entry is null ? 0 : Info(entry).FileAttributes;
         if (status == STATUS_SUCCESS && securityDescriptor is not null) securityDescriptor = security;
         return status;
@@ -128,8 +135,10 @@ internal sealed partial class RemoteWorkspaceFileSystem(
         fileDesc = null!;
         fileInfo = default;
         normalizedName = fileName;
-        var path = Relative(fileName);
-        if (_temporaryFiles.TryGetValue(path, out var transient))
+        var volumeRoot = IsVolumeRoot(fileName);
+        var path = WorkspacePath(fileName);
+        if (path is null && !volumeRoot) return STATUS_OBJECT_NAME_NOT_FOUND;
+        if (path is not null && _temporaryFiles.TryGetValue(path, out var transient))
         {
             lock (transient)
             {
@@ -140,9 +149,9 @@ internal sealed partial class RemoteWorkspaceFileSystem(
             }
         }
 
-        var (status, entry) = Stat(fileName);
+        var (status, entry) = volumeRoot ? (STATUS_SUCCESS, VolumeRoot) : StatWorkspacePath(path!);
         if (entry is null) return status;
-        var open = new OpenFile(path, entry);
+        var open = new OpenFile(path ?? "", entry) { IsVolumeRoot = volumeRoot };
         if (entry.Directory)
         {
             // Win32 opens the destination's parent with FILE_ADD_FILE before a rename.
@@ -171,16 +180,16 @@ internal sealed partial class RemoteWorkspaceFileSystem(
             byte[] initial = [];
             if (entry.Size > 0)
             {
-                (status, initial) = Exchange(new(binding, WorkspaceProjectionOperation.Read, path, Length: (int)entry.Size));
+                (status, initial) = Exchange(new(binding, WorkspaceProjectionOperation.Read, open.Path, Length: (int)entry.Size));
                 if (status != STATUS_SUCCESS) return status;
                 if (initial.LongLength != entry.Size) return STATUS_UNEXPECTED_IO_ERROR;
             }
-            open.Write = new WorkspaceBufferedWrite(committer!, new(binding, WorkspaceProjectionOperation.Commit, path,
+            open.Write = new WorkspaceBufferedWrite(committer!, new(binding, WorkspaceProjectionOperation.Commit, open.Path,
                 OperationId: Guid.NewGuid(), PageId: entry.PageId, BaseRevision: entry.Revision, WorkspaceId: workspaceId), initial);
             open.Writer = writer;
         }
         if (writer is not null)
-            RememberOpen(writer.Value, path, entry);
+            RememberOpen(writer.Value, open.Path, entry);
         fileNode = open;
         fileInfo = OpenInfo(open);
         return STATUS_SUCCESS;
@@ -351,7 +360,13 @@ internal sealed partial class RemoteWorkspaceFileSystem(
         bytesTransferred = 0;
         var open = (OpenFile)fileNode;
         if (!open.Entry.Directory) return STATUS_NOT_A_DIRECTORY;
-        if (open.Listing is null || marker is null)
+        if (open.IsVolumeRoot)
+        {
+            var (status, entry) = StatWorkspacePath("");
+            if (entry is null) return status;
+            open.Listing = [entry with { Name = WorkspaceMountControl.WorkspaceDirectory }];
+        }
+        else if (open.Listing is null || marker is null)
         {
             var entries = new List<WorkspaceProjectionEntry>();
             long next = 0;
@@ -396,9 +411,12 @@ internal sealed partial class RemoteWorkspaceFileSystem(
     public override void Close(object fileNode, object fileDesc)
         => ((OpenFile)fileNode).Buffer?.Dispose();
 
-    private (int Status, WorkspaceProjectionEntry? Entry) Stat(string fileName)
+    private (int Status, WorkspaceProjectionEntry? Entry) StatNativePath(string fileName)
+        => IsVolumeRoot(fileName) ? (STATUS_SUCCESS, VolumeRoot)
+            : WorkspacePath(fileName) is { } path ? StatWorkspacePath(path) : (STATUS_OBJECT_NAME_NOT_FOUND, null);
+
+    private (int Status, WorkspaceProjectionEntry? Entry) StatWorkspacePath(string path)
     {
-        var path = Relative(fileName);
         if (_temporaryFiles.TryGetValue(path, out var transient))
         {
             lock (transient)
@@ -445,7 +463,17 @@ internal sealed partial class RemoteWorkspaceFileSystem(
     private static bool ValidEntry(WorkspaceProjectionEntry entry)
         => entry.FileId > 0 && entry.Size >= 0 && entry.Created.Year >= 1601 && entry.Updated.Year >= 1601;
 
-    private static string Relative(string nativePath) => nativePath.Trim('\\').Replace('\\', '/');
+    private bool IsVolumeRoot(string nativePath) => child && nativePath.Trim('\\').Length == 0;
+
+    private string? WorkspacePath(string nativePath)
+    {
+        var relative = nativePath.Trim('\\').Replace('\\', '/');
+        if (!child) return relative;
+        const string directory = WorkspaceMountControl.WorkspaceDirectory;
+        if (string.Equals(relative, directory, StringComparison.OrdinalIgnoreCase)) return "";
+        return relative.StartsWith(directory + "/", StringComparison.OrdinalIgnoreCase)
+            ? relative[(directory.Length + 1)..] : null;
+    }
 
     private bool CanWrite(WorkspaceProjectionEntry entry) => committer is not null && entry is
         { Directory: false, Writable: true, PageId: { } id, Revision: > 0, Size: <= WorkspaceProjectionProtocol.MaxBodyBytes }
@@ -477,6 +505,7 @@ internal sealed partial class RemoteWorkspaceFileSystem(
         internal WorkspaceProjectionEntry Entry = entry;
         internal WorkspaceBufferedWrite? Write;
         internal bool Temporary;
+        internal bool IsVolumeRoot;
         internal WorkspaceProjectionEntry? ObservedTarget;
         internal (int Pid, long CreatedUtcTicks, DateTimeOffset OpenedAt)? Writer;
         internal bool Reported;

@@ -27,11 +27,11 @@ internal sealed partial class RemoteWorkspaceFileSystem
         fileDesc = null!;
         fileInfo = default;
         normalizedName = fileName;
-        var path = Relative(fileName);
-        if (!WorkspaceProjectionProtocol.ValidPath(path, allowRoot: false))
+        var path = WorkspacePath(fileName);
+        if (path is null || !WorkspaceProjectionProtocol.ValidPath(path, allowRoot: false))
             return STATUS_OBJECT_NAME_INVALID;
 
-        var (status, _) = Stat(fileName);
+        var (status, _) = StatWorkspacePath(path);
         if (status == STATUS_SUCCESS) return STATUS_OBJECT_NAME_COLLISION;
         if (status != STATUS_OBJECT_NAME_NOT_FOUND) return status;
         if (committer is null || (createOptions & FILE_DIRECTORY_FILE) != 0)
@@ -50,7 +50,7 @@ internal sealed partial class RemoteWorkspaceFileSystem
         {
             // Stat can rule out a generated file. Only a prior open by the writer can authorize replacement.
             observed = ObservedTarget(writer, targetPath);
-            var (targetStatus, target) = Stat(targetPath);
+            var (targetStatus, target) = StatWorkspacePath(targetPath);
             if (targetStatus == STATUS_SUCCESS && (target is null || !CanWrite(target)))
                 return STATUS_ACCESS_DENIED;
             if (targetStatus is not (STATUS_SUCCESS or STATUS_OBJECT_NAME_NOT_FOUND))
@@ -68,7 +68,7 @@ internal sealed partial class RemoteWorkspaceFileSystem
         {
             var separator = targetPath.LastIndexOf('/');
             var parentPath = separator < 0 ? "" : targetPath[..separator];
-            var (parentStatus, parent) = Stat(parentPath);
+            var (parentStatus, parent) = StatWorkspacePath(parentPath);
             if (parentStatus != STATUS_SUCCESS) return parentStatus;
             if (parent is not { Directory: true, PageId: { } parentId } || parentId == Guid.Empty)
                 return STATUS_ACCESS_DENIED;
@@ -108,8 +108,8 @@ internal sealed partial class RemoteWorkspaceFileSystem
         lock (open)
         {
             if (!open.Temporary || open.Write is not { } write
-                || !string.Equals(open.Path, Relative(fileName), StringComparison.OrdinalIgnoreCase)
-                || !string.Equals(write.TargetPath, Relative(newFileName), StringComparison.OrdinalIgnoreCase))
+                || !string.Equals(open.Path, WorkspacePath(fileName), StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(write.TargetPath, WorkspacePath(newFileName), StringComparison.OrdinalIgnoreCase))
                 return STATUS_ACCESS_DENIED;
 
             if (!replaceIfExists && open.ObservedTarget is not null)

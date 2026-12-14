@@ -41,7 +41,8 @@ internal sealed record RemoteSessionRuntimeWorkspace(string OwnerId, string Refe
 internal interface IRemoteSessionWorkspacePreparer
 {
     bool IsReady(SessionRuntimeScope scope, WorkspacePlacement workspace, string? currentPath);
-    Task<string?> PrepareAsync(SessionRuntimeScope scope, WorkspacePlacement workspace, CancellationToken ct);
+    Task<string?> PrepareAsync(SessionRuntimeScope scope, WorkspacePlacement workspace, string? currentPath,
+        bool preferChild, CancellationToken ct);
 }
 
 internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueStore queue,
@@ -245,19 +246,20 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
             if (scratchDirectory is null) return Error(503, "node_scratch_unavailable");
             workspace = workspace with { ProjectPath = scratchDirectory };
         }
+        var provider = workspace.Provider;
+        var session = provider.GetSessionInfo(runtimeId);
+        var needsHook = RequiresClaudeSaveHook(workspace, request.LaunchTarget);
         if (request.LaunchTarget?.Workspace is { } targetWorkspace)
         {
-            var projected = await workspacePreparer!.PrepareAsync(scope, targetWorkspace, CancellationToken.None);
+            var projected = await workspacePreparer!.PrepareAsync(scope, targetWorkspace, session?.ProjectPath,
+                preferChild: needsHook, CancellationToken.None);
             if (!SessionScratch.TryResolveDirectory(_host, projected, out var directory))
                 return Error(503, "workspace_unavailable");
             workspace = workspace with { ProjectPath = directory! };
         }
 
-        var provider = workspace.Provider;
-        var session = provider.GetSessionInfo(runtimeId);
         if (session is null)
         {
-            var needsHook = RequiresClaudeSaveHook(workspace, request.LaunchTarget);
             var saveHook = needsHook ? IssueClaudeSaveHook(scope, request.LaunchTarget, runtimeId) : null;
             if (needsHook && saveHook is null)
                 return Error(503, "workspace_save_hook_unavailable");
@@ -308,7 +310,8 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
         if ((resumeProvider || session.Status is SessionStatus.Idle or SessionStatus.Active)
             && request.LaunchTarget?.Workspace is { } targetWorkspace)
         {
-            var projected = await workspacePreparer!.PrepareAsync(grant.Scope, targetWorkspace, CancellationToken.None);
+            var projected = await workspacePreparer!.PrepareAsync(grant.Scope, targetWorkspace, session.ProjectPath,
+                preferChild: false, CancellationToken.None);
             if (!SessionScratch.TryResolveDirectory(_host, projected, out var directory) || directory != workspace.ProjectPath)
                 return Error(503, "workspace_unavailable");
         }

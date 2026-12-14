@@ -7,6 +7,8 @@ public static class WorkspaceMountControl
 {
     public const string Probe = "workspace-probe";
     public const string Prepare = "workspace-prepare";
+    public const string PrepareChild = "workspace-prepare-child";
+    public const string WorkspaceDirectory = "workspace";
     public const string Release = "workspace-release";
     public const int MaxMessageBytes = 64 * 1024;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -14,6 +16,22 @@ public static class WorkspaceMountControl
     public static bool IsPipeName(string? value)
         => value is { Length: > 10 and <= 200 } && value.StartsWith("leaf-node-", StringComparison.Ordinal)
             && value.All(c => char.IsAsciiLetterOrDigit(c) || c == '-');
+
+    public static bool IsChildPath(string path)
+        => string.Equals(Path.GetFileName(Path.TrimEndingDirectorySeparator(path)), WorkspaceDirectory,
+            StringComparison.OrdinalIgnoreCase);
+
+    public static bool PathsEqual(string a, string? b)
+    {
+        if (!Path.IsPathFullyQualified(a) || !Path.IsPathFullyQualified(b ?? "")) return false;
+        try
+        {
+            return string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(a)),
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(b!)),
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        }
+        catch (ArgumentException) { return false; }
+    }
 
     public static async Task<WorkspaceMountControlReply?> SendAsync(Stream stream, WorkspaceMountControlRequest request,
         CancellationToken ct)

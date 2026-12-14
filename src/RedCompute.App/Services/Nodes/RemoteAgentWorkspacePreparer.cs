@@ -25,12 +25,13 @@ internal sealed class RemoteAgentWorkspacePreparer(
         try
         {
             var reply = task.WaitAsync(deadline.Token).GetAwaiter().GetResult();
-            return reply is { Ready: true } && (currentPath is null || PathsEqual(currentPath, reply.Path));
+            return reply is { Ready: true } && (currentPath is null || WorkspaceMountControl.PathsEqual(currentPath, reply.Path));
         }
         catch (OperationCanceledException) { return false; }
     }
 
-    public async Task<string?> PrepareAsync(SessionRuntimeScope scope, WorkspacePlacement workspace, CancellationToken ct)
+    public async Task<string?> PrepareAsync(SessionRuntimeScope scope, WorkspacePlacement workspace, string? currentPath,
+        bool preferChild, CancellationToken ct)
     {
         var binding = new WorkspaceMountBinding(scope, workspace.AgentId);
         if (!binding.Matches(scope.NodeId)) return null;
@@ -38,10 +39,15 @@ internal sealed class RemoteAgentWorkspacePreparer(
         deadline.CancelAfter(TimeSpan.FromSeconds(8));
         try
         {
-            var reply = await RequestAsync(WorkspaceMountControl.Prepare, binding, null, deadline.Token)
+            // A durable session keeps the exact cwd it was started in. The preference is only for new launches.
+            var useChild = currentPath is null ? preferChild : WorkspaceMountControl.IsChildPath(currentPath);
+            var verb = useChild ? WorkspaceMountControl.PrepareChild : WorkspaceMountControl.Prepare;
+            var reply = await RequestAsync(verb, binding, currentPath, deadline.Token)
                 .WaitAsync(deadline.Token).ConfigureAwait(false);
-            return reply is { Ready: true, Path: { } path } && Path.IsPathFullyQualified(path)
-                ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)) : null;
+            if (reply is not { Ready: true, Path: { } path } || !Path.IsPathFullyQualified(path)) return null;
+            var prepared = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+            return useChild == WorkspaceMountControl.IsChildPath(prepared)
+                && (currentPath is null || WorkspaceMountControl.PathsEqual(currentPath, prepared)) ? prepared : null;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
         catch (ArgumentException) { return null; }
@@ -59,18 +65,6 @@ internal sealed class RemoteAgentWorkspacePreparer(
         {
             return null;
         }
-    }
-
-    private static bool PathsEqual(string currentPath, string? prepared)
-    {
-        if (!Path.IsPathFullyQualified(currentPath) || !Path.IsPathFullyQualified(prepared ?? "")) return false;
-        try
-        {
-            return string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(currentPath)),
-                Path.TrimEndingDirectorySeparator(Path.GetFullPath(prepared!)),
-                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
-        }
-        catch (ArgumentException) { return false; }
     }
 
     private static async Task<WorkspaceMountControlReply?> ExchangeWithNodeAsync(string pipeName,

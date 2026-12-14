@@ -26,4 +26,7 @@
   <ItemGroup>
     <Compile Include="..\Shared\PlatformFacts.cs" Link="Shared\PlatformFacts.cs" />
   </ItemGroup>
+  <ItemGroup Condition="'$(LeafTargetOs)' != 'windows'">
+    <Compile Remove="RemoteWorkspaceFileSystemTests.Windows.cs" />
+  </ItemGroup>
 </Project>

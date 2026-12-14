@@ -50,6 +50,39 @@ public sealed class WorkspaceMountBrokerTests
         Assert.False(volume.IsMounted);
     }
 
+    [Fact]
+    public async Task Child_mount_requires_the_same_layout_and_exact_cwd_for_reuse()
+    {
+        var agent = Guid.NewGuid();
+        var workspace = Guid.NewGuid();
+        var binding = new WorkspaceMountBinding(new SessionRuntimeScope("node", "runtime", "session", 0,
+            "owner", $"workspace:{agent:D}"), agent);
+        var mount = Path.GetFullPath("fixture-mount");
+        var child = Path.Combine(mount, WorkspaceMountControl.WorkspaceDirectory);
+        var count = 0;
+        await using var broker = new WorkspaceMountBroker("node", () => true, (_, _) => Task.FromResult<Guid?>(workspace),
+            (request, id, _) =>
+            {
+                Assert.Equal(WorkspaceMountControl.PrepareChild, request.Verb);
+                count++;
+                return Task.FromResult<IWorkspaceMount?>(new TestVolume(id, child));
+            });
+
+        Task<WorkspaceMountControlReply> Call(string verb, string? path = null)
+            => broker.HandleAsync(new(verb, binding, path), default);
+
+        Assert.Equal(child, (await Call(WorkspaceMountControl.PrepareChild)).Path);
+        Assert.Equal(child, (await Call(WorkspaceMountControl.PrepareChild, child)).Path);
+        Assert.False((await Call(WorkspaceMountControl.PrepareChild, mount)).Ready);
+        Assert.False((await Call(WorkspaceMountControl.Prepare, mount)).Ready);
+        Assert.True((await Call(WorkspaceMountControl.Probe, child)).Ready);
+        Assert.Equal(1, count);
+
+        Assert.True((await Call(WorkspaceMountControl.Release)).Ready);
+        Assert.Equal(child, (await Call(WorkspaceMountControl.PrepareChild, child)).Path);
+        Assert.Equal(2, count);
+    }
+
     private sealed class TestVolume(Guid workspaceId, string path) : IWorkspaceMount
     {
         public Guid WorkspaceId => workspaceId;
