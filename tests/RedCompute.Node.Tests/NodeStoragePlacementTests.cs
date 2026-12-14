@@ -1,3 +1,4 @@
+using System.Text.Json;
 using RedCompute.Core.Storage;
 using RedCompute.Node.Reports;
 using RedCompute.Node.Workspaces;
@@ -10,6 +11,64 @@ namespace RedCompute.Node.Tests;
 public sealed class NodeStoragePlacementTests : IDisposable
 {
     private readonly NodeHome _home = new("node-storage-placement");
+
+    [Fact]
+    public void A_missing_placement_record_keeps_the_factory_roots()
+    {
+        var paths = _home.Paths;
+        var placement = NodeStoragePlacement.Read(paths);
+
+        Assert.Equal(0, placement.Generation);
+        Assert.Null(placement.DataRoot);
+        Assert.Equal(paths, placement.Resolve(paths));
+        var location = Assert.Single(placement.Locations(paths));
+        Assert.Equal(paths.WorkspaceMounts, location.MountRoot);
+        Assert.Equal(paths.WorkspaceRecovery, location.RecoveryRoot);
+        var protectedRoots = NodeStorageRoots.Read(paths.Anchor);
+        Assert.Contains(new NodeProtectedStorageRoot(NodeStorageRootKind.WorkspaceMount, location.MountRoot), protectedRoots);
+        Assert.Contains(new NodeProtectedStorageRoot(NodeStorageRootKind.WorkspaceRecovery, location.RecoveryRoot), protectedRoots);
+        Assert.False(File.Exists(NodeStoragePlacement.SettingsPath(paths)));
+    }
+
+    [Theory]
+    [InlineData("{")]
+    [InlineData("{\"generation\":1}")]
+    [InlineData("{\"version\":1}")]
+    public void An_unreadable_or_incomplete_placement_record_never_replaces_the_existing_state(string content)
+    {
+        var settings = PutPlacementFixture(content);
+        var target = Sibling("new-data");
+
+        Assert.Throws<JsonException>(() => NodeStoragePlacement.FirstInstall(_home.Paths, target));
+        Assert.Equal(content, File.ReadAllText(settings));
+        Assert.False(Directory.Exists(target));
+    }
+
+    [Theory]
+    [InlineData("{\"version\":2,\"generation\":1}")]
+    [InlineData("{\"version\":1,\"generation\":0}")]
+    [InlineData("{\"version\":1,\"generation\":1,\"currentWorkspaceLocationId\":\"00000000000000000000000000000000\"}")]
+    public void An_unsupported_placement_record_cannot_select_factory_storage(string content)
+    {
+        var settings = PutPlacementFixture(content);
+
+        Assert.Throws<InvalidDataException>(() => NodeStoragePlacement.Read(_home.Paths));
+        Assert.Equal(content, File.ReadAllText(settings));
+    }
+
+    [Fact]
+    public void An_interrupted_first_write_refuses_factory_fallback()
+    {
+        var paths = _home.Paths;
+        var settings = NodeStoragePlacement.SettingsPath(paths);
+        Directory.CreateDirectory(paths.Anchor);
+        var pending = $"{settings}.{Guid.NewGuid():N}.tmp";
+        File.WriteAllText(pending, """{"version":1,"generation":1}""");
+
+        Assert.Throws<InvalidDataException>(() => NodeStoragePlacement.Read(paths));
+        Assert.True(File.Exists(pending));
+        Assert.False(File.Exists(settings));
+    }
 
     [Fact]
     public void A_fresh_install_reopens_the_operational_root_without_changing_control_identity()
@@ -27,6 +86,15 @@ public sealed class NodeStoragePlacementTests : IDisposable
         Assert.Equal(Path.Combine(target, "compute"), reopened.Compute);
         Assert.Equal(Path.Combine(target, "scratch"), new LeafNodeScratch(reopened.Data).Root);
         Assert.Equal(Path.Combine(target, "workspace-recovery"), reopened.WorkspaceRecovery);
+
+        var settings = Path.Combine(bootstrap.Anchor, "node-storage.json");
+        using var record = JsonDocument.Parse(File.ReadAllText(settings));
+        Assert.Equal(1, record.RootElement.GetProperty("version").GetInt32());
+        Assert.Equal(1, record.RootElement.GetProperty("generation").GetInt64());
+        Assert.Equal(target, record.RootElement.GetProperty("dataRoot").GetString());
+        Assert.False(record.RootElement.TryGetProperty("workspaceLocations", out _));
+        Assert.False(record.RootElement.TryGetProperty("currentWorkspaceLocationId", out _));
+        Assert.Contains(new NodeProtectedStorageRoot(NodeStorageRootKind.Data, target), NodeStorageRoots.Read(bootstrap.Anchor));
         Assert.Equal(target, Assert.Single(NodeStorageLocationReport.Observe(reopened, null, TimeProvider.System).Locations,
             row => row.Feature == "data").ConfiguredPath);
     }
@@ -48,7 +116,7 @@ public sealed class NodeStoragePlacementTests : IDisposable
     public void Retained_workspace_layout_selects_its_own_draft_root_after_restart()
     {
         if (!OperatingSystem.IsWindows()) return;
-        var paths = _home.Paths;
+        var paths = NodeStoragePlacement.FirstInstall(_home.Paths, Sibling("workspace-node-data"));
         var agent = Guid.NewGuid();
         var scope = new SessionRuntimeScope("node", "sessions", "saved", 0, "owner", $"workspace:{agent:D}");
         var installation = Guid.NewGuid();
@@ -59,8 +127,24 @@ public sealed class NodeStoragePlacementTests : IDisposable
             new(agent, Guid.NewGuid(), "saved", 0, "owner", "sessions"), "memory.md", 4, [1, 2, 3], Guid.NewGuid());
         new WorkspaceWriteRecoveryStore(old.RecoveryRoot, installation, "node").Stage(draft);
 
-        var selected = NodeStoragePlacement.SetWorkspace(paths, Sibling("mounts"), Sibling("recovery"));
+        var retained = NodeStoragePlacement.SetWorkspace(paths, Sibling("mounts"), Sibling("recovery"));
+        var selected = NodeStoragePlacement.SetWorkspace(paths, Sibling("new-mounts"), Sibling("new-recovery"));
         var reopened = NodeStoragePlacement.Read(paths);
+        var protectedRoots = NodeStorageRoots.Read(paths.Anchor);
+        foreach (var location in new[] { old, retained, selected })
+        {
+            Assert.Contains(new NodeProtectedStorageRoot(NodeStorageRootKind.WorkspaceMount, location.MountRoot), protectedRoots);
+            Assert.Contains(new NodeProtectedStorageRoot(NodeStorageRootKind.WorkspaceRecovery, location.RecoveryRoot), protectedRoots);
+        }
+
+        using var record = JsonDocument.Parse(File.ReadAllText(NodeStoragePlacement.SettingsPath(paths)));
+        Assert.Equal(3, record.RootElement.GetProperty("generation").GetInt64());
+        Assert.Equal(paths.Data, record.RootElement.GetProperty("dataRoot").GetString());
+        Assert.Equal(selected.Id, record.RootElement.GetProperty("currentWorkspaceLocationId").GetString());
+        var saved = record.RootElement.GetProperty("workspaceLocations").EnumerateArray().ToArray();
+        Assert.Equal(new[] { old.Id, retained.Id, selected.Id }, saved.Select(row => row.GetProperty("id").GetString()));
+        Assert.Equal(retained.MountRoot, saved[1].GetProperty("mountRoot").GetString());
+        Assert.Equal(retained.RecoveryRoot, saved[1].GetProperty("recoveryRoot").GetString());
         var remounted = reopened.SelectWorkspace(paths, prepare with { CurrentPath = oldCwd })!;
         Assert.Equal(old, remounted);
         Assert.Equal(oldCwd, NodeStoragePlacement.WorkspacePath(remounted.MountRoot, prepare));
@@ -93,6 +177,14 @@ public sealed class NodeStoragePlacementTests : IDisposable
             Assert.False(creation.IsCompleted);
         }
         Assert.Equal(await creation.WaitAsync(TimeSpan.FromSeconds(3)), scratch.ReadActive("node", "runtime", "new", 0));
+    }
+
+    private string PutPlacementFixture(string content)
+    {
+        Directory.CreateDirectory(_home.Paths.Anchor);
+        var settings = NodeStoragePlacement.SettingsPath(_home.Paths);
+        File.WriteAllText(settings, content);
+        return settings;
     }
 
     private string Sibling(string name)

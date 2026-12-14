@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using RedCompute.Core.Storage;
 using RedCompute.Node.Assets;
 using RedCompute.Node.Control;
@@ -10,7 +11,8 @@ namespace RedCompute.Node;
 
 internal sealed record NodeWorkspaceLocation(string Id, string MountRoot, string RecoveryRoot);
 
-internal sealed record NodeStoragePlacement(int Version = 1, long Generation = 0, string? DataRoot = null,
+internal sealed record NodeStoragePlacement([property: JsonRequired] int Version = 1,
+    [property: JsonRequired] long Generation = 0, string? DataRoot = null,
     string? CurrentWorkspaceLocationId = null, IReadOnlyList<NodeWorkspaceLocation>? WorkspaceLocations = null)
 {
     private const string SettingsName = NodeStorageRoots.StateFileName;
