@@ -13,6 +13,8 @@ public static class WorkspaceMountControl
     public const int MaxMessageBytes = 64 * 1024;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
+    public static bool IsVerb(string? verb) => verb is Probe or Prepare or PrepareChild or Release;
+
     public static bool IsPipeName(string? value)
         => value is { Length: > 10 and <= 200 } && value.StartsWith("leaf-node-", StringComparison.Ordinal)
             && value.All(c => char.IsAsciiLetterOrDigit(c) || c == '-');

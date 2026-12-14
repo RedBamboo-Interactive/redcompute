@@ -42,14 +42,10 @@ internal sealed class WorkspaceNodeProjection(
     private static bool HasRuntime(string? directory)
         => !string.IsNullOrWhiteSpace(directory) && File.Exists(Path.Combine(directory, "bin", "winfsp-x64.dll"));
 
-    public static bool IsControlVerb(string? verb)
-        => verb is WorkspaceMountControl.Probe or WorkspaceMountControl.Prepare or WorkspaceMountControl.PrepareChild
-            or WorkspaceMountControl.Release;
-
     public async Task<JsonObject> HandleControlAsync(JsonObject message, CancellationToken ct)
     {
         var request = message.Deserialize<WorkspaceMountControlRequest>(Json);
-        if (request?.Binding is not { } binding || !IsControlVerb(request.Verb) || !binding.Matches(nodeId))
+        if (request?.Binding is not { } binding || !WorkspaceMountControl.IsVerb(request.Verb) || !binding.Matches(nodeId))
             throw new InvalidDataException("Invalid workspace mount control request.");
 
         var broker = LazyInitializer.EnsureInitialized(ref _broker, () => new WorkspaceMountBroker(nodeId,

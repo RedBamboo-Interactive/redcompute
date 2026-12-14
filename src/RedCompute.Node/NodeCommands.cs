@@ -5,6 +5,7 @@ using RedCompute.Node.Install;
 using RedCompute.Node.Pairing;
 using RedCompute.Node.Runtimes;
 using RedCompute.NodeLink;
+using RedCompute.NodeLink.Workspaces;
 using RedCompute.PluginSdk.Hosting;
 
 namespace RedCompute.Node;
@@ -128,7 +129,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
         CancellationToken ct)
     {
         var verb = request["verb"]?.GetValue<string>();
-        if (verb is "workspace-probe" or "workspace-prepare" or "workspace-release")
+        if (WorkspaceMountControl.IsVerb(verb))
             return await agent.HandleWorkspaceControlAsync(request, ct);
         switch (verb)
         {

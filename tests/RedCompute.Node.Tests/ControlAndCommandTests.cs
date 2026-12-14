@@ -4,6 +4,7 @@ using RedCompute.Core.Storage;
 using RedCompute.Node.Control;
 using RedCompute.Node.Install;
 using RedCompute.Node.Pairing;
+using RedCompute.NodeLink.Workspaces;
 using RedCompute.Tests;
 using Xunit;
 
@@ -15,6 +16,18 @@ public sealed class ControlAndCommandTests : IDisposable
     private readonly NodeHome _home = new("cmd");
 
     public void Dispose() => _home.Dispose();
+
+    [Fact]
+    public async Task Workspace_child_mount_reaches_the_node_control_dispatch()
+    {
+        await using var agent = new NodeAgent(_home.Environment());
+        var request = new JsonObject { ["verb"] = WorkspaceMountControl.PrepareChild };
+        var reply = await NodeCommands.HandleControlAsync(agent, request, () => Task.CompletedTask, default);
+
+        // There is no paired workspace transport in this fixture. The workspace handler refuses the request.
+        Assert.False(reply["ready"]?.GetValue<bool>());
+        Assert.Null(reply["error"]);
+    }
 
     // ---- paths and the data root --------------------------------------------------------------------
 
