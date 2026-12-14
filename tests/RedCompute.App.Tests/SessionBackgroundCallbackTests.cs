@@ -128,6 +128,57 @@ public sealed class SessionBackgroundCallbackTests
         await AssertNoMore(posts);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Stop_wins_when_settle_is_reading_the_session(bool rearmWithSameCallbackId)
+    {
+        var posts = Channel.CreateUnbounded<JsonElement>();
+        using var http = Http(posts);
+        var registry = new SessionCallbackRegistry(http, (_, _) => { });
+        var background = Info(SessionStatus.Idle, Background("b1", "running"));
+        var settled = Info(SessionStatus.Idle, Background("b1", "stopped"));
+        var stop = true;
+        registry.AttachQuestionSource(_ => [], id =>
+        {
+            // Settle has already read the armed entry. Run the stop before letting it claim delivery.
+            if (stop)
+            {
+                stop = false;
+                registry.OnSessionEvent("session.ended", new { id, reason = "stopped", stopReason = "user_stopped" });
+                if (rearmWithSameCallbackId)
+                {
+                    registry.Register(id, CompleteUrl, "owner", "operation");
+                    registry.OnSessionEvent("session.updated", background);
+                }
+            }
+            return settled;
+        });
+
+        registry.Register("session", CompleteUrl, "owner", "operation");
+        registry.OnSessionEvent("session.updated", background);
+        Assert.Equal(1, (await Next(posts)).GetProperty("deliverySequence").GetInt32());
+
+        registry.OnSessionSettled("session");
+        var terminal = await Next(posts);
+        Assert.Equal("Ended", terminal.GetProperty("status").GetString());
+        Assert.Equal(2, terminal.GetProperty("deliverySequence").GetInt32());
+        if (rearmWithSameCallbackId)
+            Assert.Equal(1, (await Next(posts)).GetProperty("deliverySequence").GetInt32());
+        Assert.False(posts.Reader.TryRead(out var stale), $"Stale settle delivered: {stale}");
+
+        if (rearmWithSameCallbackId)
+        {
+            registry.OnSessionSettled("session");
+            var next = await Next(posts);
+            Assert.Equal("Idle", next.GetProperty("status").GetString());
+            Assert.Equal(2, next.GetProperty("deliverySequence").GetInt32());
+
+            registry.OnSessionEvent("session.ended", new { id = "session", reason = "stopped" });
+            Assert.False(posts.Reader.TryRead(out var extra), $"Stop delivered after settle: {extra}");
+        }
+    }
+
     [Fact]
     public async Task In_memory_woken_turn_reports_once_and_a_later_settle_adds_nothing()
     {

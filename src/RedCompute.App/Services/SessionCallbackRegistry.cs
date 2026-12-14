@@ -13,7 +13,12 @@ public class SessionCallbackRegistry
     // BackgroundDeliveries counts turns already reported Idle with background work still running;
     // AwaitingTurn holds the registration until the turn that work wakes has been seen executing.
     private record CallbackEntry(string Url, string? UserId, string CallbackId, string? QuestionUrl = null,
-        int BackgroundDeliveries = 0, bool AwaitingTurn = false);
+        int BackgroundDeliveries = 0, bool AwaitingTurn = false)
+    {
+        // Part of record equality and carried by with-expressions. A new registration may reuse
+        // every public field, but an observer holding the old entry must never claim it.
+        private object RegistrationIdentity { get; } = new();
+    }
 
     private readonly ConcurrentDictionary<string, CallbackEntry> _callbacks = new();
     // In-memory registrations' question notifications already sent, by session, request and URL.
@@ -162,13 +167,8 @@ public class SessionCallbackRegistry
         if (_callbacks.TryGetValue(sessionId, out var entry) && entry.AwaitingTurn
             && _currentSession(sessionId) is { Status: SessionStatus.Idle } session
             && SessionWorkStates.Derive(session.Status, _pendingQuestions(sessionId).Count, session.BackgroundTasks) == SessionWorkStates.Idle
-            && _callbacks.TryRemove(KeyValuePair.Create(sessionId, entry)))
-        {
+            && TryComplete(sessionId, nameof(SessionStatus.Idle), entry, session))
             _log($"[Callbacks] Session {sessionId} settled without a woken turn; reporting completion", null);
-            _ = FireAsync(entry.Url, sessionId, session.Status.ToString(), entry.CallbackId, session.ProjectPath, session.Title,
-                userId: session.UserId ?? entry.UserId, stopReason: session.StopReason, workState: SessionWorkStates.Idle,
-                deliverySequence: entry.BackgroundDeliveries + 1);
-        }
         if (_durable is not null) _ = ObserveSafelyAsync(sessionId, settled: true);
     }
 
@@ -272,10 +272,7 @@ public class SessionCallbackRegistry
                 return;
             }
 
-            if (_callbacks.TryRemove(KeyValuePair.Create(session.Id, entry)))
-                _ = FireAsync(entry.Url, session.Id, session.Status.ToString(), entry.CallbackId, session.ProjectPath, session.Title,
-                    userId: session.UserId ?? entry.UserId, stopReason: session.StopReason, workState: workState,
-                    deliverySequence: entry.BackgroundDeliveries > 0 ? entry.BackgroundDeliveries + 1 : null);
+            TryComplete(session.Id, session.Status.ToString(), entry, session, workState: workState);
         }
         else if (eventType == "session.ended")
         {
@@ -291,14 +288,31 @@ public class SessionCallbackRegistry
                     foreach (var key in _questionsNotified.Keys.Where(k => k.Item1 == id))
                         _questionsNotified.TryRemove(key, out _);
                     if (_durable is not null) _ = _durable.SessionEndedAsync(id);
-                    if (_callbacks.TryRemove(id, out var entry))
-                        _ = FireAsync(entry.Url, id, "Ended", entry.CallbackId, reason: reason, userId: entry.UserId, stopReason: stopReason,
-                            workState: SessionWorkStates.Idle,
-                            deliverySequence: entry.BackgroundDeliveries > 0 ? entry.BackgroundDeliveries + 1 : null);
+                    TryComplete(id, "Ended", reason: reason, stopReason: stopReason);
                 }
             }
             catch { }
         }
+    }
+
+    private bool TryComplete(string sessionId, string status, CallbackEntry? expected = null, UnifiedSessionInfo? session = null,
+        string? reason = null, string? stopReason = null, string workState = SessionWorkStates.Idle)
+    {
+        // Claim the terminal delivery before starting HTTP. Observers that read a registration
+        // while checking eligibility must claim that same entry. An ended event takes the current one.
+        if (expected is null)
+        {
+            if (!_callbacks.TryRemove(sessionId, out expected)) return false;
+        }
+        else if (!_callbacks.TryRemove(KeyValuePair.Create(sessionId, expected)))
+        {
+            return false;
+        }
+
+        _ = FireAsync(expected.Url, sessionId, status, expected.CallbackId, session?.ProjectPath, session?.Title,
+            reason: reason, userId: session?.UserId ?? expected.UserId, stopReason: session?.StopReason ?? stopReason,
+            workState: workState, deliverySequence: expected.BackgroundDeliveries > 0 ? expected.BackgroundDeliveries + 1 : null);
+        return true;
     }
 
     internal Task<bool> RemoveUnacceptedAsync(string sessionId, string callbackId, string promptMessageUid, string owner, CancellationToken ct)

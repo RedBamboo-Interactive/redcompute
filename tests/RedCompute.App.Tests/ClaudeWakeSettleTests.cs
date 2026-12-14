@@ -10,6 +10,7 @@ using RedCompute.Core.Jobs;
 using RedCompute.Core.Providers;
 using RedCompute.Core.Sessions;
 using RedCompute.Plugin.ClaudeCode;
+using RedCompute.PluginSdk;
 using Xunit;
 
 namespace RedCompute.App.Tests;
@@ -189,6 +190,9 @@ public sealed class ClaudeWakeSettleTests : IDisposable
             h.Provider.PluginEvent += registry.OnSessionEvent;
             h._coordinator.Settled += (_, id) => registry.OnSessionSettled(id);
 
+            // The recorded CLI reports bypassPermissions. Match its launch level so the replay
+            // exercises background settling without starting permission-mode reconciliation.
+            using var access = SessionAccessScope.Push(new SessionAccessState(SessionAccessLevels.Full));
             var info = h._service.StartSession(owner._root, "haiku", "owner", null, null, "high", null, null, null,
                 JobProvenance.DirectRedCompute("POST", "/ai-session/sessions", new JobBeneficiary("user", "owner"), "request-1", null));
             h.SessionId = info!.Id;
