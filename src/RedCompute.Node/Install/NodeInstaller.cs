@@ -102,11 +102,13 @@ public sealed class NodeInstaller(NodePaths paths, IExecutionHost host, INodeIns
     {
         try
         {
-            foreach (var folder in paths.OwnedFolders())
+            foreach (var folder in paths.OwnedFolders().Append(paths.Anchor))
             {
                 var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
                 if (full == Path.GetPathRoot(full) || new DirectoryInfo(full).LinkTarget is not null || NodeStorageRoots.HasNestedMount(full))
                     throw new IOException($"The uninstall directory {full} is a volume root, link or contains a nested mount.");
+                if (!IsUnder(paths.Anchor, full) && NodeStorageRoots.Contains(full, paths.Anchor))
+                    throw new IOException($"The uninstall directory {full} aliases an ancestor of the storage anchor.");
             }
             foreach (var root in NodeStorageRoots.Read(paths.Anchor, paths.Data))
             {
@@ -144,54 +146,54 @@ public sealed class NodeInstaller(NodePaths paths, IExecutionHost host, INodeIns
                 removed.Add(shim);
             }
         }
-        var folders = paths.OwnedFolders();
-        if (OperatingSystem.IsLinux())
-        {
-            // Renaming the outer owned directory detaches the path to the held lock atomically.
-            // A new installation at the original path cannot acquire a second lock in the tree
-            // that is still being removed.
-            var anchorTree = folders.Where(folder => IsUnder(paths.Data, folder)).MinBy(folder => folder.Length)!;
-            var retired = anchorTree + ".uninstall-" + Guid.NewGuid().ToString("N");
-            try
-            {
-                Directory.Move(anchorTree, retired);
-                Directory.Delete(retired, recursive: true);
-                removed.Add(anchorTree);
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            {
-                var left = Directory.Exists(retired) ? retired : anchorTree;
-                throw new NodeCommandException("uninstall_incomplete", $"Could not remove {left}: {error.Message}", inner: error);
-            }
-            folders = folders.Where(folder => !IsUnder(folder, anchorTree)).ToList();
-        }
+        var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var deferredFolders = new HashSet<string>(pathComparer);
+        var lockFile = Path.Combine(paths.Anchor, NodeStorageRoots.ReservationFileName);
+        var settings = NodeStoragePlacement.SettingsPath(paths);
+        foreach (var folder in paths.OwnedFolders())
+            RemoveOwnedFolder(folder);
 
-        foreach (var folder in folders)
+        var leftovers = platform.Leftovers();
+        if (leftovers.Count == 0 && scheduled.Count == 0)
         {
-            if (!Directory.Exists(folder)) continue;
-            try
+            NodeStoragePlacement.RemoveAnchorPointer(paths);
+            File.Delete(lockFile);
+            deferredFolders.Add(paths.Anchor);
+            foreach (var folder in deferredFolders.OrderByDescending(folder => folder.Length))
             {
-                if (string.Equals(folder, paths.Data, OperatingSystem.IsWindows()
-                    ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-                {
-                    // Other maintenance still sees the held lock while data is being removed.
-                    var lockFile = Path.Combine(folder, NodeStorageRoots.ReservationFileName);
-                    foreach (var entry in Directory.EnumerateFileSystemEntries(folder))
-                    {
-                        if (entry == lockFile) continue;
-                        if (Directory.Exists(entry)) Directory.Delete(entry, recursive: true);
-                        else File.Delete(entry);
-                    }
-                    File.Delete(lockFile);
-                    Directory.Delete(folder);
-                }
-                else Directory.Delete(folder, recursive: true);
+                if (!Directory.Exists(folder) || Directory.EnumerateFileSystemEntries(folder).Any()) continue;
+                Directory.Delete(folder);
                 removed.Add(folder);
             }
+        }
+        return new UninstallResult(removed, scheduled, leftovers);
+
+        void RemoveOwnedFolder(string folder)
+        {
+            if (!Directory.Exists(folder) || scheduled.Contains(folder, pathComparer)) return;
+            var containsAnchor = IsUnder(paths.Anchor, folder);
+            try
+            {
+                if (!containsAnchor)
+                {
+                    Directory.Delete(folder, recursive: true);
+                    removed.Add(folder);
+                    return;
+                }
+
+                // Preserve the anchor path and reservation while removing its siblings and data.
+                if (!deferredFolders.Add(folder)) return;
+                foreach (var entry in Directory.EnumerateFileSystemEntries(folder))
+                {
+                    if (pathComparer.Equals(entry, lockFile) || pathComparer.Equals(entry, settings)) continue;
+                    if (Directory.Exists(entry)) RemoveOwnedFolder(entry);
+                    else File.Delete(entry);
+                }
+            }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
-                // Windows will not delete the running program: delete it once this process exits.
-                if (OperatingSystem.IsWindows() && IsUnder(runningFolder, folder))
+                // An uninstaller running from its installed folder can defer only program files.
+                if (!containsAnchor && OperatingSystem.IsWindows() && IsUnder(runningFolder, folder))
                 {
                     ScheduleDelete(folder);
                     scheduled.Add(folder);
@@ -202,10 +204,6 @@ public sealed class NodeInstaller(NodePaths paths, IExecutionHost host, INodeIns
                 }
             }
         }
-        var leftovers = platform.Leftovers();
-        if (leftovers.Count == 0 && scheduled.Count == 0)
-            NodeStoragePlacement.RemoveAnchorPointer(paths);
-        return new UninstallResult(removed, scheduled, leftovers);
     }
 
     private string WriteShim(string bin)

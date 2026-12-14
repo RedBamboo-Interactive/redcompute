@@ -1,7 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using RedCompute.Core.Storage;
 using RedCompute.Node.Assets;
 using RedCompute.Node.Control;
@@ -9,11 +8,8 @@ using RedCompute.NodeLink.Workspaces;
 
 namespace RedCompute.Node;
 
-internal sealed record NodeWorkspaceLocation(string Id, string MountRoot, string RecoveryRoot);
-
-internal sealed record NodeStoragePlacement([property: JsonRequired] int Version = 1,
-    [property: JsonRequired] long Generation = 0, string? DataRoot = null,
-    string? CurrentWorkspaceLocationId = null, IReadOnlyList<NodeWorkspaceLocation>? WorkspaceLocations = null)
+internal sealed record NodeStoragePlacement(int Version = 1, long Generation = 0, string? DataRoot = null,
+    string? CurrentWorkspaceLocationId = null, IReadOnlyList<NodeWorkspaceLocationRecord>? WorkspaceLocations = null)
 {
     private const string SettingsName = NodeStorageRoots.StateFileName;
     private static readonly StringComparison PathComparison = OperatingSystem.IsWindows()
@@ -28,38 +24,20 @@ internal sealed record NodeStoragePlacement([property: JsonRequired] int Version
         {
             _ = File.GetAttributes(settings);
             RefuseRedirected(settings);
-            var bytes = TransientFileLocks.Retry(() => File.ReadAllBytes(settings), TransientFileLocks.SmallFile);
-            var state = JsonSerializer.Deserialize<NodeStoragePlacement>(bytes, NodeStateStore.Json);
-            if (state is not { Version: 1, Generation: >= 1 }
-                || state.DataRoot is { } data && !string.Equals(data, Normalize(data), PathComparison))
-                throw new InvalidDataException("The node storage settings are unsupported.");
-            if (state.WorkspaceLocations is { } locations)
-            {
-                if (locations.Count == 0 || locations.Count > 64 || locations.Any(location => location is null
-                    || !Guid.TryParseExact(location.Id, "N", out _)
-                    || !string.Equals(location.MountRoot, Normalize(location.MountRoot), PathComparison)
-                    || !string.Equals(location.RecoveryRoot, Normalize(location.RecoveryRoot), PathComparison))
-                    || locations.Select(location => location.Id).Distinct(StringComparer.Ordinal).Count() != locations.Count
-                    || locations.All(location => location.Id != state.CurrentWorkspaceLocationId))
-                    throw new InvalidDataException("The workspace locations are invalid.");
-                var pathsInUse = locations.SelectMany(location => new[] { location.MountRoot, location.RecoveryRoot }).ToArray();
-                for (var i = 0; i < pathsInUse.Length; i++)
-                    for (var j = 0; j < i; j++)
-                        if (Overlaps(pathsInUse[i], pathsInUse[j]))
-                            throw new InvalidDataException("The workspace locations overlap.");
-            }
-            else if (state.CurrentWorkspaceLocationId is not null)
-                throw new InvalidDataException("The current workspace location is missing.");
-            return state;
         }
-        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+
+        var state = NodeStorageRoots.ReadPlacement(paths.Anchor);
+        if (state is null) return new();
+        if (state.WorkspaceLocations is { } locations)
         {
-            // A durable first write can leave only its temp file after a power loss. Refuse to select
-            // the factory data root while the earlier selection is still recoverable.
-            if (Directory.Exists(paths.Anchor) && Directory.EnumerateFiles(paths.Anchor, SettingsName + ".*.tmp").Any())
-                throw new InvalidDataException("A previous node storage settings write needs recovery.");
-            return new();
+            var pathsInUse = locations.SelectMany(location => new[] { location.MountRoot, location.RecoveryRoot }).ToArray();
+            for (var i = 0; i < pathsInUse.Length; i++)
+                for (var j = 0; j < i; j++)
+                    if (Overlaps(pathsInUse[i], pathsInUse[j]))
+                        throw new InvalidDataException("The workspace locations overlap.");
         }
+        return new(state.Version, state.Generation, state.DataRoot, state.CurrentWorkspaceLocationId, state.WorkspaceLocations);
     }
 
     internal NodePaths Resolve(NodePaths bootstrap)
@@ -84,9 +62,7 @@ internal sealed record NodeStoragePlacement([property: JsonRequired] int Version
     internal static NodePaths FirstInstall(NodePaths bootstrap, string? requested)
     {
         var target = Normalize(requested);
-        RefuseRedirected(bootstrap.Anchor);
-        if (!Directory.Exists(bootstrap.Anchor)) CreatePrivate(bootstrap.Anchor);
-        using var reservation = NodeStorageRoots.Reserve(bootstrap.Anchor);
+        using var reservation = ReservePlacement(bootstrap);
         var state = Read(bootstrap);
         if (state.DataRoot is { } placed && WorkspaceMountControl.PathsEqual(placed, target))
             return state.Resolve(bootstrap);
@@ -102,10 +78,10 @@ internal sealed record NodeStoragePlacement([property: JsonRequired] int Version
         return next.Resolve(bootstrap);
     }
 
-    internal IReadOnlyList<NodeWorkspaceLocation> Locations(NodePaths paths) => WorkspaceLocations ??
+    internal IReadOnlyList<NodeWorkspaceLocationRecord> Locations(NodePaths paths) => WorkspaceLocations ??
         [new("00000000000000000000000000000000", paths.WorkspaceMounts, paths.WorkspaceRecovery)];
 
-    internal NodeWorkspaceLocation? SelectWorkspace(NodePaths paths, WorkspaceMountControlRequest request)
+    internal NodeWorkspaceLocationRecord? SelectWorkspace(NodePaths paths, WorkspaceMountControlRequest request)
     {
         var locations = Locations(paths);
         if (request.CurrentPath is not { } expected)
@@ -129,14 +105,14 @@ internal sealed record NodeStoragePlacement([property: JsonRequired] int Version
             ? Path.Combine(path, WorkspaceMountControl.WorkspaceDirectory) : path;
     }
 
-    internal static NodeWorkspaceLocation SetWorkspace(NodePaths paths, string? mountRoot, string? recoveryRoot)
+    internal static NodeWorkspaceLocationRecord SetWorkspace(NodePaths paths, string? mountRoot, string? recoveryRoot)
     {
         if (!OperatingSystem.IsWindows())
             throw new NodeCommandException("workspace_unsupported", "Paired workspace mounts are available on Windows.",
                 NodeExitCodes.Refused);
         var mount = Normalize(mountRoot);
         var recovery = Normalize(recoveryRoot);
-        using var reservation = NodeStorageRoots.Reserve(paths.Anchor);
+        using var reservation = ReservePlacement(paths);
         var state = Read(paths);
         var existing = state.Locations(paths);
         if (existing.FirstOrDefault(location => WorkspaceMountControl.PathsEqual(location.MountRoot, mount)
@@ -162,7 +138,7 @@ internal sealed record NodeStoragePlacement([property: JsonRequired] int Version
         RejectOverlaps(recovery, protectedPaths);
         CreatePrivateEmpty(mount);
         CreatePrivateEmpty(recovery);
-        var selected = new NodeWorkspaceLocation(Guid.NewGuid().ToString("N"), mount, recovery);
+        var selected = new NodeWorkspaceLocationRecord(Guid.NewGuid().ToString("N"), mount, recovery);
         (state with
         {
             Generation = checked(state.Generation + 1),
@@ -181,15 +157,27 @@ internal sealed record NodeStoragePlacement([property: JsonRequired] int Version
     }
 
     private void Write(NodePaths paths)
-        => DurableFile.WriteAllText(SettingsPath(paths), JsonSerializer.Serialize(this, NodeStateStore.Json),
+    {
+        var record = new NodeStoragePlacementRecord(Version, Generation, DataRoot, CurrentWorkspaceLocationId, WorkspaceLocations);
+        DurableFile.WriteAllText(SettingsPath(paths), JsonSerializer.Serialize(record, NodeStateStore.Json),
             UnixFileMode.UserRead | UnixFileMode.UserWrite);
+    }
+
+    private static IDisposable ReservePlacement(NodePaths paths)
+    {
+        RefuseRedirected(paths.Anchor);
+        if (!Directory.Exists(paths.Anchor)) CreatePrivate(paths.Anchor);
+        return NodeStorageRoots.Reserve(paths.Anchor);
+    }
 
     private static bool HasWorkingData(NodePaths paths)
     {
+        var reservation = Path.Combine(paths.Anchor, NodeStorageRoots.ReservationFileName);
         foreach (var folder in new[] { paths.Data, paths.Logs, paths.Spool, paths.Audit, paths.Compute }.Distinct())
         {
             RefuseRedirected(folder);
-            if (Directory.Exists(folder) && Directory.EnumerateFileSystemEntries(folder).Any())
+            if (Directory.Exists(folder) && Directory.EnumerateFileSystemEntries(folder)
+                    .Any(entry => !string.Equals(entry, reservation, PathComparison)))
                 return true;
         }
         return false;

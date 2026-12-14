@@ -73,6 +73,12 @@ public sealed class ExecutionHostGuardTests
         ("node-side: the worker and its CLI fence local folder identity and reserve storage during placement, expiry and uninstall", [
             "RedCompute.Core.Storage.NodeStorageRoots",
         ]),
+        ("node-side: placement startup and admission check native path identity and create private data and workspace roots before the execution host is configured", [
+            "RedCompute.Node.NodeStoragePlacement",
+        ]),
+        ("node-side: the storage report reads local filesystem and reparse metadata, and measures file sizes only on explicit local request", [
+            "RedCompute.Node.Reports.NodeStorageLocationReport",
+        ]),
         ("node-side: session worker provisioning records an owner-only configuration and its exclusive write lease under Leaf Node's data folder", [
             "RedCompute.Node.NodeCommands",
         ]),

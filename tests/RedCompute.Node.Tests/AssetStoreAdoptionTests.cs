@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using RedCompute.Core.Storage;
 using RedCompute.Node;
 using RedCompute.Node.Assets;
 using Xunit;
@@ -35,6 +36,28 @@ public sealed class AssetStoreAdoptionTests : IDisposable
         var contents = new byte[sample.Length];
         Assert.Equal(sample.Length, opened.ReadAt(contents, 0));
         Assert.Equal(sample, contents);
+    }
+
+    [Fact]
+    public async Task Adoption_reserves_the_fixed_anchor_when_operational_data_is_elsewhere()
+    {
+        var paths = NodeStoragePlacement.FirstInstall(Paths(), Path.Combine(_root.FullName, "operational-data"));
+        var store = new AssetStore(paths);
+        var originals = _root.CreateSubdirectory("existing-assets").FullName;
+        byte[] sample = [1, 3, 6, 10];
+        File.WriteAllBytes(Path.Combine(originals, "fixture.bin"), sample);
+        var (manifest, digest) = Manifest("fixture.bin", sample);
+
+        using (NodeStorageRoots.Reserve(paths.Anchor))
+        {
+            await Assert.ThrowsAnyAsync<IOException>(() =>
+                store.AdoptAsync(NodeId, InstallationId, originals, manifest, digest, null, default));
+            Assert.False(File.Exists(store.StateFile(NodeId)));
+        }
+
+        var state = await store.AdoptAsync(NodeId, InstallationId, originals, manifest, digest, null, default);
+        Assert.Equal(originals, state.AdoptedFiles);
+        Assert.True(File.Exists(store.StateFile(NodeId)));
     }
 
     [Fact]

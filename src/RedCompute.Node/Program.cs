@@ -15,6 +15,7 @@ public static class Program
         // The host's local platform answers folders without touching ComputeStorage, so the paths can be
         // resolved first and the data root set before anything reads it (design 2.1).
         var bootstrap = new LocalExecutionHost("leaf-node");
+        var recoverPlacement = args is ["storage", "recover-placement", ..];
         NodePaths paths;
         try
         {
@@ -29,7 +30,7 @@ public static class Program
                     ?? throw new NodeCommandException("node_running", "Stop Leaf Node before choosing its initial data folder.", NodeExitCodes.Refused);
                 paths = NodeStoragePlacement.FirstInstall(paths, location);
             }
-            else paths = NodeStoragePlacement.Read(paths).Resolve(paths);
+            else if (!recoverPlacement) paths = NodeStoragePlacement.Read(paths).Resolve(paths);
         }
         catch (NodeCommandException error)
         {
@@ -44,7 +45,9 @@ public static class Program
         }
         ConfigureDataRoot(paths);
 
-        var state = new NodeStateStore(bootstrap, paths).Load();
+        // Placement recovery needs only the bootstrap anchor. A relocated pairing may be
+        // unavailable until its pending placement record has been recovered.
+        var state = recoverPlacement ? NodeState.Empty : new NodeStateStore(bootstrap, paths).Load();
         var host = new LocalExecutionHost(state.Pairing?.NodeId ?? "leaf-node");
         // The file log; verbs print what the person needs to the console themselves.
         using var log = new NodeLog(paths.LogFile);

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using RedCompute.Core.Storage;
+using RedCompute.Node.Install;
 using RedCompute.Node.Reports;
 using RedCompute.Node.Workspaces;
 using RedCompute.NodeLink;
@@ -30,22 +31,22 @@ public sealed class NodeStoragePlacementTests : IDisposable
         Assert.False(File.Exists(NodeStoragePlacement.SettingsPath(paths)));
     }
 
-    [Theory]
-    [InlineData("{")]
-    [InlineData("{\"generation\":1}")]
-    [InlineData("{\"version\":1}")]
-    public void An_unreadable_or_incomplete_placement_record_never_replaces_the_existing_state(string content)
+    [Fact]
+    public void An_unreadable_placement_record_never_replaces_the_existing_state()
     {
+        const string content = "{";
         var settings = PutPlacementFixture(content);
         var target = Sibling("new-data");
 
-        Assert.Throws<JsonException>(() => NodeStoragePlacement.FirstInstall(_home.Paths, target));
+        Assert.ThrowsAny<JsonException>(() => NodeStoragePlacement.FirstInstall(_home.Paths, target));
         Assert.Equal(content, File.ReadAllText(settings));
         Assert.False(Directory.Exists(target));
     }
 
     [Theory]
     [InlineData("{\"version\":2,\"generation\":1}")]
+    [InlineData("{\"generation\":1}")]
+    [InlineData("{\"version\":1}")]
     [InlineData("{\"version\":1,\"generation\":0}")]
     [InlineData("{\"version\":1,\"generation\":1,\"currentWorkspaceLocationId\":\"00000000000000000000000000000000\"}")]
     public void An_unsupported_placement_record_cannot_select_factory_storage(string content)
@@ -87,6 +88,7 @@ public sealed class NodeStoragePlacementTests : IDisposable
         Assert.Equal(Path.Combine(target, "scratch"), new LeafNodeScratch(reopened.Data).Root);
         Assert.Equal(Path.Combine(target, "workspace-recovery"), reopened.WorkspaceRecovery);
 
+        Assert.True(File.Exists(Path.Combine(bootstrap.Anchor, NodeStorageRoots.ReservationFileName)));
         var settings = Path.Combine(bootstrap.Anchor, "node-storage.json");
         using var record = JsonDocument.Parse(File.ReadAllText(settings));
         Assert.Equal(1, record.RootElement.GetProperty("version").GetInt32());
@@ -177,6 +179,57 @@ public sealed class NodeStoragePlacementTests : IDisposable
             Assert.False(creation.IsCompleted);
         }
         Assert.Equal(await creation.WaitAsync(TimeSpan.FromSeconds(3)), scratch.ReadActive("node", "runtime", "new", 0));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Uninstall_keeps_the_fixed_anchor_reserved_until_owned_data_is_removed(bool programsContainAnchor)
+    {
+        var paths = NodeStoragePlacement.FirstInstall(_home.Paths, Sibling("uninstall-data"));
+        if (programsContainAnchor)
+            paths = paths with { Programs = _home.Root, IsolatedHome = null };
+
+        Directory.CreateDirectory(paths.Programs);
+        var program = Path.Combine(paths.Programs, "program.fixture");
+        File.WriteAllText(program, "program");
+        var data = Path.Combine(paths.Data, "data.fixture");
+        File.WriteAllText(data, "data");
+        var settings = NodeStoragePlacement.SettingsPath(paths);
+        var lockFile = Path.Combine(paths.Anchor, NodeStorageRoots.ReservationFileName);
+        var platform = new InspectingInstallPlatform(() =>
+        {
+            Assert.False(File.Exists(program));
+            Assert.False(File.Exists(data));
+            Assert.True(File.Exists(settings));
+            Assert.True(File.Exists(lockFile));
+            Assert.ThrowsAny<IOException>(() =>
+            {
+                using var unexpected = File.Open(lockFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            });
+        });
+
+        var result = new NodeInstaller(paths, _home.Host, platform, NodeLog.None).Uninstall(AppContext.BaseDirectory);
+
+        Assert.Empty(result.Leftovers);
+        Assert.Empty(result.ScheduledAfterExit);
+        Assert.Contains(paths.Anchor, result.Removed);
+        Assert.False(Directory.Exists(paths.Data));
+        Assert.False(Directory.Exists(_home.Root));
+    }
+
+    private sealed class InspectingInstallPlatform(Action verifyCleanup) : INodeInstallPlatform
+    {
+        public void EnableAutostart(string executable, bool keepRunningWhenLoggedOut) { }
+        public void DisableAutostart() { }
+        public void RegisterApp(string executable, string installLocation, string version) { }
+        public void UnregisterApp() { }
+
+        public IReadOnlyList<string> Leftovers()
+        {
+            verifyCleanup();
+            return [];
+        }
     }
 
     private string PutPlacementFixture(string content)
