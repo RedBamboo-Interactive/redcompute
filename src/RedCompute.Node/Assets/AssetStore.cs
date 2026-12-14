@@ -14,7 +14,8 @@ namespace RedCompute.Node.Assets;
 /// the list itself is kept beside the file, in <c>blocks/&lt;id&gt;</c>; a file written before has none.
 /// </summary>
 public sealed record StoredAsset(long Generation, long Size, string Sha256, DateTimeOffset WrittenAt, long? BlockSize = null,
-    string? BlockListRoot = null);
+    string? BlockListRoot = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool PendingAdoptionAudit = false);
 
 /// <summary>
 /// <c>&lt;asset root&gt;/store.json</c> (version 2): the owner's machine-side permission for one pairing's Leaf to keep files
@@ -30,6 +31,8 @@ public sealed record AssetStoreState
     public DateTimeOffset? ChangedAt { get; init; }
     public string? AdoptedFiles { get; init; }
     public string? AdoptionManifestSha256 { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public AssetAdoptionAuditReceipt? AdoptionAudit { get; init; }
     public IReadOnlyDictionary<string, StoredAsset> Assets { get; init; } = new Dictionary<string, StoredAsset>(StringComparer.Ordinal);
 
     [JsonIgnore]
@@ -309,8 +312,13 @@ public sealed partial class AssetStore(NodePaths paths, TimeProvider? time = nul
         using var held = Lock(Path.Combine(root, LockFileName));
         var state = Load(nodeId);
         if (!state.Enabled) throw new AssetRefusedException(AssetErrors.Withdrawn, "The node's owner turned the store off during the write.");
-        if (state.Assets.TryGetValue(assetId, out var stored) && stored.Generation > asset.Generation)
-            throw new AssetRefusedException(AssetErrors.GenerationStale, $"Generation {stored.Generation} was stored meanwhile.");
+        if (state.Assets.TryGetValue(assetId, out var stored))
+        {
+            if (stored.PendingAdoptionAudit)
+                throw new AssetRefusedException(AssetErrors.Busy, "This adopted asset is still being verified. Retry its replacement after the audit.");
+            if (stored.Generation > asset.Generation)
+                throw new AssetRefusedException(AssetErrors.GenerationStale, $"Generation {stored.Generation} was stored meanwhile.");
+        }
         files.Replace(temporary, assetId);
         try
         {
@@ -352,6 +360,8 @@ public sealed partial class AssetStore(NodePaths paths, TimeProvider? time = nul
         Update(nodeId, state =>
         {
             if (!state.Assets.TryGetValue(assetId, out var stored) || stored.Generation != generation) return state;
+            if (stored.PendingAdoptionAudit)
+                throw new AssetRefusedException(AssetErrors.Busy, "This adopted asset is still being verified. Retry its removal after the audit.");
             if (CaseAlias(state, assetId) is null)
             {
                 if (Directory.Exists(BlocksFolder(nodeId)) || new FileInfo(BlocksFolder(nodeId)).LinkTarget is not null)

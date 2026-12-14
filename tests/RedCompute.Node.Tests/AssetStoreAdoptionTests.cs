@@ -185,6 +185,27 @@ public sealed class AssetStoreAdoptionTests : IDisposable
         Assert.Equal(arrival, File.ReadAllBytes(arrivalPath));
         Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(store.Root(NodeId), AssetStore.FilesFolderName)));
 
+        store.Enable(NodeId, 1024);
+        Assert.Throws<AssetRefusedException>(() => store.Delete(NodeId, "seed.bin", 3));
+        byte[] damaged = [2, 4, 9];
+        File.WriteAllBytes(arrivalPath, damaged);
+        await Assert.ThrowsAsync<InvalidDataException>(() => store.AuditAdoptionAsync(NodeId, default));
+        Assert.Equal(damaged, File.ReadAllBytes(arrivalPath));
+        Assert.Equal(original, File.ReadAllBytes(originalPath));
+        Assert.Null(store.Load(NodeId).AdoptionAudit);
+        Assert.All(store.Load(NodeId).Assets.Values, asset => Assert.True(asset.PendingAdoptionAudit));
+
+        File.WriteAllBytes(arrivalPath, arrival);
+        var audit = Assert.IsType<AssetAdoptionAuditReceipt>(await store.AuditAdoptionAsync(NodeId, default));
+        Assert.Equal(final.Sha256, audit.CatalogueSha256);
+        Assert.Equal(2, audit.Files);
+        Assert.Equal(original.Length + arrival.Length, audit.Bytes);
+        Assert.Equal(audit, new AssetStore(Paths()).Load(NodeId).AdoptionAudit);
+        Assert.All(store.Load(NodeId).Assets.Values, asset => Assert.False(asset.PendingAdoptionAudit));
+        Assert.Null(await store.AuditAdoptionAsync(NodeId, default));
+        Assert.Equal(original, File.ReadAllBytes(originalPath));
+        Assert.Equal(arrival, File.ReadAllBytes(arrivalPath));
+
         (string Path, MoveAdoptionCatalogue Pointer) WriteInventory(string name, List<AssetAdoptionMember> members)
         {
             var inventory = new FencedAssetAdoptionInventory(1, members);

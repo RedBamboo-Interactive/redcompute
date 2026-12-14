@@ -124,7 +124,7 @@ public sealed partial class AssetStore
                 throw new InvalidDataException("The existing asset folder does not match the enrolled inventory exactly.");
             if (reuseWarm && Existing(member) is { } verified)
             {
-                if (!entries.TryAdd(name, verified with { Generation = member.Generation }))
+                if (!entries.TryAdd(name, verified with { Generation = member.Generation, PendingAdoptionAudit = true }))
                     throw new InvalidDataException("The original asset folder contains a duplicate enrolled file.");
                 return ValueTask.CompletedTask;
             }
@@ -141,7 +141,7 @@ public sealed partial class AssetStore
                 var root = AssetBlocks.Root(AssetBlocks.BlockSize, member.Size, hashes);
                 KeepBlockList(blocks, name, member.Generation, hashes);
                 if (!entries.TryAdd(name, new StoredAsset(member.Generation, member.Size, member.Sha256,
-                        _time.GetUtcNow(), AssetBlocks.BlockSize, root)))
+                        _time.GetUtcNow(), AssetBlocks.BlockSize, root, PendingAdoptionAudit: reuseWarm)))
                     throw new InvalidDataException("The original asset folder contains a duplicate enrolled file.");
             }
             finally

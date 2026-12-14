@@ -385,6 +385,7 @@ public sealed class NodeAgent : IAsyncDisposable
         _env.Log.Info($"Linking {pairing.NodeId} to {pairing.ServerOrigin}.");
 
         var reports = ReportLoopAsync(client, pairing, run.Token);
+        var adoptionAudit = secure is null ? Task.CompletedTask : Task.Run(() => AuditAdoptedAssetsAsync(pairing, run.Token));
         try
         {
             await client.RunAsync(run.Token);
@@ -394,7 +395,7 @@ public sealed class NodeAgent : IAsyncDisposable
             run.Cancel();
             try
             {
-                await reports;
+                await Task.WhenAll(reports, adoptionAudit);
             }
             catch (OperationCanceledException)
             {
@@ -421,6 +422,21 @@ public sealed class NodeAgent : IAsyncDisposable
             _env.Log.Warn(reason == "revoked"
                 ? $"The server revoked this node ({client.StatusReason}). Its key and spool are deleted; pair again to reconnect."
                 : $"The server does not know this node ({client.StatusReason}). Its key is deleted; pair again to reconnect.");
+        }
+    }
+
+    private async Task AuditAdoptedAssetsAsync(NodePairing pairing, CancellationToken ct)
+    {
+        try
+        {
+            if (await AssetStore.AuditAdoptionAsync(pairing.NodeId, ct) is { } audit)
+                _env.Audit.Record("local", "asset-store-adoption-audit", "verified",
+                    $"{audit.Files} files and {audit.Bytes} bytes for catalogue {audit.CatalogueSha256}");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException
+            or System.Text.Json.JsonException or AssetRefusedException)
+        {
+            _env.Log.Warn($"The adopted asset audit stopped. The verified generations stay protected. {error.Message}");
         }
     }
 
