@@ -13,7 +13,7 @@ public sealed partial class NodeCommands
         if (options.Count > 1 || options.Count == 1 && !options.ContainsKey("path"))
             throw new NodeCommandException("usage", "Use leaf-node scratch location [--path <absolute local folder>].", NodeExitCodes.Usage);
 
-        var scratch = new LeafNodeScratch(env.Paths.Data);
+        var scratch = new LeafNodeScratch(env.Paths.Data, env.Paths.Anchor);
         try
         {
             if (options.TryGetValue("path", out var path))

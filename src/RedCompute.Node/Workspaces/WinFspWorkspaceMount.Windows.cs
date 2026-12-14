@@ -21,11 +21,11 @@ internal sealed class WinFspWorkspaceMount(FileSystemHost host, Guid workspaceId
     public string Path => path;
     public bool IsMounted => Volatile.Read(ref _host) is not null;
 
-    internal static IWorkspaceMount? Open(NodePaths paths, WorkspaceMountControlRequest control, Guid workspaceId,
+    internal static IWorkspaceMount? Open(string mountRoot, WorkspaceMountControlRequest control, Guid workspaceId,
         Func<WorkspaceProjectionRequest, CancellationToken, Task<WorkspaceProjectionReply>> request,
         WorkspaceCommitter? committer, Func<WorkspaceSaveFailure, CancellationToken, Task<bool>> publishFailure)
     {
-        var parent = new DirectoryInfo(paths.WorkspaceMounts);
+        var parent = new DirectoryInfo(mountRoot);
         if (parent.LinkTarget is not null || parent.Exists && (parent.Attributes & FileAttributes.ReparsePoint) != 0)
             throw new IOException("The workspace mount root must be an ordinary directory.");
         var security = AssetStore.OwnerOnly();
@@ -34,9 +34,8 @@ internal sealed class WinFspWorkspaceMount(FileSystemHost host, Guid workspaceId
 
         var binding = control.Binding;
         var child = control.Verb == WorkspaceMountControl.PrepareChild;
-        var name = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(binding))).ToLowerInvariant();
-        var path = System.IO.Path.Combine(parent.FullName, name);
-        var workingDirectory = child ? System.IO.Path.Combine(path, WorkspaceMountControl.WorkspaceDirectory) : path;
+        var path = NodeStoragePlacement.MountPath(parent.FullName, binding);
+        var workingDirectory = NodeStoragePlacement.WorkspacePath(parent.FullName, control);
         if (control.CurrentPath is { } expected && !WorkspaceMountControl.PathsEqual(workingDirectory, expected)) return null;
         var target = new DirectoryInfo(path);
         if (target.Exists || target.LinkTarget is not null || File.Exists(path)) return null;

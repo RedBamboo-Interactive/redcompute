@@ -46,6 +46,23 @@ public sealed partial class NodeCommands
             output.WriteLine(System.Text.Json.JsonSerializer.Serialize(report, NodeStateStore.Json));
             return NodeExitCodes.Ok;
         }
+        if (sub == "workspace-location")
+        {
+            if (options.Count != 2) throw new NodeCommandException("usage",
+                "Use leaf-node storage workspace-location --mount-root <folder> --recovery-root <folder>.", NodeExitCodes.Usage);
+            try
+            {
+                var selected = NodeStoragePlacement.SetWorkspace(env.Paths, Require(options, "mount-root"),
+                    Require(options, "recovery-root"));
+                output.WriteLine(System.Text.Json.JsonSerializer.Serialize(selected, NodeStateStore.Json));
+                return NodeExitCodes.Ok;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException
+                                          or System.Text.Json.JsonException or InvalidDataException)
+            {
+                throw new NodeCommandException("workspace_location_unavailable", error.Message, NodeExitCodes.Configuration, error);
+            }
+        }
         if (sub == "adoption-key") return PrepareAdoptionIdentity(options);
         if (sub == "prepare-adoption") return await PrepareAdoptionCustodyAsync(options, ct);
 

@@ -23,12 +23,15 @@ internal sealed class WorkspaceWriteRecoveryStore
     private readonly string _root;
 
     internal WorkspaceWriteRecoveryStore(NodePaths paths, Guid installationId, string nodeId)
+        : this(paths.WorkspaceRecovery, installationId, nodeId) { }
+
+    internal WorkspaceWriteRecoveryStore(string recoveryRoot, Guid installationId, string nodeId)
     {
         if (installationId == Guid.Empty || nodeId is not { Length: > 0 and <= 128 }
             || nodeId.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '_' and not '-'))
             throw new ArgumentException("Workspace recovery requires a valid installation and pairing identity.");
 
-        _root = Path.Combine(paths.WorkspaceRecovery, installationId.ToString("N"), nodeId);
+        _root = Path.Combine(recoveryRoot, installationId.ToString("N"), nodeId);
     }
 
     /// <summary>Persists the exact attempt before it is sent. A changed attempt must use a new operation ID.</summary>

@@ -27,6 +27,7 @@ internal sealed partial class RemoteSessionRuntimeConfiguration
     {
         if (!ForwardOpen.IsRuntimeId(config.RuntimeId) || config.Port is < 1 or > 65535
             || !Path.IsPathFullyQualified(config.PairingStatePath)
+            || config.NodeStorageAnchor is { } anchor && !Path.IsPathFullyQualified(anchor)
             || config.Workspaces is null || config.ManagedProviderInstances is null || config.ManagedRepositoryRoots is null
             || config.Workspaces.Count == 0 && config.ManagedProviderInstances.Count == 0
             || config.ManagedProviderInstances.Any(instance => !ControllerRemoteSessions.Identifier(instance))

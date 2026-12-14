@@ -26,12 +26,16 @@ public sealed record NodeStorageLocation(
     public string Feature { get; init; } = Kind switch
     {
         "node-data" => "data",
-        "scratch-allocation" => "scratch",
+        "scratch-allocation" or "scratch-retained" => "scratch",
         _ => Kind?.Replace('-', '_') ?? "",
     };
 
-    public string Purpose { get; init; } = Kind == "scratch-allocation"
-        ? (Source == "retained" ? "retained" : "allocation") : "effective";
+    public string Purpose { get; init; } = Kind switch
+    {
+        "scratch-retained" => "retained",
+        "scratch-allocation" => "allocation",
+        _ => "effective",
+    };
 
     public string? AvailabilityReason { get; init; } = Availability == "unsupported" && Kind == "workspace-mount"
         ? "Paired workspace projection requires Windows and WinFsp." : null;

@@ -36,6 +36,10 @@ public sealed class NodeStorageLocationReportTests : IDisposable
         Assert.Equal("writer-evidence", allocation.WriterState);
         Assert.True(allocation.RetainExactPath);
         Assert.True(allocation.SizeBytes >= 19);
+        var retainedRoot = Assert.Single(report.Locations, row => row.Feature == "scratch" && row.Purpose == "retained");
+        Assert.Equal(Path.GetDirectoryName(first), retainedRoot.EffectivePath);
+        Assert.Equal(retainedRoot.LocationId, allocation.ParentLocationId);
+        Assert.NotNull(retainedRoot.SizeBytes);
         Assert.Equal(current, Assert.Single(report.Locations, row => row.Kind == "scratch").ConfiguredPath);
     }
 

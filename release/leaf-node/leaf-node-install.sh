@@ -11,6 +11,7 @@ die() { say "$*"; exit 1; }
 
 action=install
 install_options=""
+data_root=""
 archive_url=""
 archive_sha=""
 archive_size=""
@@ -18,12 +19,13 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --uninstall) action=uninstall ;;
     --keep-running-when-logged-out) install_options="--keep-running-when-logged-out" ;;
-    --archive-url|--sha256|--size)
+    --archive-url|--sha256|--size|--data-root)
       [ "$#" -ge 2 ] || die "missing value for $1."
       case "$1" in
         --archive-url) archive_url="$2" ;;
         --sha256) archive_sha="$2" ;;
         --size) archive_size="$2" ;;
+        --data-root) [ -n "$2" ] || die "data root must be an absolute folder."; data_root="$2" ;;
       esac
       shift ;;
     *) die "unknown option '$1'." ;;
@@ -66,7 +68,15 @@ for tool in curl tar sha256sum python3 mktemp; do
   command -v "$tool" >/dev/null 2>&1 || die "'$tool' is required and was not found."
 done
 
-work="$(mktemp -d "${TMPDIR:-/tmp}/leaf-node-install.XXXXXXXX")"
+work_parent="${TMPDIR:-/tmp}"
+if [ -n "$data_root" ]; then
+  case "$data_root" in
+    /) die "data root must be inside a local volume." ;;
+    /*) work_parent="$(dirname -- "$data_root")" ;;
+    *) die "data root must be an absolute local folder." ;;
+  esac
+fi
+work="$(mktemp -d "$work_parent/leaf-node-install.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT INT TERM
 
 say "downloading Leaf Node..."
@@ -81,8 +91,10 @@ tar -xzf "$work/leaf-node-linux-x64.tar.gz" -C "$work/leaf-node" --no-same-owner
 [ -x "$work/leaf-node/leaf-node" ] || die "the archive has no leaf-node executable."
 
 say "installing (an installed leaf-node is stopped and upgraded)..."
-# shellcheck disable=SC2086 # install_options is empty or one fixed flag
-"$work/leaf-node/leaf-node" install $install_options
+set -- install
+[ -z "$install_options" ] || set -- "$@" "$install_options"
+[ -z "$data_root" ] || set -- "$@" --data-root "$data_root"
+"$work/leaf-node/leaf-node" "$@"
 
 shim="$HOME/.local/bin/leaf-node"
 [ -z "${LEAF_NODE_HOME:-}" ] || shim="$LEAF_NODE_HOME/bin/leaf-node"

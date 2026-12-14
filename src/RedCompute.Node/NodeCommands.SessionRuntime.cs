@@ -54,6 +54,7 @@ public sealed partial class NodeCommands
                 RuntimeId = runtimeId,
                 Port = runtimePort,
                 PairingStatePath = env.Paths.StateFile,
+                NodeStorageAnchor = env.Paths.StorageAnchor,
                 WorkspaceControlPipe = OperatingSystem.IsWindows() ? ControlChannel.PipeName(env.Paths) : null,
                 ManagedProviderInstances = ["codex"],
                 ManagedRepositoryRoots = repositories is null ? [] : [Path.GetFullPath(repositories)],
@@ -88,6 +89,7 @@ public sealed partial class NodeCommands
                 var worker = existing?.RemoteSessionRuntime;
                 if (existing?.ApiPort != apiPort || worker is null || worker.RuntimeId != runtimeId
                     || worker.Port != runtimePort || worker.PairingStatePath != env.Paths.StateFile
+                    || worker.NodeStorageAnchor != config.RemoteSessionRuntime.NodeStorageAnchor
                     || worker.WorkspaceControlPipe != config.RemoteSessionRuntime.WorkspaceControlPipe
                     || !worker.ManagedProviderInstances.SequenceEqual(config.RemoteSessionRuntime.ManagedProviderInstances)
                     || !worker.ManagedRepositoryRoots.SequenceEqual(config.RemoteSessionRuntime.ManagedRepositoryRoots))

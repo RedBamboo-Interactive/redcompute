@@ -88,8 +88,8 @@ public sealed class NodeInstaller(NodePaths paths, IExecutionHost host, INodeIns
     {
         try
         {
-            if (!Directory.Exists(paths.Data)) Directory.CreateDirectory(paths.Data);
-            return NodeStorageRoots.Reserve(paths.Data);
+            if (!Directory.Exists(paths.Anchor)) Directory.CreateDirectory(paths.Anchor);
+            return NodeStorageRoots.Reserve(paths.Anchor);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -108,7 +108,7 @@ public sealed class NodeInstaller(NodePaths paths, IExecutionHost host, INodeIns
                 if (full == Path.GetPathRoot(full) || new DirectoryInfo(full).LinkTarget is not null || NodeStorageRoots.HasNestedMount(full))
                     throw new IOException($"The uninstall directory {full} is a volume root, link or contains a nested mount.");
             }
-            foreach (var root in NodeStorageRoots.Read(paths.Data))
+            foreach (var root in NodeStorageRoots.Read(paths.Anchor, paths.Data))
             {
                 if (root.Kind == NodeStorageRootKind.AssetStore && NodeStorageRoots.HasAssetCustody(root.Path))
                     throw new NodeCommandException("node_assets_in_custody",
@@ -202,7 +202,10 @@ public sealed class NodeInstaller(NodePaths paths, IExecutionHost host, INodeIns
                 }
             }
         }
-        return new UninstallResult(removed, scheduled, platform.Leftovers());
+        var leftovers = platform.Leftovers();
+        if (leftovers.Count == 0 && scheduled.Count == 0)
+            NodeStoragePlacement.RemoveAnchorPointer(paths);
+        return new UninstallResult(removed, scheduled, leftovers);
     }
 
     private string WriteShim(string bin)

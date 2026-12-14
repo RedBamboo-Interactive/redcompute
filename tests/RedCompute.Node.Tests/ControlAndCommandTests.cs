@@ -78,6 +78,27 @@ public sealed class ControlAndCommandTests : IDisposable
         => Assert.Equal("bad_home", Assert.Throws<NodeCommandException>(() =>
             NodePaths.Resolve(name => name == NodePaths.HomeVariable ? "relative/home" : null, _ => "", OperatingSystem.IsWindows())).Code);
 
+    [Fact]
+    public async Task A_control_pipe_closing_during_shutdown_leaves_status_readable()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var server = new System.IO.Pipes.NamedPipeServerStream(ControlChannel.PipeName(_home.Paths),
+            System.IO.Pipes.PipeDirection.InOut, 1, System.IO.Pipes.PipeTransmissionMode.Byte,
+            System.IO.Pipes.PipeOptions.Asynchronous | System.IO.Pipes.PipeOptions.CurrentUserOnly);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var disconnect = Task.Run(async () =>
+        {
+            await server.WaitForConnectionAsync(timeout.Token);
+            server.Dispose();
+        });
+        using var output = new StringWriter();
+        var exit = await new NodeCommands(_home.Environment(), output).RunAsync(["status", "--json"], timeout.Token);
+        await disconnect;
+
+        Assert.Equal(NodeExitCodes.Ok, exit);
+        Assert.False(JsonNode.Parse(output.ToString())!["running"]!.GetValue<bool>());
+    }
+
     // ---- the control channel and the lock -----------------------------------------------------------
 
     [Fact]

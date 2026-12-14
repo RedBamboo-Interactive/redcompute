@@ -18,6 +18,8 @@ public sealed record NodePaths
     public const string HomeVariable = "LEAF_NODE_HOME";
 
     public required string Data { get; init; }
+    internal string? StorageAnchor { get; init; }
+    public string Anchor => StorageAnchor ?? Data;
     public required string Logs { get; init; }
     public required string Spool { get; init; }
     public required string Audit { get; init; }

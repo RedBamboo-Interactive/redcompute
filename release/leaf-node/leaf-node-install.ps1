@@ -21,11 +21,19 @@ function Install-LeafNode {
     param(
         [Parameter(Mandatory)][uri] $ArchiveUrl,
         [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string] $ArchiveSha256,
-        [Parameter(Mandatory)][ValidateRange(1, [long]::MaxValue)][long] $ArchiveSizeBytes
+        [Parameter(Mandatory)][ValidateRange(1, [long]::MaxValue)][long] $ArchiveSizeBytes,
+        [ValidatePattern('^[^"]+$')][string] $DataRoot
     )
+    $workParent = [IO.Path]::GetTempPath()
+    if ($DataRoot) {
+        if ($DataRoot -notmatch '^[A-Za-z]:[\\/]') { throw 'DataRoot must be an absolute local folder.' }
+        $DataRoot = [IO.Path]::GetFullPath($DataRoot).TrimEnd([char[]]@('\','/'))
+        if ($DataRoot.Length -le 2) { throw 'DataRoot must be inside a local volume.' }
+        $workParent = [IO.Path]::GetDirectoryName($DataRoot)
+    }
     $saved = $ProgressPreference
     $ProgressPreference = 'SilentlyContinue'
-    $work = Join-Path ([IO.Path]::GetTempPath()) ('leaf-node-install-' + [Guid]::NewGuid().ToString('N'))
+    $work = Join-Path $workParent ('leaf-node-install-' + [Guid]::NewGuid().ToString('N'))
     try {
         Assert-LeafNodeUser
         New-Item -ItemType Directory -Path $work | Out-Null
@@ -40,7 +48,9 @@ function Install-LeafNode {
         $exe = Join-Path $folder 'leaf-node.exe'
         if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'the archive has no leaf-node.exe.' }
         Write-LeafNode 'installing (an installed leaf-node is stopped and upgraded)...'
-        Invoke-LeafNodeExe $exe @('install')
+        $installArgs = @('install')
+        if ($DataRoot) { $installArgs += @('--data-root', $DataRoot.TrimEnd([char[]]@('\','/'))) }
+        Invoke-LeafNodeExe $exe $installArgs
         $installed = Get-LeafNode
         Write-LeafNode "done. Pair this machine with the code from Leaf (Compute > Nodes > Add a node):"
         Write-LeafNode "  & `"$installed`" pair --server https://<leaf address> --code <code>"

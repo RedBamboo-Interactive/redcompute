@@ -337,7 +337,7 @@ public sealed class NodeAgent : IAsyncDisposable
         var snapshot = new NodeAssetSnapshotHost(pairing.NodeId, snapshotWorker, _env.Log);
         var handler = new NodeLinkHandler(pairing.NodeId, _reporter, _env.Audit, _env.Log, () => pairing.CredentialStore,
             (session, clis) => PushAsync(session, new JsonObject { ["clis"] = clis }), _runtimes, _forward, _assets,
-            new LeafNodeScratch(_env.Paths.Data))
+            new LeafNodeScratch(_env.Paths.Data, _env.Paths.Anchor))
         {
             Snapshot = snapshot,
             StorageLocations = (after, ct) => NodeStorageLocationReport.ReadPage(_env.Paths, pairing, _env.Time, after, ct),

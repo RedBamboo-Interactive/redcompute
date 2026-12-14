@@ -216,7 +216,7 @@ public static class RedComputeHost
         _kernelPlacement = new KernelPlacementClient(config.RedLeafUrl, BadgeSigning.Shared);
         var nodeRuntime = config.RemoteSessionRuntime;
         _nodeScratchWriteResolver = nodeRuntime is { PairingStatePath.Length: > 0 } && Path.IsPathFullyQualified(nodeRuntime.PairingStatePath)
-            ? new NodeScratchWriteResolver(new LeafNodeScratch(Path.GetDirectoryName(nodeRuntime.PairingStatePath)!),
+            ? new NodeScratchWriteResolver(new LeafNodeScratch(Path.GetDirectoryName(nodeRuntime.PairingStatePath)!, nodeRuntime.NodeStorageAnchor),
                 nodeRuntime.RuntimeId, _kernelPlacement)
             : null;
 

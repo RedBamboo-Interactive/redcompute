@@ -58,7 +58,8 @@ internal static class NodeStorageLocationReport
         var node = pairing?.NodeId ?? "local";
         var rows = new List<NodeStorageLocation>
         {
-            new("data", "node-data", node, paths.Data),
+            new("data", "node-data", node, paths.Data, paths.StorageAnchor is null ? null : paths.Data,
+                paths.StorageAnchor is null ? "default" : "configured"),
             new("compute", "compute-data", node, paths.Compute),
             new("logs", "logs", node, paths.Logs),
             new("spool", "spool", node, paths.Spool),
@@ -77,11 +78,33 @@ internal static class NodeStorageLocationReport
             rows.Add(new("program-shim", "program-shim", node, Path.Combine(bin, Install.NodeInstaller.ShimName)));
         if (paths.SystemdUnits is { } units)
             rows.Add(new("service-unit", "service-unit", node, Path.Combine(units, "leaf-node.service")));
-        if (OperatingSystem.IsWindows())
-            rows.Add(new("workspace-mount", "workspace-mount", node, paths.WorkspaceMounts, RetainExactPath: true));
-        else
+        if (paths.StorageAnchor is { } anchor)
+            rows.Add(new("anchor", "boot-anchor", node, anchor, RetainExactPath: true));
+        if (!OperatingSystem.IsWindows())
             rows.Add(new("workspace-mount", "workspace-mount", node, null, Availability: "unsupported"));
-        rows.Add(new("workspace-recovery", "workspace-recovery", node, paths.WorkspaceRecovery));
+
+        try
+        {
+            var placement = NodeStoragePlacement.Read(paths);
+            foreach (var location in placement.Locations(paths))
+            {
+                var current = placement.CurrentWorkspaceLocationId is null || placement.CurrentWorkspaceLocationId == location.Id;
+                var source = !current ? "retained" : placement.CurrentWorkspaceLocationId is not null ? "configured"
+                    : paths.StorageAnchor is null ? "default" : "inherited";
+                var purpose = current ? "effective" : "retained";
+                var hasExplicitPath = source is "configured" or "retained";
+                if (OperatingSystem.IsWindows())
+                    rows.Add(new("workspace-mount/" + location.Id, "workspace-mount", node, location.MountRoot,
+                        hasExplicitPath ? location.MountRoot : null, source, RetainExactPath: true) { Purpose = purpose });
+                rows.Add(new("workspace-recovery/" + location.Id, "workspace-recovery", node, location.RecoveryRoot,
+                    hasExplicitPath ? location.RecoveryRoot : null, source) { Purpose = purpose });
+            }
+        }
+        catch (Exception error) when (ObservationError(error))
+        {
+            rows.Add(new("workspace-mount", "workspace-mount", node, null, Availability: "unknown"));
+            rows.Add(new("workspace-recovery", "workspace-recovery", node, null, Availability: "unknown"));
+        }
 
         if (pairing is not null)
         {
@@ -102,7 +125,7 @@ internal static class NodeStorageLocationReport
             }
         }
 
-        var scratch = new LeafNodeScratch(paths.Data);
+        var scratch = new LeafNodeScratch(paths.Data, paths.Anchor);
         string? scratchRoot = null;
         try
         {
@@ -118,6 +141,10 @@ internal static class NodeStorageLocationReport
             rows.Add(new("scratch", "scratch", node, null, Availability: "unknown"));
         }
 
+        var retainedScratch = new HashSet<string>(PathComparer);
+        var defaultScratch = Path.Combine(paths.Data, "scratch");
+        if (scratchRoot is not null && !PathComparer.Equals(defaultScratch, scratchRoot) && Directory.Exists(defaultScratch))
+            retainedScratch.Add(defaultScratch);
         try
         {
             foreach (var allocation in scratch.ObserveAllocations())
@@ -125,14 +152,24 @@ internal static class NodeStorageLocationReport
                 ct.ThrowIfCancellationRequested();
                 if (allocation.WriterState == "reclaimed") continue;
                 var underCurrent = allocation.Directory is { } directory && scratchRoot is not null && IsBelow(scratchRoot, directory);
-                rows.Add(new("scratch/" + allocation.Id, "scratch-allocation", allocation.Id, allocation.Directory,
-                    Source: underCurrent ? "receipt" : "retained", WriterState: allocation.WriterState,
+                if (!underCurrent && allocation.Directory is { } retained && Path.GetDirectoryName(retained) is { } root)
+                    retainedScratch.Add(root);
+                rows.Add(new("scratch/" + allocation.Id, "scratch-allocation", node, allocation.Directory,
+                    Source: underCurrent ? "inherited" : "retained", WriterState: allocation.WriterState,
                     RetainExactPath: true));
             }
         }
         catch (Exception error) when (ObservationError(error))
         {
             rows.Add(new("scratch-allocation", "scratch-allocation", node, null, Availability: "unknown"));
+        }
+
+        foreach (var root in retainedScratch)
+        {
+            var normalized = OperatingSystem.IsWindows() ? root.ToUpperInvariant() : root;
+            var id = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(normalized)))
+                .ToLowerInvariant();
+            rows.Add(new("scratch-root/" + id, "scratch-retained", node, root, Source: "retained", RetainExactPath: true));
         }
 
         var drives = DriveInfo.GetDrives();

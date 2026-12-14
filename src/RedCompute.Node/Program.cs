@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using RedCompute.Core.Storage;
 using RedCompute.Node.Credentials;
+using RedCompute.Node.Control;
 using RedCompute.PluginSdk.Hosting.Local;
 
 namespace RedCompute.Node;
@@ -19,11 +20,27 @@ public static class Program
         {
             paths = NodePaths.Resolve(bootstrap.Platform.GetEnvironmentVariable, bootstrap.Platform.GetFolderPath,
                 OperatingSystem.IsWindows());
+            if (args.FirstOrDefault() == "install"
+                && NodeCommands.ParseOptions(args.Skip(1).ToArray()).TryGetValue("data-root", out var location))
+            {
+                if (!OperatingSystem.IsWindows() && Environment.IsPrivilegedProcess)
+                    throw new NodeCommandException("root", "Run the Leaf Node installer as your own user.", NodeExitCodes.Refused);
+                using var instance = InstanceLock.TryAcquire(paths)
+                    ?? throw new NodeCommandException("node_running", "Stop Leaf Node before choosing its initial data folder.", NodeExitCodes.Refused);
+                paths = NodeStoragePlacement.FirstInstall(paths, location);
+            }
+            else paths = NodeStoragePlacement.Read(paths).Resolve(paths);
         }
         catch (NodeCommandException error)
         {
             Console.Error.WriteLine(error.Message);
             return error.ExitCode;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException
+                                      or System.Text.Json.JsonException or InvalidDataException)
+        {
+            Console.Error.WriteLine($"Leaf Node storage could not be opened: {error.Message}");
+            return NodeExitCodes.Configuration;
         }
         ConfigureDataRoot(paths);
 

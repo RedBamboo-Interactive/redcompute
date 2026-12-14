@@ -70,14 +70,19 @@ public sealed partial class LeafNodeScratch(string nodeData, string? storageAnch
     public string Prepare(string nodeId, string runtimeId, string logicalId, long generation)
     {
         var (key, receipt) = Location(nodeId, runtimeId, logicalId, generation);
+        if (File.Exists(receipt))
+        {
+            using var existingLock = LockAllocation(receipt);
+            if (ReadUsableAllocation(receipt) is { } existing) return existing;
+        }
+
+        // Take the location reservation before the allocation lock, matching expiry. An admitted
+        // location remains protected until the new allocation receipt becomes visible.
+        CreatePrivateDirectory(Anchor);
+        using var reservation = NodeStorageRoots.Reserve(Anchor);
         Directory.CreateDirectory(Receipts);
         using var allocationLock = LockAllocation(receipt);
-        ThrowIfRetired(receipt);
-        if (ReadAllocation(receipt) is { } existing)
-        {
-            CheckAvailable(existing);
-            return existing;
-        }
+        if (ReadUsableAllocation(receipt) is { } admitted) return admitted;
 
         var root = ValidateRoot(Root);
         EnsureScratchRoot(root);
@@ -110,6 +115,11 @@ public sealed partial class LeafNodeScratch(string nodeData, string? storageAnch
     public string? ReadActive(string nodeId, string runtimeId, string logicalId, long generation)
     {
         var (_, receipt) = Location(nodeId, runtimeId, logicalId, generation);
+        return ReadUsableAllocation(receipt);
+    }
+
+    private static string? ReadUsableAllocation(string receipt)
+    {
         ThrowIfRetired(receipt);
         var directory = ReadAllocation(receipt);
         if (directory is not null) CheckAvailable(directory);

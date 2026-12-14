@@ -13,13 +13,23 @@ internal sealed class WorkspaceNodeProjection(
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private WorkspaceMountBroker? _broker;
-    private WorkspaceCommitter? _committer;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, WorkspaceCommitter> _committers =
+        new(StringComparer.OrdinalIgnoreCase);
 
-    private WorkspaceCommitter? Committer()
-        => installationId is { } installation
-            ? LazyInitializer.EnsureInitialized(ref _committer, () =>
-                new WorkspaceCommitter(new WorkspaceWriteRecoveryStore(paths, installation, nodeId), ExchangeAsync))
+    private IWorkspaceMount? OpenMount(WorkspaceMountControlRequest request, Guid workspaceId)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        var location = NodeStoragePlacement.Read(paths).SelectWorkspace(paths, request);
+        if (location is null) return null;
+        NodeStoragePlacement.RefuseRedirected(location.MountRoot);
+        NodeStoragePlacement.RefuseRedirected(location.RecoveryRoot);
+        var committer = installationId is { } installation
+            ? _committers.GetOrAdd(location.RecoveryRoot, recoveryRoot =>
+                new WorkspaceCommitter(new WorkspaceWriteRecoveryStore(recoveryRoot, installation, nodeId), ExchangeAsync))
             : null;
+        return WinFspWorkspaceMount.Open(location.MountRoot, request, workspaceId,
+            (operation, token) => ExchangeAsync(operation, default, token), committer, PublishFailureAsync);
+    }
 
     internal static bool NativeAvailable()
     {
@@ -56,10 +66,7 @@ internal sealed class WorkspaceNodeProjection(
                 var reply = await ExchangeAsync(new(mount, WorkspaceProjectionOperation.Probe), default, token);
                 return reply.Status is { StatusCode: 200, WorkspaceId: { } id } ? id : null;
             },
-            (mount, workspaceId, _) => Task.FromResult(OperatingSystem.IsWindows()
-                ? WinFspWorkspaceMount.Open(paths, mount, workspaceId,
-                    (operation, token) => ExchangeAsync(operation, default, token), Committer(), PublishFailureAsync)
-                : null)));
+            (mount, workspaceId, _) => Task.FromResult(OpenMount(mount, workspaceId))));
         var reply = await broker.HandleAsync(request, ct);
         return JsonSerializer.SerializeToNode(reply, Json)!.AsObject();
     }

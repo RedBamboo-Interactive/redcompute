@@ -26,7 +26,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
           leaf-node status
           leaf-node repin --code ABCD-EFGH   (the re-pin code the node's owner made in Leaf)
           leaf-node unpair
-          leaf-node install [--keep-running-when-logged-out]
+          leaf-node install [--data-root <empty absolute folder>] [--keep-running-when-logged-out]
           leaf-node uninstall
           leaf-node run              (Leaf Node in the background; started by install)
           leaf-node stop | kill-all | logs [--lines N] | version
@@ -51,6 +51,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
           leaf-node storage disable | status
           leaf-node storage recover-placement [--discard-invalid]
           leaf-node storage locations   (read-only JSON report of this node)
+          leaf-node storage workspace-location --mount-root <folder> --recovery-root <folder>  (new sessions on Windows)
 
         Session scratch on this machine:
           leaf-node scratch location
@@ -293,7 +294,16 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
 
     private async Task<int> StatusAsync(IReadOnlyDictionary<string, string?> options, CancellationToken ct)
     {
-        var answer = await ControlClient.SendAsync(env.Paths, new JsonObject { ["verb"] = "status" }, ct: ct);
+        JsonObject? answer;
+        try
+        {
+            answer = await ControlClient.SendAsync(env.Paths, new JsonObject { ["verb"] = "status" }, ct: ct);
+        }
+        catch (Exception error) when (error is IOException or NodeCommandException { Code: "no_answer" })
+        {
+            // Stop can close the connection after the status client has already connected.
+            answer = null;
+        }
         if (answer is null)
         {
             answer = NodeLifecycle.StateJson(env.StateStore.Load());
@@ -600,6 +610,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
         var installer = new NodeInstaller(env.Paths, env.Host, Platform(), env.Log);
         var executable = installer.Install(AppContext.BaseDirectory, AgentIdentity.Version, options.ContainsKey("keep-running-when-logged-out"));
         output.WriteLine($"Installed leaf-node {AgentIdentity.Version} ({executable}); it starts at logon and is running now.");
+        output.WriteLine($"Node data folder: {env.Paths.Data}");
         if (env.StateStore.Load().Pairing is null)
             output.WriteLine("Next: leaf-node pair --server https://<leaf address> --code <code from Leaf>");
         return NodeExitCodes.Ok;

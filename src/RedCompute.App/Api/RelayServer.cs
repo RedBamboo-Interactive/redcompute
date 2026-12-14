@@ -634,7 +634,7 @@ public class RelayServer
                 var runtime = new RemoteSessionLifecycleRuntime(inputQueueStore, configuration.CurrentPairing,
                     configuration.ResolveAsync, TimeProvider.System, inputQueue.Signal, configuration.ResolveConfigured,
                     localHost, configuration.ListMoveWorkspacesAsync,
-                    new LeafNodeScratch(Path.GetDirectoryName(runtimeConfig.PairingStatePath)!),
+                    new LeafNodeScratch(Path.GetDirectoryName(runtimeConfig.PairingStatePath)!, runtimeConfig.NodeStorageAnchor),
                     workspacePipe is { } pipe ? new RemoteAgentWorkspacePreparer(pipe) : null, claudeHook);
                 inputQueue.RemoteRuntimeLookup = runtime.FindLocalSession;
                 _remoteSessionRuntime = await RemoteSessionRuntimeHost.StartAsync(runtime, configuration.IsReady,
