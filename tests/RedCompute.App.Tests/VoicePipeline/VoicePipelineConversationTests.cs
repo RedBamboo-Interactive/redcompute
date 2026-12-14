@@ -1139,6 +1139,36 @@ public sealed class VoicePipelineConversationTests
         finally { await provider.CloseVoiceSessionAsync(created.ProviderSessionId, default); }
     }
 
+    [Theory(Timeout = 30_000)]
+    [InlineData("portrait", "This call uses a still portrait.")]
+    [InlineData("liveportrait", "This call uses LivePortrait.")]
+    [InlineData("locavatar", null)]
+    public async Task The_voice_prompt_only_describes_supported_avatar_modes(string mode, string? description)
+    {
+        var calls = new FakeCalls
+        {
+            SttDefaultText = "What's happening?",
+            Decide = (_, _) => Task.FromResult<VoiceConversationDecision?>(new("I'm checking the delivery.")),
+        };
+        using var peer = new FakePeer();
+        var log = new EventLog();
+        var provider = NewProvider(Config(Enable), _ => { }, calls, _ => peer);
+        await provider.StartAsync();
+        var created = await provider.CreateVoiceSessionAsync(Request() with { AvatarMode = mode }, log.Sink, default);
+        try
+        {
+            await log.WaitForType("session.started");
+            peer.Say();
+            await log.WaitForType("session.output_transcript.delta");
+            Assert.NotEmpty(calls.SystemPrompts);
+            if (description is null)
+                Assert.DoesNotContain(calls.SystemPrompts, system => system.Contains("This call uses", StringComparison.Ordinal));
+            else
+                Assert.Contains(calls.SystemPrompts, system => system.Contains(description, StringComparison.Ordinal));
+        }
+        finally { await provider.CloseVoiceSessionAsync(created.ProviderSessionId, default); }
+    }
+
     [Fact(Timeout = 30_000)]
     public async Task Older_voice_client_can_open_a_serial_call_with_an_opted_in_provider()
     {

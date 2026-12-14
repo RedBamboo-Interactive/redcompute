@@ -171,7 +171,6 @@ internal sealed class PipelineConversation : IAsyncDisposable
         {
             "portrait" => "This call uses a still portrait. Your voice conveys emotion.",
             "liveportrait" => "This call uses LivePortrait. Your reply emotion drives facial expression. Choose happy for a smile. You cannot see the rendered result.",
-            "locavatar" => "This call uses LocAvatar. Spoken audio drives motion and emotion can guide speech delivery. You cannot independently pose or see the avatar.",
             _ => "",
         };
         return $"""
