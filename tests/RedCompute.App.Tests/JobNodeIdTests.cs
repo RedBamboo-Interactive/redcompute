@@ -80,7 +80,11 @@ public sealed class JobNodeIdTests : IDisposable
         _output.WriteLine($"{rows} rows, {bytes / (1024 * 1024)} MB, {hashesBefore.Length} pages: Jobs.NodeId added in "
             + $"{added?.TotalMilliseconds:0.##} ms, pages changed: {string.Join(", ", changed)}");
         Assert.NotNull(added);
-        Assert.Equal(pagesBefore, Scalar(database, "PRAGMA page_count"));
+        // The same boot builds the concurrency index, which an old database lacks: it appends its own pages, a small
+        // fraction of the table's, while the pages already there stay as they were (below).
+        var pagesAfter = Scalar(database, "PRAGMA page_count");
+        Assert.True(pagesAfter > pagesBefore && pagesAfter - pagesBefore < pagesBefore / 20,
+            $"{pagesAfter - pagesBefore} pages added to {pagesBefore}");
         Assert.True(changed.Length <= 8, $"{changed.Length} of {hashesBefore.Length} pages changed: {string.Join(", ", changed.Take(20))}");
         Assert.Equal(rows, Scalar(database, "SELECT COUNT(*) FROM Jobs WHERE NodeId IS NULL"));
 
@@ -89,8 +93,9 @@ public sealed class JobNodeIdTests : IDisposable
         {
             db.MigrateSchema();
             Assert.Null(db.NodeIdColumnAddedIn);
+            Assert.Null(db.JobConcurrencyIndexBuiltIn);
         }
-        Assert.Equal(pagesBefore, Scalar(database, "PRAGMA page_count"));
+        Assert.Equal(pagesAfter, Scalar(database, "PRAGMA page_count"));
 
         // EF reads an old row's missing value as null.
         using (var db = new RedComputeDbContext(database))
@@ -188,7 +193,8 @@ public sealed class JobNodeIdTests : IDisposable
         using (var connection = Open(database))
         using (var drop = connection.CreateCommand())
         {
-            drop.CommandText = "ALTER TABLE Jobs DROP COLUMN NodeId";
+            // The concurrency index came after NodeId and covers it: a database from before C3 has neither.
+            drop.CommandText = $"DROP INDEX {RedComputeDbContext.JobConcurrencyIndex}; ALTER TABLE Jobs DROP COLUMN NodeId";
             drop.ExecuteNonQuery();
         }
         SqliteConnection.ClearAllPools();
