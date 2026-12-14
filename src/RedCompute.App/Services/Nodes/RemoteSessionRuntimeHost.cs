@@ -9,12 +9,12 @@ using RedCompute.NodeLink;
 namespace RedCompute.App.Services.Nodes;
 
 /// <summary>The owner-run loopback listener reached only by the session runtime forward.</summary>
-internal sealed class RemoteSessionRuntimeHost(WebApplication app) : IAsyncDisposable
+internal sealed class RemoteSessionRuntimeHost(WebApplication app, IDisposable? hookLookup) : IAsyncDisposable
 {
     internal Uri Address => new(app.Urls.Single());
 
     internal static async Task<RemoteSessionRuntimeHost> StartAsync(RemoteSessionLifecycleRuntime runtime,
-        Func<bool> isReady, int port, CancellationToken ct)
+        Func<bool> isReady, int port, CancellationToken ct, RemoteClaudeWorkspaceSaveHook? claudeHook = null)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
@@ -33,10 +33,17 @@ internal sealed class RemoteSessionRuntimeHost(WebApplication app) : IAsyncDispo
                 (HttpContext context) => HandleAsync(context, runtime, operation));
         }
 
+        if (claudeHook is not null)
+            app.MapPost(RemoteClaudeWorkspaceSaveHook.Route, async context =>
+            {
+                var result = await claudeHook.HandleAsync(context, runtime);
+                await result.ExecuteAsync(context);
+            });
+
         try
         {
             await app.StartAsync(ct);
-            return new(app);
+            return new(app, claudeHook?.Attach(runtime, new Uri(app.Urls.Single())));
         }
         catch
         {
@@ -86,6 +93,7 @@ internal sealed class RemoteSessionRuntimeHost(WebApplication app) : IAsyncDispo
 
     public async ValueTask DisposeAsync()
     {
+        hookLookup?.Dispose();
         try { await app.StopAsync(); }
         finally { await app.DisposeAsync(); }
     }

@@ -1096,6 +1096,7 @@ public partial class ClaudeSessionService
         var placement = SessionPlacementScope.Current;
         var handoff = SessionHandoffScope.Current;
         var id = handoff?.RuntimeSessionId ?? Guid.NewGuid().ToString("N")[..12];
+        var saveHook = ClaudeWorkspaceSaveHookScope.For(id);
         developerInstructions = handoff?.WithInstructions(developerInstructions) ?? developerInstructions;
         var nativeId = handoff is null ? null : new Guid(System.Security.Cryptography.SHA256.HashData(
             Encoding.UTF8.GetBytes(handoff.OperationId)).AsSpan(0, 16)).ToString();
@@ -1106,7 +1107,7 @@ public partial class ClaudeSessionService
         return await LaunchGate.RunWhenInstallIdleAsync(() => StartSessionCoreAsync(
             id, projectPath, model, userId, userName, userAvatarUrl, effort, qualityTier,
             providerEntity, repositoryId, provenance, scratch, confidential,
-            developerInstructions, access, deliveredAsOneMessage, placement, nativeId, ct), ct);
+            developerInstructions, access, deliveredAsOneMessage, placement, nativeId, saveHook, ct), ct);
     }
 
     private async Task<ClaudeSessionInfo?> StartSessionCoreAsync(string id, string projectPath, string? model, string? userId,
@@ -1114,7 +1115,7 @@ public partial class ClaudeSessionService
         string? providerEntity, Guid? repositoryId, JobProvenance provenance,
         SessionScratchChoice scratch, bool confidential,
         string? developerInstructions, Core.Sessions.SessionAccessState? access,
-        bool deliveredAsOneMessage, string? placement, string? nativeId, CancellationToken ct)
+        bool deliveredAsOneMessage, string? placement, string? nativeId, ClaudeWorkspaceSaveHook? saveHook, CancellationToken ct)
     {
         if (_sessions.Count >= _config.MaxSessions)
         {
@@ -1179,6 +1180,7 @@ public partial class ClaudeSessionService
         PopulateSessionArgs(arguments, info.PermissionMode, model: model, effort: effort,
             developerInstructions: handoffFile is null ? developerInstructions : null,
             leafMcpUrl: LeafMcpGateway.UrlFor(environment), handoffFile: handoffFile, newNativeId: nativeId);
+        if (saveHook is not null) environment = saveHook.Apply(arguments, environment);
         var nativeMcp = await ClaudeNativeMcp.ApplyAsync(_host, claudePath, id, provenance, environment, arguments, ct);
         var spec = CliSpec(claudePath, arguments, _host.Path(projectPath), environment, SessionOwner);
 
@@ -1240,6 +1242,7 @@ public partial class ClaudeSessionService
         JobProvenance? provenance = null, CancellationToken ct = default)
     {
         var handoff = SessionHandoffScope.For(sessionId);
+        var saveHook = ClaudeWorkspaceSaveHookScope.For(sessionId);
         // Before the launch gate, which is held for the whole launch; the core still decides whether it resumes.
         var scratch = !_sessions.ContainsKey(sessionId)
             && _sessionStore.FindSession(sessionId) is { } record
@@ -1247,11 +1250,11 @@ public partial class ClaudeSessionService
                 ? await SessionScratch.ForSessionAsync(_scratchAllocator, _host, sessionId, record.ScratchDirectory, _log)
                 : null;
         return await LaunchGate.RunWhenInstallIdleAsync(
-            () => ResumeSessionCoreAsync(sessionId, provenance, scratch, handoff, ct), ct);
+            () => ResumeSessionCoreAsync(sessionId, provenance, scratch, handoff, saveHook, ct), ct);
     }
 
     private async Task<ClaudeSessionInfo?> ResumeSessionCoreAsync(string sessionId, JobProvenance? provenance,
-        SessionScratchChoice? scratch, SessionHandoff? handoff, CancellationToken ct)
+        SessionScratchChoice? scratch, SessionHandoff? handoff, ClaudeWorkspaceSaveHook? saveHook, CancellationToken ct)
     {
         if (_sessions.ContainsKey(sessionId))
         {
@@ -1367,6 +1370,7 @@ public partial class ClaudeSessionService
             sessionRecord.Model, sessionRecord.Effort, handoffFile is null ? developerInstructions : null,
             LeafMcpGateway.UrlFor(environment), handoffFile, newNativeId: emptyPreparedThread ? storedNativeId : null);
         AddForkArgs(arguments, forkTarget);
+        if (saveHook is not null) environment = saveHook.Apply(arguments, environment);
         provenance ??= sessionRecord.JobId is { } resumeJobId ? _jobTracker.GetJob(resumeJobId)?.CreationProvenance : null;
         var nativeMcp = await ClaudeNativeMcp.ApplyAsync(_host, claudePath, sessionId, provenance, environment, arguments, ct);
         if (sessionRecord.StopReason == SessionStopReasons.NativeMcpPolicyChanged && !nativeMcp.PlanVerified)

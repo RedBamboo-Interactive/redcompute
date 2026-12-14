@@ -51,7 +51,8 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
     Func<SessionRuntimeScope, RemoteSessionLifecycleRequest, RemoteSessionRuntimeWorkspace?>? configuredWorkspace = null,
     IExecutionHost? host = null,
     Func<string, CancellationToken, Task<IReadOnlyList<RemoteMoveWorkspace>>>? listMoveWorkspaces = null,
-    LeafNodeScratch? scratch = null, IRemoteSessionWorkspacePreparer? workspacePreparer = null)
+    LeafNodeScratch? scratch = null, IRemoteSessionWorkspacePreparer? workspacePreparer = null,
+    RemoteClaudeWorkspaceSaveHook? claudeSaveHook = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
@@ -197,6 +198,21 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
         => currentPairing() is { } active
            && grant.Verify(active.PinnedControllerKey, active.NodeId, active.RuntimeId, operation, time.GetUtcNow());
 
+    private static bool RequiresClaudeSaveHook(RemoteSessionRuntimeWorkspace workspace, RemoteSessionLaunchTarget? target)
+        => workspace.Provider.ProviderId == "claude-code" && target?.Workspace is not null;
+
+    internal byte[]? WorkspaceHookControllerKey(WorkspaceMountBinding binding)
+        => currentPairing() is { } active && binding.Matches(active.NodeId) && binding.Scope.RuntimeId == active.RuntimeId
+            ? active.PinnedControllerKey : null;
+
+    internal WorkspaceMountBinding? FindWorkspaceHookBinding(string runtimeSessionId)
+        => queue.FindRemoteRuntimeBinding(runtimeSessionId) is { Thread.LaunchTarget.Workspace: { } workspace } active
+            ? new(active.Scope, workspace.AgentId) : null;
+
+    private ClaudeWorkspaceSaveHook? IssueClaudeSaveHook(SessionRuntimeScope scope,
+        RemoteSessionLaunchTarget? target, string runtimeSessionId)
+        => target?.Workspace is { } workspace ? claudeSaveHook?.Issue(this, new(scope, workspace.AgentId), runtimeSessionId) : null;
+
     internal async Task<(ISessionProvider? Provider, UnifiedSessionInfo? Info)> FindWorkspaceSaveSessionAsync(
         WorkspaceMountBinding mount, CancellationToken ct)
     {
@@ -240,6 +256,11 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
         var session = provider.GetSessionInfo(runtimeId);
         if (session is null)
         {
+            var needsHook = RequiresClaudeSaveHook(workspace, request.LaunchTarget);
+            var saveHook = needsHook ? IssueClaudeSaveHook(scope, request.LaunchTarget, runtimeId) : null;
+            if (needsHook && saveHook is null)
+                return Error(503, "workspace_save_hook_unavailable");
+            using var hook = saveHook is null ? null : ClaudeWorkspaceSaveHookScope.Push(runtimeId, saveHook);
             using var launch = SessionHandoffScope.Push(new(runtimeId, runtimeId, null));
             using var access = SessionAccessScope.Push(workspace.Access);
             session = await provider.StartSessionAsync(workspace.ProjectPath, request.Model, scope.OwnerId, null, null,
@@ -286,6 +307,11 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
             if (request.LaunchTarget?.Workspace is { } targetWorkspace
                 && await workspacePreparer!.PrepareAsync(grant.Scope, targetWorkspace, CancellationToken.None) != workspace.ProjectPath)
                 return Error(503, "workspace_unavailable");
+            var needsHook = RequiresClaudeSaveHook(workspace, request.LaunchTarget);
+            var saveHook = needsHook ? IssueClaudeSaveHook(grant.Scope, request.LaunchTarget, thread.RuntimeSessionId) : null;
+            if (needsHook && saveHook is null)
+                return Error(503, "workspace_save_hook_unavailable");
+            using var hook = saveHook is null ? null : ClaudeWorkspaceSaveHookScope.Push(thread.RuntimeSessionId, saveHook);
             session = await provider.ResumeSessionAsync(thread.RuntimeSessionId, Provenance(grant));
         }
         if (session is null || session.Status == SessionStatus.Starting)

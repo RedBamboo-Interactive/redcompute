@@ -728,13 +728,16 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
     }
 
 
-    [Fact]
-    public async Task Remote_save_receipt_only_reaches_the_original_active_worker_turn()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Remote_save_receipt_only_reaches_the_original_active_worker_turn(bool claude)
     {
         Directory.CreateDirectory(_root);
         using var controller = NoiseKeyPair.Generate();
         var provider = DispatchProxy.Create<IFixtureProvider, Provider>();
         var probe = (Provider)(object)provider;
+        if (claude) probe.ProviderName = "claude-code";
         var agent = Guid.NewGuid();
         var target = new RemoteSessionLaunchTarget(new(agent), null);
         var scope = new SessionRuntimeScope("node", "sessions", "workspace-fixture", 0, "owner", target.Reference);
@@ -743,22 +746,28 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
         var attachments = new InputAttachmentStore(_config, Path.Combine(_root, "bytes"), Path.Combine(_root, "input.db"));
         var queue = new SessionInputQueueStore(_config, attachments);
         var preparer = new NoticeFixturePreparer(_root);
-        var runtime = new RemoteSessionLifecycleRuntime(queue, () => new("node", "sessions", controller.PublicKey),
+        var registry = new CapabilityRegistry();
+        var delivery = new SessionInputQueueService(queue, attachments, registry, null!, new WebSocketBroadcaster(), (_, _) => { })
+        {
+            BindingCommands = new SessionBindingCommands(registry, new SessionBindingTranscriptRoutes(queue)),
+        };
+        var claudeHook = claude ? new RemoteClaudeWorkspaceSaveHook(delivery) : null;
+        var paired = true;
+        var runtime = new RemoteSessionLifecycleRuntime(queue, () => paired ? new("node", "sessions", controller.PublicKey) : null,
             (s, r, _) => Task.FromResult<RemoteSessionRuntimeWorkspace?>(Workspace(s, r)), TimeProvider.System,
-            configuredWorkspace: Workspace, scratch: scratch, workspacePreparer: preparer);
+            configuredWorkspace: Workspace, scratch: scratch, workspacePreparer: preparer, claudeSaveHook: claudeHook);
+        delivery.RemoteRuntimeLookup = runtime.FindLocalSession;
+        await using var host = claude
+            ? await RemoteSessionRuntimeHost.StartAsync(runtime, () => true, 0, default, claudeHook)
+            : null;
+        using var client = claude ? new HttpClient() : null;
 
         var start = new RemoteSessionLifecycleRequest("revision", "probe", LaunchTarget: target);
         var accepted = await runtime.ApplyAsync(SessionRuntimeOperation.Start, Grant(SessionRuntimeOperation.Start, "start", start));
         Assert.Equal(201, accepted.Status);
         var thread = JsonSerializer.Deserialize<RemoteSessionLifecycleThread>(accepted.Body, Json)!;
-        var registry = new CapabilityRegistry();
-        var delivery = new SessionInputQueueService(queue, attachments, registry, null!, new WebSocketBroadcaster(), (_, _) => { })
-        {
-            BindingCommands = new SessionBindingCommands(registry, new SessionBindingTranscriptRoutes(queue)),
-            RemoteRuntimeLookup = runtime.FindLocalSession,
-        };
         probe.KeepInputActive = true;
-        probe.ExactSteeringTurn = "original-native-turn";
+        probe.ExactSteeringTurn = claude ? null : "original-native-turn";
         probe.Info!.WorkspaceWriterRootPid = 430;
 
         await OpenTurn("original");
@@ -775,20 +784,87 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
         Assert.False(await WorkspaceSaveFailurePipe.SendAsync(pipe, stale, deadline.Token));
         Assert.False(await WorkspaceSaveFailurePipe.SendAsync(pipe, failure with { WriterCreatedUtcTicks = 501 }, deadline.Token));
         Assert.True(await WorkspaceSaveFailurePipe.SendAsync(pipe, failure, deadline.Token));
-        await delivery.ProcessSessionAsync(thread.RuntimeSessionId, default);
-        await delivery.WaitForDeliveryQuiescenceAsync(deadline.Token);
-        var notice = Assert.Single(probe.ExactSteers);
-        Assert.Equal("original-native-turn", notice.Turn);
-        Assert.Contains(failure.OperationId.ToString("N"), notice.Text, StringComparison.Ordinal);
+        if (claude)
+        {
+            var hook = Assert.IsType<ClaudeWorkspaceSaveHook>(probe.StartHook);
+            Assert.Equal(new Uri(host!.Address, RemoteClaudeWorkspaceSaveHook.Route), hook.Endpoint);
+            // The post-receipt resolver is available to a native process relaunched by the worker.
+            Assert.Equal(hook, ClaudeWorkspaceSaveHookScope.For(thread.RuntimeSessionId));
+            Assert.Null(ClaudeWorkspaceSaveHookScope.For("another-session"));
+            Assert.Equal(HttpStatusCode.Forbidden, (await Query("wrong-token")).Status);
+            var signed = hook.Token.Split('.');
+            var tampered = (signed[1][0] == 'A' ? 'B' : 'A') + signed[1][1..];
+            Assert.Equal(HttpStatusCode.Forbidden, (await Query(signed[0] + "." + tampered)).Status);
+            Assert.Equal(HttpStatusCode.NoContent, (await Query(hook.Token, native: "wrong-native")).Status);
+            Assert.Equal(HttpStatusCode.NoContent, (await Query(hook.Token, path: "memory/Different.md")).Status);
+            var other = claudeHook!.Issue(runtime,
+                failure.Binding with { Scope = scope with { LogicalSessionId = "other" } }, thread.RuntimeSessionId);
+            Assert.NotNull(other);
+            Assert.Equal(HttpStatusCode.NoContent, (await Query(other.Token)).Status);
+
+            var claimed = await Query(hook.Token);
+            Assert.Equal(HttpStatusCode.OK, claimed.Status);
+            using var result = JsonDocument.Parse(claimed.Body);
+            Assert.Equal("block", result.RootElement.GetProperty("decision").GetString());
+            Assert.Contains(failure.OperationId.ToString("N"), result.RootElement.GetProperty("reason").GetString(),
+                StringComparison.Ordinal);
+            var toolFailure = await Query(hook.Token, hookEvent: "PostToolUseFailure");
+            Assert.Contains(failure.OperationId.ToString("N"), toolFailure.Body, StringComparison.Ordinal);
+            Assert.Equal(HttpStatusCode.NoContent, (await Query(hook.Token, toolUse: "different-tool")).Status);
+            Assert.Empty(probe.ExactSteers);
+            // Leave another original-turn notice pending to prove it cannot be claimed after rollover.
+            Assert.True(await WorkspaceSaveFailurePipe.SendAsync(pipe, failure with { OperationId = Guid.NewGuid() }, deadline.Token));
+        }
+        else
+        {
+            await delivery.ProcessSessionAsync(thread.RuntimeSessionId, default);
+            await delivery.WaitForDeliveryQuiescenceAsync(deadline.Token);
+            var notice = Assert.Single(probe.ExactSteers);
+            Assert.Equal("original-native-turn", notice.Turn);
+            Assert.Contains(failure.OperationId.ToString("N"), notice.Text, StringComparison.Ordinal);
+        }
 
         queue.CloseTurn(thread.RuntimeSessionId, new("Idle", null, SessionTurnOutcomes.Completed, DateTimeOffset.UtcNow, 0));
         probe.Info.Status = SessionStatus.Idle;
-        probe.ExactSteeringTurn = "next-native-turn";
+        probe.ExactSteeringTurn = claude ? null : "next-native-turn";
         preparer.Ready = true;
         await OpenTurn("next");
         Assert.False(await WorkspaceSaveFailurePipe.SendAsync(pipe, failure, deadline.Token));
-        await delivery.ProcessSessionAsync(thread.RuntimeSessionId, default);
-        Assert.Single(probe.ExactSteers);
+        if (claude)
+        {
+            Assert.Equal(HttpStatusCode.NoContent, (await Query(probe.StartHook!.Token, toolUse: "next")).Status);
+            paired = false;
+            Assert.Equal(HttpStatusCode.Forbidden, (await Query(probe.StartHook.Token)).Status);
+            paired = true;
+            queue.CloseTurn(thread.RuntimeSessionId, new("Idle", null, SessionTurnOutcomes.Completed, DateTimeOffset.UtcNow, 0));
+            probe.Info!.Status = SessionStatus.Stopped;
+            probe.Info.StopReason = SessionStopReasons.UserStopped;
+            var resume = start with { RuntimeSessionId = thread.RuntimeSessionId, NativeThreadId = thread.NativeThreadId };
+            var resumed = await runtime.ApplyAsync(SessionRuntimeOperation.Resume, Grant(SessionRuntimeOperation.Resume, "resume", resume));
+            Assert.Equal(200, resumed.Status);
+            Assert.Equal(probe.StartHook, probe.ResumeHook);
+        }
+        else
+        {
+            await delivery.ProcessSessionAsync(thread.RuntimeSessionId, default);
+            Assert.Single(probe.ExactSteers);
+        }
+
+        async Task<(HttpStatusCode Status, string Body)> Query(string token, string? native = null, string path = "memory/Fixture.md",
+            string toolUse = "original-tool", string hookEvent = "PostToolUse")
+        {
+            using var message = new HttpRequestMessage(HttpMethod.Post, new Uri(host!.Address, RemoteClaudeWorkspaceSaveHook.Route))
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new
+                {
+                    session_id = native ?? thread.NativeThreadId, hook_event_name = hookEvent, tool_use_id = toolUse,
+                    tool_name = "Write", cwd = _root, tool_input = new { file_path = Path.Combine(_root, path) },
+                }), System.Text.Encoding.UTF8, "application/json"),
+            };
+            message.Headers.Add(ClaudeWorkspaceSaveHook.Header, token);
+            using var reply = await client!.SendAsync(message, deadline.Token);
+            return (reply.StatusCode, await reply.Content.ReadAsStringAsync(deadline.Token));
+        }
 
         RemoteSessionRuntimeWorkspace Workspace(SessionRuntimeScope current, RemoteSessionLifecycleRequest command)
             => new(current.OwnerId, current.AccessScope, command.Revision, _root, "probe", provider, new("ask", "ask"), null);
@@ -872,12 +948,15 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
         });
         public bool LoseStartReply { get; set; }
         public bool KeepInputActive { get; set; }
+        public string ProviderName { get; set; } = "codex";
+        public ClaudeWorkspaceSaveHook? StartHook { get; private set; }
+        public ClaudeWorkspaceSaveHook? ResumeHook { get; private set; }
         public string? ExactSteeringTurn { get; set; }
         public List<(string Turn, string Text)> ExactSteers { get; } = [];
 
         protected override object? Invoke(MethodInfo? method, object?[]? args) => method?.Name switch
         {
-            "get_ProviderId" => "codex",
+            "get_ProviderId" => ProviderName,
             "get_Capabilities" => SessionCapabilities.PersistentSessions | SessionCapabilities.Resume
                 | (ExactSteeringTurn is null ? SessionCapabilities.None : SessionCapabilities.SupportsSteering),
             nameof(ISessionProvider.GetExactSteeringTurn) => ExactSteeringTurn,
@@ -908,11 +987,12 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
             Info = new UnifiedSessionInfo
             {
                 Id = SessionHandoffScope.Current!.RuntimeSessionId,
-                Provider = "codex", ProviderEntity = (string?)args[10],
+                Provider = ProviderName, ProviderEntity = (string?)args[10],
                 ProjectName = "fixture", ProjectPath = (string)args[0]!, UserId = (string?)args[2],
                 ProviderSessionId = "fixture-native-thread", Status = SessionStatus.Idle,
                 AccessLevel = SessionAccessScope.Current!.AccessLevel, MaxAccessLevel = SessionAccessScope.Current.MaxAccessLevel,
             };
+            StartHook = ClaudeWorkspaceSaveHookScope.For(Info.Id);
             if (!LoseStartReply) return Task.FromResult<UnifiedSessionInfo?>(Info);
             LoseStartReply = false;
             return Task.FromException<UnifiedSessionInfo?>(new IOException("simulated lost reply after durable provider start"));
@@ -952,7 +1032,8 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
         private Task<UnifiedSessionInfo?> Resume()
         {
             Resumes++;
-            Info!.Status = SessionStatus.Idle;
+            ResumeHook = ClaudeWorkspaceSaveHookScope.For(Info!.Id);
+            Info.Status = SessionStatus.Idle;
             Info.StopReason = null;
             return Task.FromResult<UnifiedSessionInfo?>(Info);
         }

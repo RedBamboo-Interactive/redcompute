@@ -629,15 +629,16 @@ public class RelayServer
             {
                 var configuration = new RemoteSessionRuntimeConfiguration(runtimeConfig, instance =>
                     bindingCommands.Providers().FirstOrDefault(candidate => candidate.Instance == instance).Provider, localHost);
+                var workspacePipe = OperatingSystem.IsWindows() ? runtimeConfig.WorkspaceControlPipe : null;
+                var claudeHook = workspacePipe is null ? null : new RemoteClaudeWorkspaceSaveHook(inputQueue);
                 var runtime = new RemoteSessionLifecycleRuntime(inputQueueStore, configuration.CurrentPairing,
                     configuration.ResolveAsync, TimeProvider.System, inputQueue.Signal, configuration.ResolveConfigured,
                     localHost, configuration.ListMoveWorkspacesAsync,
                     new LeafNodeScratch(Path.GetDirectoryName(runtimeConfig.PairingStatePath)!),
-                    OperatingSystem.IsWindows() && runtimeConfig.WorkspaceControlPipe is { } pipe
-                        ? new RemoteAgentWorkspacePreparer(pipe) : null);
+                    workspacePipe is { } pipe ? new RemoteAgentWorkspacePreparer(pipe) : null, claudeHook);
                 inputQueue.RemoteRuntimeLookup = runtime.FindLocalSession;
                 _remoteSessionRuntime = await RemoteSessionRuntimeHost.StartAsync(runtime, configuration.IsReady,
-                    runtimeConfig.Port, ct);
+                    runtimeConfig.Port, ct, claudeHook);
                 if (OperatingSystem.IsWindows() && runtimeConfig.WorkspaceControlPipe is { } savePipe)
                     _remoteWorkspaceSaves = new(savePipe, runtimeConfig.RuntimeId,
                         (failure, token) => inputQueue.AdmitRemoteWorkspaceSaveAsync(failure, runtime, localHost.Containment, token));

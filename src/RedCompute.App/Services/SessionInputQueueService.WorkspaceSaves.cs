@@ -33,6 +33,25 @@ public sealed partial class SessionInputQueueService
         return _workspaceSaveToolNotices.Claim(query, root, turn.TurnId, DateTimeOffset.UtcNow);
     }
 
+    internal async Task<IReadOnlyList<Guid>> ReadRemoteClaudeWorkspaceSaveToolNoticesAsync(
+        WorkspaceSaveToolQuery query, WorkspaceMountBinding binding, RemoteSessionLifecycleRuntime runtime, CancellationToken ct)
+    {
+        var now = DateTimeOffset.UtcNow;
+        if (!query.IsValid || query.AgentId != binding.AgentId || query.UserId != binding.Scope.OwnerId
+            || !_workspaceSaveToolNotices.HasPending(query.SessionId, now))
+            return [];
+
+        var (_, session) = await runtime.FindWorkspaceSaveSessionAsync(binding, ct);
+        if (session?.Id != query.SessionId || session.Status != SessionStatus.Active || session.Provider != "claude-code"
+            || session.ProviderSessionId != query.NativeSessionId || session.UserId != query.UserId
+            || session.ProjectPath is not { Length: > 0 } root || HasStopIntent(query.SessionId)
+            || _store.GetOpenWorkspaceWriterTurn(query.SessionId) is not { ActiveSeen: true } turn)
+            return [];
+
+        var receipts = _workspaceSaveToolNotices.Claim(query, root, turn.TurnId, now);
+        return _store.GetOpenWorkspaceWriterTurn(query.SessionId)?.TurnId == turn.TurnId ? receipts : [];
+    }
+
     internal async Task<SessionInputQueueItem?> AdmitWorkspaceSaveNoticeAsync(LocalWorkspaceSaveNotice notice,
         IEnumerable<UnifiedSessionInfo> liveSessions, IHostContainment containment, CancellationToken ct)
     {
@@ -57,6 +76,9 @@ public sealed partial class SessionInputQueueService
 
         var notice = new WorkspaceSaveNotice(failure.OperationId, failure.Binding.AgentId, failure.WorkspaceId,
             failure.OccurredAt, failure.Reason, failure.RelativePath);
+        if (session.Provider == "claude-code" && session.ProviderSessionId is { Length: > 0 } native)
+            return _store.GetOpenWorkspaceWriterTurn(session.Id)?.TurnId == turn.TurnId
+                && _workspaceSaveToolNotices.Retain(notice, session.Id, turn.TurnId, native, DateTimeOffset.UtcNow);
         return await AdmitFencedWorkspaceSaveAsync(notice, provider, session, turn, ct) is not null;
     }
 

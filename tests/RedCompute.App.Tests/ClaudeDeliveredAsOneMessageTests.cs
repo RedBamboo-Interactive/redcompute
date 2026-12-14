@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 using RedCompute.Core.Jobs;
 using RedCompute.Plugin.ClaudeCode;
 using RedCompute.PluginSdk;
@@ -166,6 +167,44 @@ public sealed class ClaudeDeliveredAsOneMessageTests : IDisposable
     [Fact]
     public void An_unknown_session_is_reported_as_not_known()
         => Assert.False(_service.SetDeliveredAsOneMessage("missing", true));
+
+    [Fact]
+    public void Scoped_workspace_save_hook_reaches_the_original_Claude_launch_and_resume_without_argv_credentials()
+    {
+        var hook = new ClaudeWorkspaceSaveHook(new Uri("http://127.0.0.1:40123/runtime/workspace/claude/save-outcome"),
+            "synthetic-worker-hook");
+        using (SessionHandoffScope.Push(new("workspace-fixture", "workspace-fixture", null)))
+        using (ClaudeWorkspaceSaveHookScope.Push("workspace-fixture", hook))
+            Assert.Equal("workspace-fixture", Start());
+
+        _store.SaveSession(Record("workspace-resume", deliveredAsOneMessage: false));
+        using (ClaudeWorkspaceSaveHookScope.Push("workspace-resume", hook))
+            Assert.NotNull(_service.ResumeSession("workspace-resume", Provenance()));
+
+        var originals = _launches.ToArray();
+        Assert.Equal(2, originals.Length);
+        foreach (var launch in originals)
+        {
+            var settingsAt = launch.ArgumentList.IndexOf("--settings");
+            Assert.True(settingsAt >= 0);
+            using var settings = JsonDocument.Parse(launch.ArgumentList[settingsAt + 1]);
+            var checks = settings.RootElement.GetProperty("hooks");
+            foreach (var hookEvent in new[] { "PostToolUse", "PostToolUseFailure" })
+            {
+                var check = checks.GetProperty(hookEvent)[0].GetProperty("hooks")[0];
+                Assert.Equal(hook.Endpoint.AbsoluteUri, check.GetProperty("url").GetString());
+                Assert.Equal("$LEAF_WORKSPACE_SAVE_HOOK_TOKEN",
+                    check.GetProperty("headers").GetProperty(ClaudeWorkspaceSaveHook.Header).GetString());
+            }
+            Assert.Equal(hook.Token, launch.Environment["LEAF_WORKSPACE_SAVE_HOOK_TOKEN"]);
+            Assert.DoesNotContain(launch.ArgumentList, arg => arg.Contains(hook.Token, StringComparison.Ordinal));
+        }
+
+        Start();
+        var unrelated = _launches[^1];
+        Assert.DoesNotContain("--settings", unrelated.ArgumentList);
+        Assert.False(unrelated.Environment.ContainsKey("LEAF_WORKSPACE_SAVE_HOOK_TOKEN"));
+    }
 
     private string Start()
     {
