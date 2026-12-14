@@ -729,6 +729,63 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
 
 
     [Theory]
+    [InlineData(SessionStatus.Idle)]
+    [InlineData(SessionStatus.Stopped)]
+    public async Task Remote_workspace_resume_remounts_the_original_directory_before_reusing_the_thread(SessionStatus status)
+    {
+        Directory.CreateDirectory(_root);
+        using var controller = NoiseKeyPair.Generate();
+        var provider = DispatchProxy.Create<IFixtureProvider, Provider>();
+        var probe = (Provider)(object)provider;
+        var agent = Guid.NewGuid();
+        var target = new RemoteSessionLaunchTarget(new(agent), null);
+        var scope = new SessionRuntimeScope("node", "sessions", "remount-fixture", 0, "owner", target.Reference);
+        var queue = new SessionInputQueueStore(_config, new(_config, Path.Combine(_root, "bytes"), Path.Combine(_root, "input.db")));
+        var originalPath = Path.Combine(_root, "projected");
+        var projectedPath = originalPath;
+        var prepares = 0;
+        var preparer = new RemoteAgentWorkspacePreparer((request, _) =>
+        {
+            Assert.Equal(new WorkspaceMountBinding(scope, agent), request.Binding);
+            Assert.Equal(WorkspaceMountControl.Prepare, request.Verb);
+            prepares++;
+            Directory.CreateDirectory(projectedPath);
+            return Task.FromResult<WorkspaceMountControlReply?>(new(true, request.Binding, projectedPath));
+        });
+        var runtime = new RemoteSessionLifecycleRuntime(queue, () => new("node", "sessions", controller.PublicKey),
+            (s, r, _) => Task.FromResult<RemoteSessionRuntimeWorkspace?>(new(s.OwnerId, s.AccessScope, r.Revision,
+                probe.Info?.ProjectPath ?? _root, "probe", provider, new("ask", "ask"))),
+            TimeProvider.System, workspacePreparer: preparer);
+        var start = new RemoteSessionLifecycleRequest("revision", "probe", LaunchTarget: target);
+        var opened = await runtime.ApplyAsync(SessionRuntimeOperation.Start, Grant(SessionRuntimeOperation.Start, "start", start));
+        Assert.Equal(201, opened.Status);
+        var thread = JsonSerializer.Deserialize<RemoteSessionLifecycleThread>(opened.Body, Json)!;
+        Directory.Delete(originalPath);
+        probe.Info!.Status = status;
+        if (status == SessionStatus.Stopped) probe.Info.StopReason = SessionStopReasons.MaintenanceRestart;
+        var resume = start with { RuntimeSessionId = thread.RuntimeSessionId, NativeThreadId = thread.NativeThreadId };
+
+        projectedPath = Path.Combine(_root, "different");
+        var refused = await runtime.ApplyAsync(SessionRuntimeOperation.Resume, Grant(SessionRuntimeOperation.Resume, "wrong-path", resume));
+        Assert.Equal(503, refused.Status);
+        Assert.Equal(0, probe.Resumes);
+        Assert.False(Directory.Exists(originalPath));
+
+        projectedPath = originalPath;
+        var reopened = await runtime.ApplyAsync(SessionRuntimeOperation.Resume, Grant(SessionRuntimeOperation.Resume, "remount", resume));
+        Assert.Equal(200, reopened.Status);
+        Assert.Equal(thread, JsonSerializer.Deserialize<RemoteSessionLifecycleThread>(reopened.Body, Json));
+        Assert.True(Directory.Exists(originalPath));
+        Assert.Equal(3, prepares);
+        Assert.Equal(1, probe.Starts);
+        Assert.Equal(status == SessionStatus.Stopped ? 1 : 0, probe.Resumes);
+
+        SessionRuntimeGrant Grant(SessionRuntimeOperation operation, string key, RemoteSessionLifecycleRequest request) =>
+            SessionRuntimeGrant.Issue(controller, scope, operation, key, DateTimeOffset.UtcNow.AddSeconds(30),
+                JsonSerializer.SerializeToUtf8Bytes(request, Json));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task Remote_save_receipt_only_reaches_the_original_active_worker_turn(bool claude)

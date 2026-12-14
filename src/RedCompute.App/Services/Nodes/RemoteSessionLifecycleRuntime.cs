@@ -117,11 +117,12 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
 
             // A scratch-only launch stores history in the provider, outside its retired working directory.
             var readAfterExpiry = isRead && scratchRetired && request.LaunchTarget is { Repository: null, Workspace: null };
+            var remountOnResume = operation == SessionRuntimeOperation.Resume && request.LaunchTarget?.Workspace is not null;
             var workspace = isRead && !inspectPlacement && configuredWorkspace is not null
                 ? configuredWorkspace(grant.Scope, request) : await resolve(grant.Scope, request, ct);
             if (workspace is null || workspace.OwnerId != grant.Scope.OwnerId || workspace.Reference != grant.Scope.AccessScope
                 || workspace.Revision != request.Revision || workspace.ProviderInstanceId != request.ProviderInstanceId
-                || !readAfterExpiry && !_host.Files.DirectoryExists(_host.Path(workspace.ProjectPath)))
+                || !readAfterExpiry && !remountOnResume && !_host.Files.DirectoryExists(_host.Path(workspace.ProjectPath)))
                 return Error(422, "workspace_unavailable");
             if (!NativeSessionBindingPreparer.Supports(workspace.Provider)
                 || !SessionAccessLevels.IsKnown(workspace.Access.AccessLevel)
@@ -300,13 +301,20 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
                 : Error(409, "remote_session_busy");
         }
 
-        if (session.Status == SessionStatus.Stopped && (SessionStopReasons.IsAutoResumable(session.StopReason)
-            || session.StopReason == SessionStopReasons.UserStopped))
+        var resumeProvider = session.Status == SessionStatus.Stopped && (SessionStopReasons.IsAutoResumable(session.StopReason)
+            || session.StopReason == SessionStopReasons.UserStopped);
+        if (resumeProvider && !ScratchAvailable(grant.Scope)) return Error(503, "node_scratch_unavailable");
+
+        if ((resumeProvider || session.Status is SessionStatus.Idle or SessionStatus.Active)
+            && request.LaunchTarget?.Workspace is { } targetWorkspace)
         {
-            if (!ScratchAvailable(grant.Scope)) return Error(503, "node_scratch_unavailable");
-            if (request.LaunchTarget?.Workspace is { } targetWorkspace
-                && await workspacePreparer!.PrepareAsync(grant.Scope, targetWorkspace, CancellationToken.None) != workspace.ProjectPath)
+            var projected = await workspacePreparer!.PrepareAsync(grant.Scope, targetWorkspace, CancellationToken.None);
+            if (!SessionScratch.TryResolveDirectory(_host, projected, out var directory) || directory != workspace.ProjectPath)
                 return Error(503, "workspace_unavailable");
+        }
+
+        if (resumeProvider)
+        {
             var needsHook = RequiresClaudeSaveHook(workspace, request.LaunchTarget);
             var saveHook = needsHook ? IssueClaudeSaveHook(grant.Scope, request.LaunchTarget, thread.RuntimeSessionId) : null;
             if (needsHook && saveHook is null)
