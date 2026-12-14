@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Buffers;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -94,26 +95,40 @@ public sealed partial class AssetStore
 
         using var original = ConfinedFolder.Open(trustedBase, below);
         using var blocks = OpenBlocksFolder(nodeId);
-        var entries = new Dictionary<string, StoredAsset>(enrolled.Count, StringComparer.Ordinal);
-        var buffer = ArrayPool<byte>.Shared.Rent(AssetBlocks.BlockSize);
-        try
+        var entries = new ConcurrentDictionary<string, StoredAsset>(StringComparer.Ordinal);
+        var workers = new ParallelOptions
         {
-            foreach (var file in Directory.EnumerateFileSystemEntries(path))
+            CancellationToken = ct,
+            MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 1, 8),
+        };
+        await Parallel.ForEachAsync(Directory.EnumerateFileSystemEntries(path), workers, (file, token) =>
+        {
+            token.ThrowIfCancellationRequested();
+            var name = Path.GetFileName(file);
+            if (!enrolled.TryGetValue(name, out var member) || member.AssetId != name)
+                throw new InvalidDataException("The existing asset folder does not match the enrolled inventory exactly.");
+            using var opened = ConfinedFile.Open(trustedBase, below, name);
+            if (opened.Length != member.Size)
+                throw new InvalidDataException($"The size of asset {name} differs from its signed inventory.");
+
+            // Small assets need only one short block buffer. Each worker owns its read buffer
+            // and its file's sidecar. The store is still disabled until they all finish.
+            var buffer = ArrayPool<byte>.Shared.Rent((int)Math.Clamp(member.Size, 1, AssetBlocks.BlockSize));
+            try
             {
-                ct.ThrowIfCancellationRequested();
-                var name = Path.GetFileName(file);
-                if (!enrolled.TryGetValue(name, out var member) || member.AssetId != name)
-                    throw new InvalidDataException("The existing asset folder does not match the enrolled inventory exactly.");
-                using var opened = ConfinedFile.Open(trustedBase, below, name);
-                if (opened.Length != member.Size)
-                    throw new InvalidDataException($"The size of asset {name} differs from its signed inventory.");
-                var hashes = VerifyAdoptedFile(opened, member, buffer, ct);
+                var hashes = VerifyAdoptedFile(opened, member, buffer, token);
                 var root = AssetBlocks.Root(AssetBlocks.BlockSize, member.Size, hashes);
                 KeepBlockList(blocks, name, member.Generation, hashes);
-                entries.Add(name, new StoredAsset(member.Generation, member.Size, member.Sha256, _time.GetUtcNow(), AssetBlocks.BlockSize, root));
+                if (!entries.TryAdd(name, new StoredAsset(member.Generation, member.Size, member.Sha256,
+                        _time.GetUtcNow(), AssetBlocks.BlockSize, root)))
+                    throw new InvalidDataException("The original asset folder contains a duplicate enrolled file.");
             }
-        }
-        finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+            }
+            return ValueTask.CompletedTask;
+        });
         if (entries.Count != enrolled.Count)
             throw new InvalidDataException("The existing asset folder is missing enrolled files.");
 
@@ -123,7 +138,7 @@ public sealed partial class AssetStore
             throw new InvalidDataException("The quota is smaller than the existing enrolled asset set.");
         var adopted = current with
         {
-            Version = AdoptedStateVersion, Enabled = enable, QuotaBytes = allowed, ChangedAt = _time.GetUtcNow(), Assets = entries,
+            Version = AdoptedStateVersion, Enabled = enable, QuotaBytes = allowed, ChangedAt = _time.GetUtcNow(), Assets = new Dictionary<string, StoredAsset>(entries, StringComparer.Ordinal),
             AdoptedFiles = path, AdoptionManifestSha256 = manifestSha256,
         };
         Save(adopted);

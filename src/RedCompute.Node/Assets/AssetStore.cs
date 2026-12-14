@@ -459,7 +459,15 @@ public sealed partial class AssetStore(NodePaths paths, TimeProvider? time = nul
                 if (folder == root)
                 {
                     var security = OwnerOnly();
-                    if (existing.Exists) existing.SetAccessControl(security);
+                    if (existing.Exists)
+                    {
+                        // Reapplying an unchanged inheritable DACL walks all block sidecars.
+                        var expected = security.GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+                        var actual = existing.GetAccessControl(AccessControlSections.Access)
+                            .GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+                        if (!string.Equals(actual, expected, StringComparison.Ordinal))
+                            existing.SetAccessControl(security);
+                    }
                     else existing.Create(security);
                 }
                 else

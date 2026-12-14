@@ -109,6 +109,41 @@ public sealed class AssetStoreAdoptionTests : IDisposable
         Assert.True(store.Load(NodeId).Enabled);
     }
 
+    [Fact]
+    public async Task A_failed_parallel_custody_pass_can_retry_without_publishing_a_partial_store()
+    {
+        var store = new AssetStore(Paths());
+        var originals = _root.CreateSubdirectory("existing-assets").FullName;
+        var members = Enumerable.Range(0, 48).Select(index =>
+        {
+            var name = $"fixture-{index:D2}.bin";
+            var bytes = Enumerable.Repeat((byte)index, 1024 + index).ToArray();
+            File.WriteAllBytes(Path.Combine(originals, name), bytes);
+            return new AssetAdoptionMember(name, 2, bytes.Length, Convert.ToHexStringLower(SHA256.HashData(bytes)));
+        }).ToArray();
+        var inventory = new FencedAssetAdoptionInventory(1, [.. members]);
+        var metadata = JsonSerializer.SerializeToUtf8Bytes(inventory, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        var manifest = Path.Combine(_root.FullName, "parallel-inventory.json");
+        File.WriteAllBytes(manifest, metadata);
+        var pointer = new MoveAdoptionCatalogue(new string('a', 64),
+            Convert.ToHexStringLower(SHA256.HashData(metadata)), metadata.Length, members.Length, members.Sum(x => x.Size));
+
+        var edited = Path.Combine(originals, members[30].AssetId);
+        File.WriteAllBytes(edited, new byte[members[30].Size]);
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            store.PrepareAdoptionAsync(NodeId, originals, manifest, pointer, null, default));
+        Assert.False(store.Load(NodeId).Enabled);
+        Assert.Null(store.Load(NodeId).AdoptedFiles);
+
+        File.WriteAllBytes(edited, Enumerable.Repeat((byte)30, (int)members[30].Size).ToArray());
+        var result = await store.PrepareAdoptionAsync(NodeId, originals, manifest, pointer, null, default);
+        Assert.False(result.Enabled);
+        Assert.Equal(members.Length, result.Assets.Count);
+        Assert.All(members, member => Assert.Equal(member.Sha256, result.Assets[member.AssetId].Sha256));
+        Assert.Equal(members.Length, Directory.GetFiles(store.BlocksFolder(NodeId)).Length);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(store.Root(NodeId), AssetStore.FilesFolderName)));
+    }
+
     private NodePaths Paths() => NodePaths.Resolve(name => name == NodePaths.HomeVariable ? Path.Combine(_root.FullName, "private") : null,
         _ => _root.FullName, OperatingSystem.IsWindows());
 
