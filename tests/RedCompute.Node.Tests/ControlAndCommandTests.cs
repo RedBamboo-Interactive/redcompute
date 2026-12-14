@@ -304,6 +304,33 @@ public sealed class ControlAndCommandTests : IDisposable
             Directory.Exists(_home.Root) ? Directory.EnumerateFileSystemEntries(_home.Root, "*", SearchOption.AllDirectories) : []));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Uninstall_preserves_pairing_and_data_when_the_node_holds_protected_bytes(bool workspaceDraft)
+    {
+        var platform = new FakeInstallPlatform();
+        new NodeInstaller(_home.Paths, _home.Host, platform, NodeLog.None).Install(FakeBuild("0.1.0"), "0.1.0", false);
+        await LinkedAgent.PairLocallyAsync(_home);
+        var env = _home.Environment();
+        var node = env.StateStore.Load().Pairing!.NodeId;
+        var folder = workspaceDraft
+            ? Path.Combine(_home.Paths.Data, "workspace-recovery", Guid.NewGuid().ToString("N"), node)
+            : Path.Combine(_home.Paths.AssetRoot(node), "files");
+        Directory.CreateDirectory(folder);
+        var file = Path.Combine(folder, "only-copy");
+        File.WriteAllText(file, "keep these bytes");
+        var output = new StringWriter();
+
+        var exit = await new NodeCommands(env, output, () => platform).RunAsync(["uninstall"], CancellationToken.None);
+
+        Assert.Equal(NodeExitCodes.Refused, exit);
+        Assert.Equal("keep these bytes", File.ReadAllText(file));
+        Assert.Equal(node, env.StateStore.Load().Pairing!.NodeId);
+        Assert.True(platform.Autostart);
+        Assert.Contains(workspaceDraft ? "unconfirmed workspace saves" : "still holds assets", output.ToString());
+    }
+
     [Fact]
     public async Task Uninstall_stops_the_runtimes_leaf_node_started()
     {

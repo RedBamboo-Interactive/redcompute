@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using RedCompute.Core.Storage;
 using RedCompute.Node.Assets;
 using RedCompute.Node.Control;
 using RedCompute.Node.Install;
@@ -605,6 +606,8 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
 
     private async Task<int> UninstallAsync(CancellationToken ct)
     {
+        var installer = new NodeInstaller(env.Paths, env.Host, Platform(), NodeLog.None);
+        installer.CheckUninstall();
         // Stop the runtimes the agent started and the agent (it may hold the key open), then unpair and delete the
         // key, then remove the rest. Without a running agent, what an earlier one started is adopted and stopped here.
         if (await ControlClient.SendAsync(env.Paths, new JsonObject { ["verb"] = "kill-all" }, ct: ct) is not null)
@@ -619,13 +622,15 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
             var stopped = await runtimes.StopAllManagedAsync("uninstall");
             if (stopped > 0) output.WriteLine($"Stopped {stopped} runtime(s) leaf-node had started.");
         }
+        using var reservation = installer.ReserveUninstall();
+        installer.CheckUninstall();
         if (env.StateStore.Load().Pairing is { } pairing)
         {
             var confirmed = await NodeLifecycle.ForgetAsync(env, pairing, "unpaired", callServer: true, ct);
             output.WriteLine(confirmed ? $"Unpaired {pairing.NodeId}." : $"Unpaired {pairing.NodeId} here; revoke it in Leaf too.");
         }
         env.Log.Dispose();
-        var result = new NodeInstaller(env.Paths, env.Host, Platform(), NodeLog.None).Uninstall(AppContext.BaseDirectory);
+        var result = installer.UninstallReserved(AppContext.BaseDirectory);
         foreach (var removed in result.Removed) output.WriteLine($"Removed {removed}");
         foreach (var later in result.ScheduledAfterExit) output.WriteLine($"Removing {later} once leaf-node exits");
         if (result.Leftovers.Count > 0)

@@ -1,6 +1,8 @@
 using System.Runtime.Versioning;
 using System.Text.Json.Nodes;
 using RedCompute.PluginSdk.Hosting;
+using RedCompute.Core.Storage;
+using System.Text.Json;
 
 namespace RedCompute.Node.Install;
 
@@ -78,6 +80,53 @@ public sealed class NodeInstaller(NodePaths paths, IExecutionHost host, INodeIns
     /// <summary>Removes autostart, the app entry, the shim, data and program files; returns what is left (should be nothing).</summary>
     public UninstallResult Uninstall(string runningFolder)
     {
+        using var reservation = ReserveUninstall();
+        return UninstallReserved(runningFolder);
+    }
+
+    internal IDisposable ReserveUninstall()
+    {
+        try { return NodeStorageRoots.Reserve(paths.Data); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new NodeCommandException("storage_location_busy", "Cannot reserve Node storage for uninstall. Retry after other storage activity finishes.",
+                NodeExitCodes.Refused, ex);
+        }
+    }
+
+    internal void CheckUninstall()
+    {
+        try
+        {
+            foreach (var folder in paths.OwnedFolders())
+            {
+                var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+                if (full == Path.GetPathRoot(full) || new DirectoryInfo(full).LinkTarget is not null)
+                    throw new IOException($"The uninstall directory {full} is a volume root or link.");
+            }
+            foreach (var root in NodeStorageRoots.Read(paths.Data))
+            {
+                if (root.Kind == NodeStorageRootKind.AssetStore && NodeStorageRoots.HasAssetCustody(root.Path))
+                    throw new NodeCommandException("node_assets_in_custody",
+                        "This Leaf Node still holds assets. Bring them home or recover them from Leaf before uninstalling.",
+                        NodeExitCodes.Refused);
+                if (root.Kind == NodeStorageRootKind.WorkspaceRecovery && NodeStorageRoots.HasWorkspaceDrafts(root.Path))
+                    throw new NodeCommandException("node_workspace_recovery_pending",
+                        "This Leaf Node holds unconfirmed workspace saves. Recover those drafts before uninstalling.",
+                        NodeExitCodes.Refused);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
+                                   or InvalidOperationException or ArgumentException or KeyNotFoundException)
+        {
+            throw new NodeCommandException("storage_roots_unavailable", $"Cannot verify which Node storage is safe to remove: {ex.Message}",
+                NodeExitCodes.Refused, ex);
+        }
+    }
+
+    internal UninstallResult UninstallReserved(string runningFolder)
+    {
+        CheckUninstall();
         var removed = new List<string>();
         var scheduled = new List<string>();
         platform.DisableAutostart();

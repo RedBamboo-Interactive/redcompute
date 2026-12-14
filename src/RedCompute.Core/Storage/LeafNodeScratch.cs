@@ -6,12 +6,13 @@ using System.Text.Json;
 namespace RedCompute.Core.Storage;
 
 /// <summary>Node-local scratch settings and allocation receipts shared by Leaf Node and its session runtime.</summary>
-public sealed partial class LeafNodeScratch(string nodeData)
+public sealed partial class LeafNodeScratch(string nodeData, string? storageAnchor = null)
 {
     private const string SessionPrefix = "session-";
     private const string ProcessLeaseDirectory = ".leaf-node-scratch-leases";
     private const UnixFileMode OwnerDirectory = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private string Anchor => storageAnchor ?? nodeData;
     private string Settings => Path.Combine(nodeData, "scratch-location.json");
     private string Receipts => Path.Combine(nodeData, "scratch-allocations");
 
@@ -31,6 +32,8 @@ public sealed partial class LeafNodeScratch(string nodeData)
     public string SetRoot(string location)
     {
         var root = ValidateRoot(location);
+        using var reservation = NodeStorageRoots.Reserve(Anchor);
+        EnsureScratchRoot(root);
         // Only create the selected subfolder on an available volume. Existing folder permissions are left alone.
         var parent = Path.GetDirectoryName(root)!;
         CheckDirectoryTree(parent);
@@ -39,6 +42,18 @@ public sealed partial class LeafNodeScratch(string nodeData)
         CheckWritable(root);
         DurableFile.WriteAllText(Settings, JsonSerializer.Serialize(root, Json), UnixFileMode.UserRead | UnixFileMode.UserWrite);
         return root;
+    }
+
+    private void EnsureScratchRoot(string root)
+    {
+        foreach (var location in NodeStorageRoots.Read(Anchor, nodeData))
+        {
+            if (location.Kind is NodeStorageRootKind.Data or NodeStorageRootKind.Anchor
+                && NodeStorageRoots.Contains(location.Path, root) && !NodeStorageRoots.Contains(root, location.Path))
+                continue;
+            if (NodeStorageRoots.Overlaps(root, location.Path))
+                throw new IOException($"Scratch overlaps the protected {location.Kind} directory {location.Path}.");
+        }
     }
 
     /// <summary>Allocates one directory per signed session binding. The receipt precedes provider start and survives root changes.</summary>
@@ -55,6 +70,7 @@ public sealed partial class LeafNodeScratch(string nodeData)
         }
 
         var root = ValidateRoot(Root);
+        EnsureScratchRoot(root);
         CheckDirectoryTree(Path.GetDirectoryName(root)!);
         CreatePrivateDirectory(root);
         CheckDirectoryTree(root);

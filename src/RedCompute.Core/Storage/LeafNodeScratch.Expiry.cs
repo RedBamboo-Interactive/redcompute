@@ -76,6 +76,7 @@ public sealed partial class LeafNodeScratch
         if (!Directory.Exists(Receipts)) return false;
         try
         {
+            using var reservation = NodeStorageRoots.Reserve(Anchor);
             using var allocationLock = LockAllocation(receipt);
             if (ReadRetirement(receipt) is not { } terminal || terminal.ExpiresAt > now
                 || ReadAllocation(receipt) is not { } directory || terminal.Directory != directory)
@@ -93,6 +94,15 @@ public sealed partial class LeafNodeScratch
 
             var quarantine = Path.Combine(root, ".leaf-node-scratch-retired");
             var retired = Path.Combine(quarantine, SessionPrefix + key);
+            foreach (var location in NodeStorageRoots.Read(Anchor, nodeData))
+            {
+                if (location.Kind is NodeStorageRootKind.Data or NodeStorageRootKind.Anchor
+                    && NodeStorageRoots.Contains(location.Path, directory) && !NodeStorageRoots.Contains(directory, location.Path)
+                    && NodeStorageRoots.Contains(location.Path, retired) && !NodeStorageRoots.Contains(retired, location.Path))
+                    continue;
+                if (NodeStorageRoots.Overlaps(directory, location.Path) || NodeStorageRoots.Overlaps(retired, location.Path))
+                    return false;
+            }
             var hasAllocation = DirectoryEntryExists(directory);
             var hasRetired = DirectoryEntryExists(retired);
             var reclaimed = receipt + ".reclaimed";
@@ -128,7 +138,8 @@ public sealed partial class LeafNodeScratch
             DurableFile.WriteAllText(reclaimed, terminal.Identity, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             return FinishReclaim(retired, terminal.Identity);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or ArgumentException
+                                      or InvalidOperationException or KeyNotFoundException)
         {
             return false; // An ambiguous path or writer retains the allocation.
         }

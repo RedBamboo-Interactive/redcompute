@@ -85,6 +85,7 @@ public sealed partial class AssetStore
                 || member.Generation <= 0 || member.Size < 0 || !enrolled.TryAdd(member.AssetId, member))
                 throw new InvalidDataException("The adoption inventory includes a malformed, duplicate or case-colliding asset.");
 
+        using var reservation = RedCompute.Core.Storage.NodeStorageRoots.Reserve(paths.Data);
         EnsurePrivateRoot(nodeId);
         using var held = Lock(Path.Combine(privateRoot, LockFileName));
         var current = Load(nodeId);

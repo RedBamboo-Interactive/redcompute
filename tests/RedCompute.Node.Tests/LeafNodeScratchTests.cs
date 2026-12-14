@@ -58,6 +58,31 @@ public sealed class LeafNodeScratchTests : IDisposable
     }
 
     [Fact]
+    public void Expiry_keeps_an_allocation_with_a_registered_recovery_root()
+    {
+        var scratch = new LeafNodeScratch(_home.Paths.Data);
+        var allocation = scratch.Prepare("node", "runtime", "session", 0);
+        var recovery = Path.Combine(allocation, "pending-save");
+        Directory.CreateDirectory(recovery);
+        var draft = Path.Combine(recovery, "draft.json");
+        File.WriteAllText(draft, "only copy");
+        var placement = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            version = 1,
+            workspaceLocations = new[] { new { mountRoot = Path.Combine(_home.Root, "mount"), recoveryRoot = recovery } }
+        });
+        File.WriteAllText(Path.Combine(_home.Paths.Data, NodeStorageRoots.StateFileName), placement);
+        var due = DateTimeOffset.UtcNow;
+        using var writer = LeafNodeScratch.TrackProcessUse(allocation);
+        Assert.NotNull(writer);
+        Assert.True(scratch.RecordRetirement("node", "runtime", "session", 0, due));
+        writer.Complete(confirmed: true);
+
+        Assert.False(scratch.TryExpire("node", "runtime", "session", 0, due));
+        Assert.Equal("only copy", File.ReadAllText(draft));
+    }
+
+    [Fact]
     public void Expiry_requires_a_due_terminal_receipt_and_waits_for_the_local_writer()
     {
         var scratch = new LeafNodeScratch(_home.Paths.Data);
