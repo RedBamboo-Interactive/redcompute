@@ -144,6 +144,58 @@ public sealed class AssetStoreAdoptionTests : IDisposable
         Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(store.Root(NodeId), AssetStore.FilesFolderName)));
     }
 
+    [Fact]
+    public async Task Bounded_custody_reuses_verified_blocks_and_reads_only_the_new_original()
+    {
+        var store = new AssetStore(Paths());
+        var originals = _root.CreateSubdirectory("existing-assets").FullName;
+        var originalPath = Path.Combine(originals, "seed.bin");
+        byte[] original = [1, 3, 6, 10];
+        byte[] arrival = [2, 4, 8];
+        File.WriteAllBytes(originalPath, original);
+        var seedMember = new AssetAdoptionMember("seed.bin", 2, original.Length, Convert.ToHexStringLower(SHA256.HashData(original)));
+        var newMember = new AssetAdoptionMember("arrival.bin", 1, arrival.Length, Convert.ToHexStringLower(SHA256.HashData(arrival)));
+        var (seedPath, seed) = WriteInventory("seed.json", [seedMember]);
+        var warmed = await store.PrepareAdoptionAsync(NodeId, originals, seedPath, seed, null, default);
+        Assert.False(warmed.Enabled);
+        Assert.Single(warmed.Assets);
+
+        var arrivalPath = Path.Combine(originals, newMember.AssetId);
+        File.WriteAllBytes(arrivalPath, [2, 4, 9]);
+        var (finalPath, final) = WriteInventory("final.json", [newMember, seedMember with { Generation = 3 }]);
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            store.PrepareAdoptionAsync(NodeId, originals, finalPath, final, null, default, new string('b', 64)));
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            store.PrepareAdoptionAsync(NodeId, originals, finalPath, final, null, default, seed.Sha256));
+        Assert.Equal(seed.Sha256, store.Load(NodeId).AdoptionManifestSha256);
+
+        File.WriteAllBytes(arrivalPath, arrival);
+        using (new FileStream(originalPath, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            var verified = await store.PrepareAdoptionAsync(NodeId, originals, finalPath, final, null, default, seed.Sha256);
+            Assert.False(verified.Enabled);
+            Assert.Equal(3, verified.Assets[seedMember.AssetId].Generation);
+            Assert.Equal(warmed.Assets[seedMember.AssetId].BlockListRoot, verified.Assets[seedMember.AssetId].BlockListRoot);
+            Assert.Equal(newMember.Sha256, verified.Assets[newMember.AssetId].Sha256);
+            Assert.Equal(final.Sha256, verified.AdoptionManifestSha256);
+            Assert.Equal(final.Sha256,
+                (await store.PrepareAdoptionAsync(NodeId, originals, finalPath, final, null, default, seed.Sha256)).AdoptionManifestSha256);
+        }
+        Assert.Equal(original, File.ReadAllBytes(originalPath));
+        Assert.Equal(arrival, File.ReadAllBytes(arrivalPath));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(store.Root(NodeId), AssetStore.FilesFolderName)));
+
+        (string Path, MoveAdoptionCatalogue Pointer) WriteInventory(string name, List<AssetAdoptionMember> members)
+        {
+            var inventory = new FencedAssetAdoptionInventory(1, members);
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(inventory, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            var path = Path.Combine(_root.FullName, name);
+            File.WriteAllBytes(path, bytes);
+            return (path, new(new string('a', 64), Convert.ToHexStringLower(SHA256.HashData(bytes)),
+                bytes.Length, members.Count, members.Sum(member => member.Size)));
+        }
+    }
+
     private NodePaths Paths() => NodePaths.Resolve(name => name == NodePaths.HomeVariable ? Path.Combine(_root.FullName, "private") : null,
         _ => _root.FullName, OperatingSystem.IsWindows());
 

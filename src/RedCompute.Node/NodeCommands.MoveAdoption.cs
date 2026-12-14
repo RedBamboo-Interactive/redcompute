@@ -9,7 +9,7 @@ namespace RedCompute.Node;
 internal sealed record MoveAdoptionCatalogue(string SnapshotId, string Sha256, long CatalogueBytes, int AssetCount, long AssetBytes);
 internal sealed record MoveAdoptionChallenge(string Contract, string Transfer, string FinalDigest, string ReceiverFingerprint,
     string SourceFingerprint, string ReceiverInstallId, string ReceiverOrigin, string NodeId, string PcKeyFingerprint,
-    string SourceAssetsDirectory, MoveAdoptionCatalogue Catalogue);
+    string SourceAssetsDirectory, MoveAdoptionCatalogue Catalogue, string? PriorWarmChallengeSha256 = null);
 internal sealed record MoveAdoptionEnvelope(string Algorithm, string PublicKey, string Payload, string Signature);
 internal sealed record MoveAdoptionDocument(string Fingerprint, MoveAdoptionEnvelope Manifest);
 internal sealed record MoveAdoptionCustody(string Contract, string ChallengeSha256);
@@ -44,7 +44,8 @@ internal static class MoveAdoptionProof
                 throw new InvalidDataException("The receiving Leaf did not sign the adoption challenge.");
 
             if (JsonSerializer.Deserialize<MoveAdoptionChallenge>(body, Json) is not
-                { Contract: "leaf-move-adoption-challenge/1", Catalogue: not null } challenge
+                { Contract: "leaf-move-adoption-challenge/1" or "leaf-move-adoption-warm/1", Catalogue: not null } challenge
+                || challenge.PriorWarmChallengeSha256 is { } prior && (!AssetIds.IsSha256(prior) || challenge.Contract != "leaf-move-adoption-challenge/1")
                 || !NodeServerClient.IsNodeId(challenge.NodeId) || !NodeServerClient.IsLeafInstallId(challenge.ReceiverInstallId)
                 || !string.Equals(challenge.ReceiverFingerprint, receiverFingerprint, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("This PC does not recognize that adoption challenge.");
@@ -116,19 +117,23 @@ public sealed partial class NodeCommands
             using var key = env.KeyStores.ForKeyRef(pending.KeyRef).Open(pending.KeyRef, pending.ReceiverOrigin)
                 ?? throw new InvalidDataException("The PC's custody key is missing.");
             var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Require(options, "folder")));
+            var warming = challenge.Contract == "leaf-move-adoption-warm/1";
             if (challenge.PcKeyFingerprint != MoveAdoptionProof.Fingerprint(key) || challenge.ReceiverOrigin != pending.ReceiverOrigin
                 || !string.Equals(folder, challenge.SourceAssetsDirectory, StringComparison.OrdinalIgnoreCase)
-                || pending.ChallengeSha256 is { } previous && previous != digest)
+                || pending.NodeId is not null && (pending.NodeId != challenge.NodeId || pending.ReceiverInstallId != challenge.ReceiverInstallId)
+                || warming && (pending.ChallengeSha256 is not null || pending.WarmChallengeSha256 is { } prior && prior != digest)
+                || !warming && (pending.ChallengeSha256 is { } previous && previous != digest
+                    || challenge.PriorWarmChallengeSha256 != pending.WarmChallengeSha256))
                 throw new InvalidDataException("The challenge does not match this PC, original folder and receiving Leaf.");
 
             var store = new AssetStore(env.Paths, env.Time);
             await store.PrepareAdoptionAsync(challenge.NodeId, folder, Require(options, "inventory"), challenge.Catalogue,
-                options.TryGetValue("quota", out var quota) ? ParseSize(quota) : null, ct);
-            env.StateStore.Save(state with { PendingAdoption = pending with
-            {
-                ChallengeSha256 = digest, NodeId = challenge.NodeId,
-                ReceiverInstallId = challenge.ReceiverInstallId, CatalogueSha256 = challenge.Catalogue.Sha256,
-            } });
+                options.TryGetValue("quota", out var quota) ? ParseSize(quota) : null, ct,
+                warmCatalogueSha256: warming ? null : pending.WarmCatalogueSha256);
+            var enrolled = pending with { NodeId = challenge.NodeId, ReceiverInstallId = challenge.ReceiverInstallId };
+            env.StateStore.Save(state with { PendingAdoption = warming
+                ? enrolled with { WarmChallengeSha256 = digest, WarmCatalogueSha256 = challenge.Catalogue.Sha256 }
+                : enrolled with { ChallengeSha256 = digest, CatalogueSha256 = challenge.Catalogue.Sha256 } });
             env.Audit.Record("local", "asset-store-adoption-prepare", "verified", challenge.NodeId);
             return Print(MoveAdoptionProof.SealCustody(key, digest));
         }

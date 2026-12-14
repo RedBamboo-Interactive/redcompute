@@ -6,7 +6,7 @@ using RedCompute.NodeLink.Assets;
 
 namespace RedCompute.Node.Assets;
 
-internal sealed record AssetAdoptionMember(string AssetId, long Generation, long Size, string Sha256);
+internal sealed record AssetAdoptionMember(string AssetId, long Generation, long Size, string Sha256, string? BlockListRoot = null);
 internal sealed record FencedAssetAdoptionInventory(int Version, List<AssetAdoptionMember> Assets);
 internal sealed record AssetAdoptionManifest(int Version, string NodeId, string LeafInstallId, List<AssetAdoptionMember> Assets);
 
@@ -44,7 +44,7 @@ public sealed partial class AssetStore
         }, ct);
 
     internal Task<AssetStoreState> PrepareAdoptionAsync(string nodeId, string folder, string manifestFile,
-        MoveAdoptionCatalogue catalogue, long? quota, CancellationToken ct)
+        MoveAdoptionCatalogue catalogue, long? quota, CancellationToken ct, string? warmCatalogueSha256 = null)
         => AdoptAsync(nodeId, folder, manifestFile, catalogue.Sha256, quota, enable: false, async (input, token) =>
         {
             if (input.Length != catalogue.CatalogueBytes)
@@ -55,11 +55,11 @@ public sealed partial class AssetStore
                 || inventory.Assets.Sum(member => member.Size) != catalogue.AssetBytes)
                 throw new InvalidDataException("The adoption catalogue has different file or byte totals.");
             return inventory.Assets;
-        }, ct);
+        }, ct, warmCatalogueSha256);
 
     private async Task<AssetStoreState> AdoptAsync(string nodeId, string folder, string manifestFile,
         string manifestSha256, long? quota, bool enable, Func<FileStream, CancellationToken, Task<List<AssetAdoptionMember>>> read,
-        CancellationToken ct)
+        CancellationToken ct, string? warmCatalogueSha256 = null)
     {
         if (!AssetIds.IsSha256(manifestSha256) || quota is <= 0)
             throw new InvalidDataException("Adoption needs the signed inventory SHA-256 and a positive quota.");
@@ -90,8 +90,23 @@ public sealed partial class AssetStore
         var current = Load(nodeId);
         var matches = current.AdoptedFiles == path && current.AdoptionManifestSha256 == manifestSha256;
         if (matches && enable) return current;
-        if (current.Enabled || !matches && (current.Assets.Count != 0 || current.AdoptedFiles is not null))
+        var reuseWarm = warmCatalogueSha256 is not null && current.AdoptedFiles == path
+            && (matches || current.AdoptionManifestSha256 == warmCatalogueSha256);
+        if (current.Enabled || !matches && !reuseWarm && (current.Assets.Count != 0 || current.AdoptedFiles is not null))
             throw new InvalidDataException("Adoption requires an unused, disabled store for this pairing.");
+        if (warmCatalogueSha256 is not null && !reuseWarm)
+            throw new InvalidDataException("The source PC has no matching verified warm store.");
+        if (reuseWarm)
+        {
+            var pendingFiles = 0;
+            var pendingBytes = 0L;
+            foreach (var member in members.Where(member => Existing(member) is null))
+            {
+                if (++pendingFiles > 64 || member.Size > (128L << 20) - pendingBytes)
+                    throw new InvalidDataException("The source PC needs a refreshed warm store for this asset delta.");
+                pendingBytes += member.Size;
+            }
+        }
 
         using var original = ConfinedFolder.Open(trustedBase, below);
         using var blocks = OpenBlocksFolder(nodeId);
@@ -107,6 +122,12 @@ public sealed partial class AssetStore
             var name = Path.GetFileName(file);
             if (!enrolled.TryGetValue(name, out var member) || member.AssetId != name)
                 throw new InvalidDataException("The existing asset folder does not match the enrolled inventory exactly.");
+            if (reuseWarm && Existing(member) is { } verified)
+            {
+                if (!entries.TryAdd(name, verified with { Generation = member.Generation }))
+                    throw new InvalidDataException("The original asset folder contains a duplicate enrolled file.");
+                return ValueTask.CompletedTask;
+            }
             using var opened = ConfinedFile.Open(trustedBase, below, name);
             if (opened.Length != member.Size)
                 throw new InvalidDataException($"The size of asset {name} differs from its signed inventory.");
@@ -143,6 +164,13 @@ public sealed partial class AssetStore
         };
         Save(adopted);
         return adopted;
+
+        StoredAsset? Existing(AssetAdoptionMember member)
+            => current.Assets.TryGetValue(member.AssetId, out var previous)
+                && previous.Size == member.Size && previous.Sha256 == member.Sha256
+                && previous.Generation <= member.Generation && previous.BlockSize == AssetBlocks.BlockSize
+                && (member.BlockListRoot is null || member.BlockListRoot == previous.BlockListRoot)
+                ? previous : null;
     }
 
     private static byte[] VerifyAdoptedFile(ConfinedFile opened, AssetAdoptionMember expected, byte[] buffer, CancellationToken ct)
