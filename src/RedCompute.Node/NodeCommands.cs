@@ -50,6 +50,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
                 --folder <original folder> --inventory <adoption catalogue> [--quota 150GB]
           leaf-node storage disable | status
           leaf-node storage recover-placement [--discard-invalid]
+          leaf-node storage locations   (read-only JSON report of this node)
 
         Session scratch on this machine:
           leaf-node scratch location

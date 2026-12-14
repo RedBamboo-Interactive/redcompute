@@ -39,6 +39,13 @@ public sealed partial class NodeCommands
                 throw new NodeCommandException("node_placement_recovery_refused", error.Message, NodeExitCodes.Refused, error);
             }
         }
+        if (sub == "locations")
+        {
+            if (options.Count != 0) throw new NodeCommandException("usage", "Use leaf-node storage locations.", NodeExitCodes.Usage);
+            var report = Reports.NodeStorageLocationReport.Observe(env.Paths, env.StateStore.Load().Pairing, env.Time, ct);
+            output.WriteLine(System.Text.Json.JsonSerializer.Serialize(report, NodeStateStore.Json));
+            return NodeExitCodes.Ok;
+        }
         if (sub == "adoption-key") return PrepareAdoptionIdentity(options);
         if (sub == "prepare-adoption") return await PrepareAdoptionCustodyAsync(options, ct);
 

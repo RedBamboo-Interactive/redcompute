@@ -46,6 +46,8 @@ public sealed record NodePaths
     /// <summary>The link key beside <see cref="KeyFile"/>, for a node whose identity key is in a file.</summary>
     public string LinkKeyFile => Path.Combine(Data, "link-key.p8");
     public string LogFile => Path.Combine(Logs, "leaf-node.log");
+    public string WorkspaceMounts => Path.Combine(Data, "workspace-mounts");
+    public string WorkspaceRecovery => Path.Combine(Data, "workspace-recovery");
 
     /// <summary>The runtimes the owner registered (Phase 4 design 2.4).</summary>
     public string RuntimesFile => Path.Combine(Data, "runtimes.json");

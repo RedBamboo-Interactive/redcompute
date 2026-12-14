@@ -469,6 +469,67 @@ public sealed class NodeLinkE2eTests : IAsyncLifetime
         Assert.True(view.Link!.Encrypted);
     }
 
+    [Fact]
+    public async Task Storage_locations_are_available_to_the_owner_and_kernel_over_the_encrypted_link()
+    {
+        var jwt = new JwtService(JwtOptions());
+        var owner = jwt.ValidateToken(jwt.GenerateAccessToken(Owner, "owner@example.test", "Owner", []))!;
+        var stranger = jwt.ValidateToken(jwt.GenerateAccessToken("someone-else", "other@example.test", "Other", ["admin"]))!;
+        _registry.ApplyKernelNodes([Paired()]);
+        await using var app = WebApplication.CreateSlimBuilder().Build();
+        var endpoints = new RedBamboo.AppHost.Discovery.EndpointRegistry(app);
+        Api.Endpoints.NodeEndpoints.Map(endpoints, _registry, new RedCompute.App.Services.CapabilityRegistry(), () => null, _hub);
+        var route = ((IEndpointRouteBuilder)app).DataSources.SelectMany(data => data.Endpoints).OfType<RouteEndpoint>()
+            .Single(endpoint => endpoint.RoutePattern.RawText == "/nodes/{id}/storage-locations");
+
+        Assert.Equal(409, (await ReadAsync(owner)).Status);
+        await using (var older = new PipedNode(_hub, _node, secure: Pinned()))
+        {
+            await WaitAsync(() => _registry.Find(_node)?.Status == NodeStatus.Online, "the old worker");
+            Assert.Equal(422, (await ReadAsync(owner)).Status);
+        }
+        await WaitAsync(() => _registry.Find(_node)?.Status == NodeStatus.Offline, "the old worker to detach");
+
+        await using var node = new PipedNode(_hub, _node, secure: Pinned(), nodeHandler: new StorageReportHandler(_node),
+            features: [LinkFeatures.DescribeV1, NodeStorageLocationsProtocol.Feature]);
+        await WaitAsync(() => _hub.Server.FindSession(_node)?.HasFeature(NodeStorageLocationsProtocol.Feature) == true,
+            "the storage report feature");
+        Assert.Equal(404, (await ReadAsync(stranger)).Status);
+        foreach (var caller in new[] { owner, RedLeafService(jwt) })
+        {
+            var (status, json) = await ReadAsync(caller);
+            Assert.Equal(200, status);
+            Assert.Equal(_node, json["nodeId"]!.GetValue<string>());
+            Assert.Equal("installation", json["installationId"]!.GetValue<string>());
+            Assert.Equal("/srv/leaf scratch", json["locations"]![0]!["effectivePath"]!.GetValue<string>());
+        }
+
+        async Task<(int Status, JsonNode Json)> ReadAsync(ClaimsPrincipal user)
+        {
+            var context = new DefaultHttpContext { RequestServices = app.Services, User = user };
+            context.Connection.RemoteIpAddress = IPAddress.Loopback;
+            context.Request.RouteValues["id"] = _node;
+            context.Response.Body = new MemoryStream();
+            await route.RequestDelegate!(context);
+            context.Response.Body.Position = 0;
+            return (context.Response.StatusCode, (await JsonNode.ParseAsync(context.Response.Body))!);
+        }
+    }
+
+    private sealed class StorageReportHandler(string nodeId) : LinkHandler
+    {
+        public override ValueTask<JsonNode?> OnRequestAsync(LinkSession session, string method, JsonElement parameters,
+            CancellationToken ct)
+        {
+            if (method != NodeStorageLocationsProtocol.Read)
+                return base.OnRequestAsync(session, method, parameters, ct);
+            Assert.NotNull(session.PeerStaticKey);
+            var view = new NodeStorageLocationsView("installation", nodeId, "linux", DateTimeOffset.UtcNow,
+                [new("scratch", "scratch", nodeId, "/srv/leaf scratch")]);
+            return ValueTask.FromResult(JsonSerializer.SerializeToNode(view, NodeStorageLocationsProtocol.Json));
+        }
+    }
+
     // ================================================================= GET /nodes/link-key
 
     private async Task<(int Status, string Body)> GetLinkKeyAsync(System.Security.Claims.ClaimsPrincipal user)

@@ -25,7 +25,7 @@ internal sealed class WinFspWorkspaceMount(FileSystemHost host, Guid workspaceId
         Func<WorkspaceProjectionRequest, CancellationToken, Task<WorkspaceProjectionReply>> request,
         WorkspaceCommitter? committer, Func<WorkspaceSaveFailure, CancellationToken, Task<bool>> publishFailure)
     {
-        var parent = new DirectoryInfo(System.IO.Path.Combine(paths.Data, "workspace-mounts"));
+        var parent = new DirectoryInfo(paths.WorkspaceMounts);
         if (parent.LinkTarget is not null || parent.Exists && (parent.Attributes & FileAttributes.ReparsePoint) != 0)
             throw new IOException("The workspace mount root must be an ordinary directory.");
         var security = AssetStore.OwnerOnly();

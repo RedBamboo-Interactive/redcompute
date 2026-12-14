@@ -112,7 +112,8 @@ public sealed partial class NodeHub : IAsyncDisposable
     /// </summary>
     public static readonly IReadOnlyList<string> Features =
         [LinkFeatures.DescribeV1, LinkFeatures.HardwareV1, LinkFeatures.CliV1, LinkFeatures.DiagEcho,
-         LinkFeatures.RuntimeV1, LinkFeatures.ForwardHttpV1, LinkFeatures.ForwardWsV1, NodeScratchProtocol.Feature];
+         LinkFeatures.RuntimeV1, LinkFeatures.ForwardHttpV1, LinkFeatures.ForwardWsV1, NodeScratchProtocol.Feature,
+         NodeStorageLocationsProtocol.Feature];
 
     public const string DescribeMethod = "node.describe";
     public const string HardwareMethod = "node.hardware";

@@ -22,7 +22,8 @@ public static class AgentIdentity
     /// </summary>
     public static IReadOnlyList<string> Features { get; } =
         [LinkFeatures.DescribeV1, LinkFeatures.HardwareV1, LinkFeatures.CliV1, LinkFeatures.DiagEcho,
-         LinkFeatures.RuntimeV1, LinkFeatures.ForwardHttpV1, LinkFeatures.ForwardWsV1, NodeScratchProtocol.Feature];
+         LinkFeatures.RuntimeV1, LinkFeatures.ForwardHttpV1, LinkFeatures.ForwardWsV1, NodeScratchProtocol.Feature,
+         NodeStorageLocationsProtocol.Feature];
 
     /// <summary>
     /// The hello's features for this dial: <see cref="Features"/>, plus <see cref="LinkFeatures.AssetStoreV1"/>,

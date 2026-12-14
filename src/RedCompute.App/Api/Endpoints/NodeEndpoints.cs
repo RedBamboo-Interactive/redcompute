@@ -288,6 +288,57 @@ public static class NodeEndpoints
             }
         }
 
+        endpoints.MapGet("/nodes/{id}/storage-locations",
+            "Read storage locations observed by this paired worker over its encrypted link. For the node owner and the RedLeaf kernel.",
+            async (string id, HttpContext context) =>
+            {
+                context.Response.Headers.CacheControl = "private, no-store";
+                var owner = NodeAccess.Subject(context.User);
+                if (nodes.Find(id) is not { Kind: NodeKind.Remote } node
+                    || (!SettingsEndpoints.IsRedLeafService(context.User) && (owner is null
+                        || !string.Equals(owner, node.OwnerUserId, StringComparison.OrdinalIgnoreCase))))
+                    return Error(StatusCodes.Status404NotFound, "node_not_found", "No owned remote node matches this request.");
+                if (hub is null || hub.Server.IsRevoked(node.Id) || !node.Confirmed
+                    || hub.Server.FindSession(node.Id) is not { IsAttached: true, ControllerKeyId: not null } link)
+                    return Error(StatusCodes.Status409Conflict, "node_offline", "The worker needs an active encrypted connection.");
+                if (!link.HasFeature(NodeStorageLocationsProtocol.Feature))
+                    return Error(StatusCodes.Status422UnprocessableEntity, "feature_not_negotiated",
+                        "Update Leaf Node to read its storage locations.");
+
+                var after = context.Request.Query["after"];
+                if (after.Count > 1 || after.Count == 1 && !NodeStorageLocationsProtocol.ValidCursor(after[0] ?? ""))
+                    return Error(StatusCodes.Status400BadRequest, "invalid_storage_cursor", "Use the worker's returned cursor.");
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+                deadline.CancelAfter(TimeSpan.FromSeconds(20));
+                try
+                {
+                    var parameters = after.Count == 0 ? null : new JsonObject { ["after"] = after[0] };
+                    var answer = await link.CallAsync(NodeStorageLocationsProtocol.Read, parameters, deadline.Token);
+                    // Validate the envelope but keep every location's fields and paths exactly as the worker sent them.
+                    var report = answer.Deserialize<NodeStorageLocationsView>(NodeStorageLocationsProtocol.Json);
+                    if (report?.NodeId != node.Id || report.InstallationId is not { Length: > 0 and <= 128 }
+                        || report.ObservedAt == default || report.Locations is null
+                        || report.NextAfter is { } next && !NodeStorageLocationsProtocol.ValidCursor(next))
+                        return Error(StatusCodes.Status502BadGateway, "invalid_node_reply", "The worker returned no valid storage report.");
+                    return Results.Json(answer);
+                }
+                catch (JsonException)
+                {
+                    return Error(StatusCodes.Status502BadGateway, "invalid_node_reply", "The worker returned no valid storage report.");
+                }
+                catch (LinkRpcException error)
+                {
+                    return Error(StatusCodes.Status503ServiceUnavailable, error.Code, "The worker could not observe its storage locations.");
+                }
+                catch (Exception error) when (!context.RequestAborted.IsCancellationRequested
+                    && error is LinkClosedException or OperationCanceledException)
+                {
+                    return Error(StatusCodes.Status503ServiceUnavailable, "node_offline", "The worker did not provide a storage report.");
+                }
+            })
+            .WithParam("after", "string", description: "The previous report page's nextAfter value.", location: ParamLocation.Query)
+            .WithResponse(SchemaOf<NodeStorageLocationsView>());
+
         if (history is not null)
         {
             endpoints.MapGet("/nodes/{id}/history",

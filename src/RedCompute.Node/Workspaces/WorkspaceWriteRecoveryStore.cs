@@ -28,7 +28,7 @@ internal sealed class WorkspaceWriteRecoveryStore
             || nodeId.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '_' and not '-'))
             throw new ArgumentException("Workspace recovery requires a valid installation and pairing identity.");
 
-        _root = Path.Combine(paths.Data, "workspace-recovery", installationId.ToString("N"), nodeId);
+        _root = Path.Combine(paths.WorkspaceRecovery, installationId.ToString("N"), nodeId);
     }
 
     /// <summary>Persists the exact attempt before it is sent. A changed attempt must use a new operation ID.</summary>

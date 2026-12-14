@@ -40,6 +40,7 @@ public sealed class NodeLinkHandler(string nodeId, NodeReporter reporter, AuditL
     public int OpenEchoChannels => _echoes.Count;
 
     internal NodeAssetSnapshotHost? Snapshot { get; init; }
+    internal Func<string?, CancellationToken, JsonNode>? StorageLocations { get; init; }
 
     public override ChannelAcceptance? AcceptChannel(LinkSession session, ChannelOpenInfo info)
     {
@@ -100,6 +101,9 @@ public sealed class NodeLinkHandler(string nodeId, NodeReporter reporter, AuditL
                 NodeScratchProtocol.Read or NodeScratchProtocol.Set when scratch is not null
                     && session.HasFeature(NodeScratchProtocol.Feature) && session.PeerStaticKey is not null
                     => ScratchLocation(scratch, method, parameters),
+                NodeStorageLocationsProtocol.Read when StorageLocations is { } read
+                    && session.HasFeature(NodeStorageLocationsProtocol.Feature) && session.PeerStaticKey is not null
+                    => read(StorageLocationCursor(parameters), ct),
                 _ => null,
             };
         }
@@ -151,6 +155,16 @@ public sealed class NodeLinkHandler(string nodeId, NodeReporter reporter, AuditL
         }
         audit.Record("local", "kill-all", "done", $"{killed} channel(s)");
         return killed;
+    }
+
+    private static string? StorageLocationCursor(JsonElement parameters)
+    {
+        if (parameters.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined) return null;
+        if (parameters.ValueKind == JsonValueKind.Object && !parameters.TryGetProperty("after", out _)) return null;
+        if (parameters.ValueKind == JsonValueKind.Object && parameters.GetProperty("after") is
+            { ValueKind: JsonValueKind.String } cursor && NodeStorageLocationsProtocol.ValidCursor(cursor.GetString()!))
+            return cursor.GetString();
+        throw new LinkRpcException(LinkErrorCodes.InvalidParams, "Use the worker's returned storage report cursor.");
     }
 
     private static JsonNode ScratchLocation(LeafNodeScratch current, string method, JsonElement parameters)
