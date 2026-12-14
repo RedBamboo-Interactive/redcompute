@@ -28,9 +28,11 @@ public static partial class UnifiedSessionEndpoints
             RemoteSessionStartOptions? resolved = null)
         {
             var ct = ctx.RequestAborted;
+            string? startKey = null;
             try
             {
                 var request = resolved ?? RemoteSessionStartRequest.Parse(body, RequestKey(ctx));
+                startKey = request.IdempotencyKey;
                 var provenance = await AuthorizedProvenanceAsync(ctx, "/ai-session/sessions");
                 if (request.ValidateOnly)
                 {
@@ -105,6 +107,17 @@ public static partial class UnifiedSessionEndpoints
                         max_access_level = info.MaxAccessLevel, access_level_source = info.AccessLevelSource,
                     }, ct);
                 return Results.Json(info, statusCode: StatusCodes.Status201Created);
+            }
+            catch (ControllerRemoteSessionException ex) when (!ct.IsCancellationRequested
+                && ex.Code == "remote_native_start_timeout")
+            {
+                return Results.Json(new
+                {
+                    error = ex.Code,
+                    message = "The remote runtime did not finish startup in time. Retry this request with the same X-Idempotency-Key to recover the original session.",
+                    retryable = true,
+                    idempotencyKey = startKey,
+                }, statusCode: ex.Status);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested && IsExpected(ex)) { return Failure(ex); }
         }

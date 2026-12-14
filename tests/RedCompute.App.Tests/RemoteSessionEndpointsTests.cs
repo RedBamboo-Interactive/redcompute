@@ -39,7 +39,7 @@ public sealed class RemoteSessionEndpointsTests
         var permissionDecisions = 0;
         SessionRuntimeScope? activeScope = null;
         var browserPrompt = JsonSerializer.SerializeToElement(new { command = "echo test fixture" });
-        var controller = new ControllerRemoteSessions(fixture.Store, (_, scope, operation, _, bytes, _) =>
+        var controller = new ControllerRemoteSessions(fixture.Store, (_, scope, operation, key, bytes, _) =>
         {
             Assert.Equal("owner", scope.OwnerId);
             var request = JsonSerializer.Deserialize<RemoteSessionLifecycleRequest>(bytes, json)!;
@@ -68,8 +68,14 @@ public sealed class RemoteSessionEndpointsTests
             {
                 case SessionRuntimeOperation.Inspect: return Reply(HttpStatusCode.OK, preview);
                 case SessionRuntimeOperation.Start:
-                    starts++;
-                    activeScope = scope;
+                    Assert.Equal("start", key);
+                    if (activeScope is null)
+                    {
+                        starts++;
+                        activeScope = scope;
+                        throw new TaskCanceledException("The remote runtime start reply timed out.", new TimeoutException());
+                    }
+                    Assert.Equal(activeScope, scope);
                     return Reply(HttpStatusCode.Created, thread);
                 case SessionRuntimeOperation.ReadEvents:
                     Assert.Equal(activeScope, scope);
@@ -114,7 +120,15 @@ public sealed class RemoteSessionEndpointsTests
         Assert.True(validation.Body.GetProperty("eligible").GetBoolean());
         Assert.Equal(0, starts);
 
-        var creation = await Call("POST", "/ai-session/sessions", Start(false), key: "start");
+        var timeout = await Call("POST", "/ai-session/sessions", Start(false), key: "start");
+        Assert.Equal(504, timeout.Status);
+        Assert.Equal("remote_native_start_timeout", timeout.Body.GetProperty("error").GetString());
+        Assert.True(timeout.Body.GetProperty("retryable").GetBoolean());
+        var retryKey = timeout.Body.GetProperty("idempotencyKey").GetString();
+        Assert.Equal("start", retryKey);
+        Assert.Equal(1, starts);
+
+        var creation = await Call("POST", "/ai-session/sessions", Start(false), key: retryKey);
         Assert.Equal(201, creation.Status);
         var id = creation.Body.GetProperty("id").GetString()!;
         Assert.Equal(nodeId, creation.Body.GetProperty("nodeId").GetString());

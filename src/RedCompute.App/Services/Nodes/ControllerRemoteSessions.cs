@@ -71,8 +71,17 @@ internal sealed partial class ControllerRemoteSessions(SessionInputQueueStore qu
 
         var request = new RemoteSessionLifecycleRequest(placement.Revision, placement.ProviderInstanceId, placement.Model,
             placement.Effort, Fence: Fence(preview), LaunchTarget: placement.LaunchTarget);
-        var thread = await ApplyAsync<RemoteSessionLifecycleThread>(caller, scope, SessionRuntimeOperation.Start, key,
-            request, HttpStatusCode.Created, ct);
+        RemoteSessionLifecycleThread thread;
+        try
+        {
+            thread = await ApplyAsync<RemoteSessionLifecycleThread>(caller, scope, SessionRuntimeOperation.Start, key,
+                request, HttpStatusCode.Created, ct);
+        }
+        catch (OperationCanceledException error) when (!ct.IsCancellationRequested && error.InnerException is TimeoutException)
+        {
+            // The worker may still complete the reserved start after the forwarder's deadline.
+            throw new ControllerRemoteSessionException(504, "remote_native_start_timeout");
+        }
         if (!Identifier(thread.RuntimeSessionId) || !Identifier(thread.NativeThreadId)
             || thread.Revision != placement.Revision || thread.ProviderInstanceId != placement.ProviderInstanceId
             || thread.LaunchTarget != placement.LaunchTarget)
