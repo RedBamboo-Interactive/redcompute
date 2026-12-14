@@ -367,7 +367,8 @@ public sealed class NodeAgent : IAsyncDisposable
         await using var projection = secure is not null && OperatingSystem.IsWindows()
             ? new WorkspaceNodeProjection(_env.Paths, pairing.NodeId,
                 Guid.TryParseExact(pairing.ServerInstallId, "N", out var installation) && installation != Guid.Empty ? installation : null,
-                () => client.Session) : null;
+                () => client.Session,
+                Environment.GetEnvironmentVariable("LEAF_NODE_WORKSPACE_TRACE") == "1" ? _env.Log : null) : null;
         Volatile.Write(ref _workspaceProjection, projection);
 #endif
         client.StatusChanged += (status, reason) => OnClientStatus(client, status, reason);

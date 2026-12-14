@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using RedCompute.Node.Control;
@@ -8,7 +9,7 @@ namespace RedCompute.Node.Workspaces;
 
 /// <summary>The Windows node resolves signed session references through the paired controller and owns the mount.</summary>
 internal sealed class WorkspaceNodeProjection(
-    NodePaths paths, string nodeId, Guid? installationId, Func<LinkSession?> currentLink) : IAsyncDisposable
+    NodePaths paths, string nodeId, Guid? installationId, Func<LinkSession?> currentLink, NodeLog? traceLog) : IAsyncDisposable
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private WorkspaceMountBroker? _broker;
@@ -71,11 +72,26 @@ internal sealed class WorkspaceNodeProjection(
     {
         if (currentLink() is not { } link || !WorkspaceProjectionProtocol.Available(link))
             return WorkspaceProjectionReply.Error(503, "workspace_unavailable");
-        try { return await WorkspaceProjectionLink.ExchangeAsync(link, request, bytes, ct); }
-        catch (LinkChannelResetException) { return WorkspaceProjectionReply.Error(503, "workspace_unavailable"); }
+        var started = traceLog is null ? 0 : Stopwatch.GetTimestamp();
+        WorkspaceProjectionReply? reply = null;
+        try { return reply = await WorkspaceProjectionLink.ExchangeAsync(link, request, bytes, ct); }
+        catch (LinkChannelResetException) { return reply = WorkspaceProjectionReply.Error(503, "workspace_unavailable"); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            return WorkspaceProjectionReply.Error(503, "workspace_unavailable");
+            return reply = WorkspaceProjectionReply.Error(503, "workspace_unavailable");
+        }
+        finally
+        {
+            if (traceLog is not null)
+                traceLog.Info("workspace-exchange " + JsonSerializer.Serialize(new
+                {
+                    sessionId = request.Binding.Scope.LogicalSessionId,
+                    operation = request.Operation.ToString(),
+                    status = reply?.Status.StatusCode,
+                    elapsedMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds,
+                    requestBytes = bytes.Length,
+                    responseBytes = reply?.Body.Length ?? 0,
+                }, Json));
         }
     }
 
