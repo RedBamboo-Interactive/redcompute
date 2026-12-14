@@ -50,7 +50,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
                 --folder <original folder> --inventory <adoption catalogue> [--quota 150GB]
           leaf-node storage disable | status
           leaf-node storage recover-placement [--discard-invalid]
-          leaf-node storage locations   (read-only JSON report of this node)
+          leaf-node storage locations [--details]   (add byte counts and Scratch receipts)
           leaf-node storage workspace-location --mount-root <folder> --recovery-root <folder>  (new sessions on Windows)
 
         Session scratch on this machine:

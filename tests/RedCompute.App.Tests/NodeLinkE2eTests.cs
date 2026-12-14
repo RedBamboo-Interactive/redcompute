@@ -483,7 +483,8 @@ public sealed class NodeLinkE2eTests : IAsyncLifetime
             .Single(endpoint => endpoint.RoutePattern.RawText == "/nodes/{id}/storage-locations");
 
         Assert.Equal(409, (await ReadAsync(owner)).Status);
-        await using (var older = new PipedNode(_hub, _node, secure: Pinned()))
+        await using (var older = new PipedNode(_hub, _node, secure: Pinned(),
+            features: [LinkFeatures.DescribeV1, "storage.locations.v1"]))
         {
             await WaitAsync(() => _registry.Find(_node)?.Status == NodeStatus.Online, "the old worker");
             Assert.Equal(422, (await ReadAsync(owner)).Status);

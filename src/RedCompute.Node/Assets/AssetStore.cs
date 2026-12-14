@@ -33,6 +33,8 @@ public sealed record AssetStoreState
     public string? AdoptionManifestSha256 { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public AssetAdoptionAuditReceipt? AdoptionAudit { get; init; }
+    // The storage location report reads the bounded metadata header before the per-file catalogue.
+    [JsonPropertyOrder(1)]
     public IReadOnlyDictionary<string, StoredAsset> Assets { get; init; } = new Dictionary<string, StoredAsset>(StringComparer.Ordinal);
 
     [JsonIgnore]
@@ -193,10 +195,7 @@ public sealed partial class AssetStore(NodePaths paths, TimeProvider? time = nul
                 _adoptedIndex = null;
                 var state = JsonSerializer.Deserialize<AssetStoreState>(bytes, Json)
                     ?? throw new InvalidDataException($"{file} is empty.");
-                if (state is not ({ Version: 2, AdoptedFiles: null, AdoptionManifestSha256: null }
-                        or { Version: AdoptedStateVersion, AdoptedFiles: not null, AdoptionManifestSha256: not null }))
-                    throw new InvalidDataException($"{file} has an unsupported asset store format.");
-                if (state.NodeId != nodeId) throw new InvalidDataException($"{file} belongs to {state.NodeId}.");
+                ValidateStoreState(state, nodeId, file);
 
                 var entries = state.Assets as Dictionary<string, StoredAsset>
                     ?? new Dictionary<string, StoredAsset>(state.Assets ?? new Dictionary<string, StoredAsset>(), StringComparer.Ordinal);
@@ -205,6 +204,14 @@ public sealed partial class AssetStore(NodePaths paths, TimeProvider? time = nul
                 return state;
             }, TransientFileLocks.SmallFile);
         }
+    }
+
+    private static void ValidateStoreState(AssetStoreState state, string nodeId, string file)
+    {
+        if (state is not ({ Version: 2, AdoptedFiles: null, AdoptionManifestSha256: null }
+                or { Version: AdoptedStateVersion, AdoptedFiles: not null, AdoptionManifestSha256: not null }))
+            throw new InvalidDataException($"{file} has an unsupported asset store format.");
+        if (state.NodeId != nodeId) throw new InvalidDataException($"{file} belongs to {state.NodeId}.");
     }
 
     /// <summary>True only while the owner allowed this Leaf's files here; any doubt (unreadable state) is false.</summary>

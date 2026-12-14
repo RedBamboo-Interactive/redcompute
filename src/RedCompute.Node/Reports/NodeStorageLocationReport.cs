@@ -17,7 +17,7 @@ internal static class NodeStorageLocationReport
         deadline.CancelAfter(TimeSpan.FromSeconds(15));
         try
         {
-            return SerializePage(Observe(paths, pairing, time, deadline.Token), after);
+            return SerializePage(Observe(paths, pairing, time, ct: deadline.Token), after);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -31,16 +31,15 @@ internal static class NodeStorageLocationReport
         var locations = new List<NodeStorageLocation>();
         var used = 0;
         string? next = null;
-        foreach (var row in report.Locations.OrderBy(Key, StringComparer.Ordinal))
+        foreach (var row in report.Locations.OrderBy(row => row.LocationId, StringComparer.Ordinal))
         {
-            var key = Key(row);
-            if (string.CompareOrdinal(key, after) <= 0) continue;
+            if (string.CompareOrdinal(row.LocationId, after) <= 0) continue;
             var length = JsonSerializer.SerializeToUtf8Bytes(row, NodeStorageLocationsProtocol.Json).Length + 1;
             if (used + length > budget)
             {
                 if (locations.Count == 0)
                     throw new LinkRpcException("storage_location_too_large", "A storage location exceeds the report frame budget.");
-                next = Key(locations[^1]);
+                next = locations[^1].LocationId;
                 break;
             }
             locations.Add(row);
@@ -49,11 +48,10 @@ internal static class NodeStorageLocationReport
         return JsonSerializer.SerializeToNode(report with { Locations = locations, NextAfter = next },
             NodeStorageLocationsProtocol.Json)!;
 
-        static string Key(NodeStorageLocation row) => (row.Kind == "scratch-allocation" ? "1/" : "0/") + row.LocationId;
     }
 
     internal static NodeStorageLocationsView Observe(NodePaths paths, NodePairing? pairing, TimeProvider time,
-        CancellationToken ct = default)
+        bool includeDetails = false, CancellationToken ct = default)
     {
         var node = pairing?.NodeId ?? "local";
         var rows = new List<NodeStorageLocation>
@@ -65,7 +63,6 @@ internal static class NodeStorageLocationReport
             new("spool", "spool", node, paths.Spool),
             new("audit", "audit", node, paths.Audit),
             new("programs", "programs", node, paths.Programs),
-            new("asset-store", "asset-store", node, Path.Combine(paths.Data, NodePaths.AssetsFolderName)),
             new("scratch-receipts", "scratch-receipts", node, Path.Combine(paths.Data, "scratch-allocations")),
         };
         if (!OperatingSystem.IsWindows())
@@ -106,24 +103,7 @@ internal static class NodeStorageLocationReport
             rows.Add(new("workspace-recovery", "workspace-recovery", node, null, Availability: "unknown"));
         }
 
-        if (pairing is not null)
-        {
-            var assets = new AssetStore(paths, time);
-            try
-            {
-                if (SafePath(assets.StateFile(node)))
-                {
-                    var state = assets.Load(node);
-                    if (state.AdoptedFiles is { } adopted)
-                        rows.Add(new("adopted-assets", "adopted-assets", node, adopted, adopted, "adopted"));
-                }
-                else rows.Add(new("adopted-assets", "adopted-assets", node, null, Availability: "unknown"));
-            }
-            catch (Exception error) when (ObservationError(error))
-            {
-                rows.Add(new("adopted-assets", "adopted-assets", node, null, Availability: "unknown"));
-            }
-        }
+        ObserveAssetLocations(paths, pairing, time, rows);
 
         var scratch = new LeafNodeScratch(paths.Data, paths.Anchor);
         string? scratchRoot = null;
@@ -145,24 +125,8 @@ internal static class NodeStorageLocationReport
         var defaultScratch = Path.Combine(paths.Data, "scratch");
         if (scratchRoot is not null && !PathComparer.Equals(defaultScratch, scratchRoot) && Directory.Exists(defaultScratch))
             retainedScratch.Add(defaultScratch);
-        try
-        {
-            foreach (var allocation in scratch.ObserveAllocations())
-            {
-                ct.ThrowIfCancellationRequested();
-                if (allocation.WriterState == "reclaimed") continue;
-                var underCurrent = allocation.Directory is { } directory && scratchRoot is not null && IsBelow(scratchRoot, directory);
-                if (!underCurrent && allocation.Directory is { } retained && Path.GetDirectoryName(retained) is { } root)
-                    retainedScratch.Add(root);
-                rows.Add(new("scratch/" + allocation.Id, "scratch-allocation", node, allocation.Directory,
-                    Source: underCurrent ? "inherited" : "retained", WriterState: allocation.WriterState,
-                    RetainExactPath: true));
-            }
-        }
-        catch (Exception error) when (ObservationError(error))
-        {
-            rows.Add(new("scratch-allocation", "scratch-allocation", node, null, Availability: "unknown"));
-        }
+        if (includeDetails)
+            ObserveAllocations(scratch, scratchRoot, node, retainedScratch, rows, ct);
 
         foreach (var root in retainedScratch)
         {
@@ -195,15 +159,76 @@ internal static class NodeStorageLocationReport
                 if (pathsInReport.TryGetValue(parent, out parentId)) break;
 
             locations.Add(ObservePath(row with { ParentLocationId = parentId }, path, pathsInReport,
-                drives, systemDrive, ct));
+                drives, systemDrive, includeDetails, ct));
         }
 
         return new(pairing?.ServerInstallId, pairing?.NodeId, OperatingSystem.IsWindows() ? "windows" : "linux",
             time.GetUtcNow(), locations);
     }
 
+    private static void ObserveAssetLocations(NodePaths paths, NodePairing? pairing, TimeProvider time,
+        List<NodeStorageLocation> rows)
+    {
+        var assetsParent = Path.Combine(paths.Data, NodePaths.AssetsFolderName);
+        if (pairing is null)
+        {
+            rows.Add(new("asset-catalogue", "asset-store", "local", assetsParent) { Purpose = "unpaired" });
+            return;
+        }
+
+        var node = pairing.NodeId;
+        var assets = new AssetStore(paths, time);
+        try
+        {
+            var metadata = assets.Root(node);
+            rows.Add(new("asset-catalogue", "asset-store", node, metadata) { Purpose = "metadata" });
+            if (!SafePath(assets.StateFile(node)))
+                throw new IOException("The pairing's asset store record is redirected.");
+
+            var effective = assets.ReadFilesLocation(node);
+            var privateFiles = Path.Combine(metadata, AssetStore.FilesFolderName);
+            if (PathComparer.Equals(effective, privateFiles))
+            {
+                rows.Add(new("asset-store", "asset-store", node, effective));
+            }
+            else
+            {
+                rows.Add(new("asset-store", "asset-store", node, effective, effective, "adopted"));
+                if (Directory.Exists(privateFiles))
+                    rows.Add(new("asset-private-files", "asset-store", node, privateFiles, Source: "retained") { Purpose = "retained" });
+            }
+        }
+        catch (Exception error) when (ObservationError(error) || error is AssetRefusedException)
+        {
+            rows.Add(new("asset-store", "asset-store", node, null, Availability: "unknown"));
+        }
+    }
+
+    private static void ObserveAllocations(LeafNodeScratch scratch, string? scratchRoot, string node,
+        HashSet<string> retainedScratch, List<NodeStorageLocation> rows, CancellationToken ct)
+    {
+        try
+        {
+            foreach (var allocation in scratch.ObserveAllocations())
+            {
+                ct.ThrowIfCancellationRequested();
+                if (allocation.WriterState == "reclaimed") continue;
+                var underCurrent = allocation.Directory is { } directory && scratchRoot is not null && IsBelow(scratchRoot, directory);
+                if (!underCurrent && allocation.Directory is { } retained && Path.GetDirectoryName(retained) is { } root)
+                    retainedScratch.Add(root);
+                rows.Add(new("scratch/" + allocation.Id, "scratch-allocation", node, allocation.Directory,
+                    Source: underCurrent ? "inherited" : "retained", WriterState: allocation.WriterState,
+                    RetainExactPath: true));
+            }
+        }
+        catch (Exception error) when (ObservationError(error))
+        {
+            rows.Add(new("scratch-allocation", "scratch-allocation", node, null, Availability: "unknown"));
+        }
+    }
+
     private static NodeStorageLocation ObservePath(NodeStorageLocation row, string path, IReadOnlyDictionary<string, string> measuredRoots,
-        DriveInfo[] drives, string? systemDrive, CancellationToken ct)
+        DriveInfo[] drives, string? systemDrive, bool includeDetails, CancellationToken ct)
     {
         var system = systemDrive is not null && !string.IsNullOrEmpty(systemDrive)
             && PathComparer.Equals(Path.GetPathRoot(path), systemDrive);
@@ -214,9 +239,13 @@ internal static class NodeStorageLocationReport
             var drive = drives.Where(d => PathComparer.Equals(d.RootDirectory.FullName, path) || IsBelow(d.RootDirectory.FullName, path))
                 .MaxBy(d => d.RootDirectory.FullName.Length);
             var entry = EntryAttributes(path);
-            var (bytes, measurement) = row.MeasurementState == "socket" ? (0L, "socket") : Size(path, entry, measuredRoots, row.Kind == "workspace-mount", drives, ct);
-            row = row with { Availability = entry is null ? "missing" : "present", OnSystemDrive = system,
-                SizeBytes = bytes, MeasurementState = measurement };
+            row = row with { Availability = entry is null ? "missing" : "present", OnSystemDrive = system };
+            if (includeDetails)
+            {
+                var (bytes, measurement) = row.MeasurementState == "socket" ? (0L, "socket")
+                    : Size(path, entry, measuredRoots, row.Kind == "workspace-mount", drives, ct);
+                row = row with { SizeBytes = bytes, MeasurementState = measurement };
+            }
             if (drive?.IsReady == true)
                 row = row with { VolumeRoot = drive.RootDirectory.FullName, Filesystem = drive.DriveFormat,
                     CapacityBytes = drive.TotalSize, AvailableBytes = drive.AvailableFreeSpace };

@@ -289,7 +289,7 @@ public static class NodeEndpoints
         }
 
         endpoints.MapGet("/nodes/{id}/storage-locations",
-            "Read storage locations observed by this paired worker over its encrypted link. For the node owner and the RedLeaf kernel.",
+            "Read root metadata for storage locations on this paired worker over its encrypted link. For the node owner and the RedLeaf kernel.",
             async (string id, HttpContext context) =>
             {
                 context.Response.Headers.CacheControl = "private, no-store";

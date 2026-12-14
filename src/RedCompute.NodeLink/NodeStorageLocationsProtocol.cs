@@ -5,7 +5,7 @@ namespace RedCompute.NodeLink;
 
 public static class NodeStorageLocationsProtocol
 {
-    public const string Feature = "storage.locations.v1";
+    public const string Feature = "storage.locations.metadata.v1";
     public const string Read = "node.storage.locations";
 
     public static JsonSerializerOptions Json { get; } = new(JsonSerializerDefaults.Web);

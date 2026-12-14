@@ -41,8 +41,11 @@ public sealed partial class NodeCommands
         }
         if (sub == "locations")
         {
-            if (options.Count != 0) throw new NodeCommandException("usage", "Use leaf-node storage locations.", NodeExitCodes.Usage);
-            var report = Reports.NodeStorageLocationReport.Observe(env.Paths, env.StateStore.Load().Pairing, env.Time, ct);
+            var includeDetails = options.TryGetValue("details", out var value) && value is null;
+            if (options.Count != (includeDetails ? 1 : 0))
+                throw new NodeCommandException("usage", "Use leaf-node storage locations [--details].", NodeExitCodes.Usage);
+            var report = Reports.NodeStorageLocationReport.Observe(env.Paths, env.StateStore.Load().Pairing,
+                env.Time, includeDetails, ct);
             output.WriteLine(System.Text.Json.JsonSerializer.Serialize(report, NodeStateStore.Json));
             return NodeExitCodes.Ok;
         }
