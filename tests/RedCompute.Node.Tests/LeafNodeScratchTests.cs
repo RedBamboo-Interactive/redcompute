@@ -78,7 +78,9 @@ public sealed class LeafNodeScratchTests : IDisposable
         var placement = System.Text.Json.JsonSerializer.Serialize(new
         {
             version = 1,
-            workspaceLocations = new[] { new { mountRoot = Path.Combine(_home.Root, "mount"), recoveryRoot = recovery } }
+            generation = 1,
+            currentWorkspaceLocationId = Guid.Empty.ToString("N"),
+            workspaceLocations = new[] { new { id = Guid.Empty.ToString("N"), mountRoot = Path.Combine(_home.Root, "mount"), recoveryRoot = recovery } }
         });
         File.WriteAllText(Path.Combine(_home.Paths.Data, NodeStorageRoots.StateFileName), placement);
         var due = DateTimeOffset.UtcNow;
@@ -89,6 +91,59 @@ public sealed class LeafNodeScratchTests : IDisposable
 
         Assert.False(scratch.TryExpire("node", "runtime", "session", 0, due));
         Assert.Equal("only copy", File.ReadAllText(draft));
+    }
+
+    [Fact]
+    public void MissingPlacementUsesDefaultsAndInterruptedWriteRefuses()
+    {
+        Directory.CreateDirectory(_home.Paths.Data);
+        Assert.Null(NodeStorageRoots.ReadPlacement(_home.Paths.Data));
+        Assert.Contains(NodeStorageRoots.Read(_home.Paths.Data), item =>
+            item.Kind == NodeStorageRootKind.WorkspaceRecovery
+            && item.Path == Path.Combine(_home.Paths.Data, "workspace-recovery"));
+        var file = Path.Combine(_home.Paths.Data, NodeStorageRoots.StateFileName);
+        File.WriteAllText(file + ".interrupted.tmp", "{");
+        Assert.Throws<InvalidDataException>(() => NodeStorageRoots.Read(_home.Paths.Data));
+        File.WriteAllText(file, """{"version":1,"generation":0}""");
+        Assert.Throws<InvalidDataException>(() => NodeStorageRoots.Read(_home.Paths.Data));
+    }
+
+    [Fact]
+    public void ExpiryRefusesMalformedPlacementAndRetainsTheAllocation()
+    {
+        var scratch = new LeafNodeScratch(_home.Paths.Data);
+        var allocation = scratch.Prepare("node", "runtime", "session", 0);
+        var file = Path.Combine(allocation, "still-needed");
+        File.WriteAllText(file, "scratch bytes");
+        using var writer = LeafNodeScratch.TrackProcessUse(allocation);
+        Assert.NotNull(writer);
+        var due = DateTimeOffset.UtcNow;
+        Assert.True(scratch.RecordRetirement("node", "runtime", "session", 0, due));
+        writer.Complete(confirmed: true);
+        File.WriteAllText(Path.Combine(_home.Paths.Data, NodeStorageRoots.StateFileName), """{"version":1}""");
+
+        Assert.False(scratch.TryExpire("node", "runtime", "session", 0, due));
+        Assert.Equal("scratch bytes", File.ReadAllText(file));
+    }
+
+    [Fact]
+    public async Task ReservationWaitsForAnotherOperationAndIsLocalToTheAnchor()
+    {
+        Directory.CreateDirectory(_home.Paths.Data);
+        using var first = NodeStorageRoots.Reserve(_home.Paths.Data);
+        Assert.True(File.Exists(Path.Combine(_home.Paths.Data, NodeStorageRoots.ReservationFileName)));
+
+        var attempting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waiter = Task.Run(() =>
+        {
+            attempting.SetResult();
+            using var second = NodeStorageRoots.Reserve(_home.Paths.Data);
+        });
+        await attempting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(100);
+        Assert.False(waiter.IsCompleted);
+        first.Dispose();
+        await waiter.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     [Fact]

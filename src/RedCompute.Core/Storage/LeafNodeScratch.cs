@@ -32,6 +32,7 @@ public sealed partial class LeafNodeScratch(string nodeData, string? storageAnch
     public string SetRoot(string location)
     {
         var root = ValidateRoot(location);
+        CreatePrivateDirectory(Anchor);
         using var reservation = NodeStorageRoots.Reserve(Anchor);
         EnsureScratchRoot(root);
         if (RecordedAllocations().Any(unit => NodeStorageRoots.Contains(unit, root)))

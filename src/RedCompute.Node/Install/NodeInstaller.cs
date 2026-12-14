@@ -86,7 +86,11 @@ public sealed class NodeInstaller(NodePaths paths, IExecutionHost host, INodeIns
 
     internal IDisposable ReserveUninstall()
     {
-        try { return NodeStorageRoots.Reserve(paths.Data); }
+        try
+        {
+            if (!Directory.Exists(paths.Data)) Directory.CreateDirectory(paths.Data);
+            return NodeStorageRoots.Reserve(paths.Data);
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             throw new NodeCommandException("storage_location_busy", "Cannot reserve Node storage for uninstall. Retry after other storage activity finishes.",
@@ -117,7 +121,7 @@ public sealed class NodeInstaller(NodePaths paths, IExecutionHost host, INodeIns
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
-                                   or InvalidOperationException or ArgumentException or KeyNotFoundException)
+                                   or InvalidOperationException or ArgumentException or KeyNotFoundException or InvalidDataException)
         {
             throw new NodeCommandException("storage_roots_unavailable", $"Cannot verify which Node storage is safe to remove: {ex.Message}",
                 NodeExitCodes.Refused, ex);
@@ -145,7 +149,21 @@ public sealed class NodeInstaller(NodePaths paths, IExecutionHost host, INodeIns
             if (!Directory.Exists(folder)) continue;
             try
             {
-                Directory.Delete(folder, recursive: true);
+                if (string.Equals(folder, paths.Data, OperatingSystem.IsWindows()
+                    ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                {
+                    // Other maintenance still sees the held lock while data is being removed.
+                    var lockFile = Path.Combine(folder, NodeStorageRoots.ReservationFileName);
+                    foreach (var entry in Directory.EnumerateFileSystemEntries(folder))
+                    {
+                        if (entry == lockFile) continue;
+                        if (Directory.Exists(entry)) Directory.Delete(entry, recursive: true);
+                        else File.Delete(entry);
+                    }
+                    File.Delete(lockFile);
+                    Directory.Delete(folder);
+                }
+                else Directory.Delete(folder, recursive: true);
                 removed.Add(folder);
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)

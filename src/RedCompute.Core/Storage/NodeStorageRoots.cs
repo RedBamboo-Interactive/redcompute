@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Win32.SafeHandles;
@@ -9,31 +8,64 @@ namespace RedCompute.Core.Storage;
 public enum NodeStorageRootKind { Anchor, Data, AssetStore, AdoptedAssets, WorkspaceMount, WorkspaceRecovery, ScratchMetadata, Compute }
 
 public sealed record NodeProtectedStorageRoot(NodeStorageRootKind Kind, string Path);
+public sealed record NodeWorkspaceLocationRecord(string Id, string MountRoot, string RecoveryRoot);
+public sealed record NodeStoragePlacementRecord(int Version, long Generation, string? DataRoot,
+    string? CurrentWorkspaceLocationId, IReadOnlyList<NodeWorkspaceLocationRecord>? WorkspaceLocations);
 
 /// <summary>Reads the worker's local destinations, including retained workspace locations and adopted asset custody.</summary>
 public static class NodeStorageRoots
 {
     public const string StateFileName = "node-storage.json";
+    public const string ReservationFileName = ".leaf-node-storage.lock";
+
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    public static NodeStoragePlacementRecord? ReadPlacement(string anchor)
+    {
+        anchor = FullPath(anchor);
+        using var document = ReadOptional(Path.Combine(anchor, StateFileName));
+        if (document is null)
+        {
+            if (Directory.Exists(anchor) && Directory.EnumerateFileSystemEntries(anchor, StateFileName + ".*.tmp").Any())
+                throw new InvalidDataException("A previous node storage settings write needs recovery.");
+            return null;
+        }
+
+        var state = document.RootElement.Deserialize<NodeStoragePlacementRecord>(Json);
+        if (state is not { Version: 1, Generation: > 0 }
+            || state.DataRoot is { } data && !IsNormalizedDestination(data))
+            throw new InvalidDataException("The node storage settings are invalid.");
+        if (state.WorkspaceLocations is { } locations)
+        {
+            if (locations.Count is < 1 or > 64 || locations.Any(location => location is null
+                || !Guid.TryParseExact(location.Id, "N", out _)
+                || !IsNormalizedDestination(location.MountRoot) || !IsNormalizedDestination(location.RecoveryRoot))
+                || locations.Select(location => location.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != locations.Count
+                || locations.All(location => location.Id != state.CurrentWorkspaceLocationId))
+                throw new InvalidDataException("The workspace locations are invalid.");
+        }
+        else if (state.CurrentWorkspaceLocationId is not null)
+            throw new InvalidDataException("The current workspace location is missing.");
+        return state;
+    }
+
+    private static bool IsNormalizedDestination(string? path)
+        => path is { Length: > 0 and <= 1024 } && !path.Any(char.IsControl)
+            && (!OperatingSystem.IsWindows() || path.Length >= 3 && char.IsAsciiLetter(path[0]) && path[1] == ':'
+                && path[2] == Path.DirectorySeparatorChar)
+            && Path.IsPathFullyQualified(path) && PathComparer.Equals(path, FullPath(path))
+            && !PathComparer.Equals(path, Path.GetPathRoot(path));
 
     public static IReadOnlyList<NodeProtectedStorageRoot> Read(string anchor, string? effectiveData = null)
     {
         anchor = FullPath(anchor);
         var roots = new List<NodeProtectedStorageRoot> { new(NodeStorageRootKind.Anchor, anchor) };
-        using var placement = ReadOptional(Path.Combine(anchor, StateFileName));
-        string? configuredData = null;
-        if (placement is not null)
+        var placement = ReadPlacement(anchor);
+        var configuredData = placement?.DataRoot;
+        foreach (var location in placement?.WorkspaceLocations ?? [])
         {
-            var state = placement.RootElement;
-            if (state.TryGetProperty("dataRoot", out var value) && value.ValueKind != JsonValueKind.Null)
-                configuredData = FullPath(value.GetString());
-            if (state.TryGetProperty("workspaceLocations", out var locations))
-            {
-                foreach (var location in locations.EnumerateArray())
-                {
-                    roots.Add(new(NodeStorageRootKind.WorkspaceMount, FullPath(location.GetProperty("mountRoot").GetString())));
-                    roots.Add(new(NodeStorageRootKind.WorkspaceRecovery, FullPath(location.GetProperty("recoveryRoot").GetString())));
-                }
-            }
+            roots.Add(new(NodeStorageRootKind.WorkspaceMount, location.MountRoot));
+            roots.Add(new(NodeStorageRootKind.WorkspaceRecovery, location.RecoveryRoot));
         }
 
         foreach (var data in new[] { anchor, effectiveData ?? configuredData ?? anchor, configuredData ?? anchor }.Distinct(PathComparer))
@@ -62,15 +94,29 @@ public static class NodeStorageRoots
     public static IDisposable Reserve(string anchor)
     {
         var full = FullPath(anchor);
-        var parent = Directory.GetParent(full)?.Parent?.FullName
-            ?? throw new IOException("The storage anchor has no safe location for its reservation.");
-        var normalized = OperatingSystem.IsWindows() ? full.ToUpperInvariant() : full;
-        var slot = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized)));
-        var path = Path.Combine(parent, ".leaf-node-storage-" + slot + ".lock");
-        if (new FileInfo(path).LinkTarget is not null)
-            throw new IOException("The storage reservation is a link.");
-        return File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        if (!PlainDirectory(full)) throw new DirectoryNotFoundException($"The Node storage anchor {full} is missing.");
+        var path = Path.Combine(full, ReservationFileName);
+        var deadline = Environment.TickCount64 + (long)TransientFileLocks.SmallFile.TotalMilliseconds;
+        while (true)
+        {
+            if (new FileInfo(path).LinkTarget is not null)
+                throw new IOException("The storage reservation is a link.");
+            try
+            {
+                // Windows keeps the reservation exclusive for reads and writes, while letting uninstall unlink
+                // the lock as its final step. Unix can unlink a file while the exclusive lock is held.
+                return File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite,
+                    OperatingSystem.IsWindows() ? FileShare.Delete : FileShare.None);
+            }
+            catch (IOException error) when (IsReservationContended(error) && Environment.TickCount64 < deadline)
+            {
+                Thread.Sleep(25);
+            }
+        }
     }
+
+    private static bool IsReservationContended(IOException error)
+        => OperatingSystem.IsWindows() ? TransientFileLocks.IsHeld(error) : error.HResult == 11;
 
     public static bool Overlaps(string left, string right)
     {

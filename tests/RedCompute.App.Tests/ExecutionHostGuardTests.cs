@@ -70,6 +70,9 @@ public sealed class ExecutionHostGuardTests
         ("node-side: Leaf Node scratch settings and allocation receipts use private modes, same-user ACLs, exclusive file leases and write probes on the selected volume", [
             "RedCompute.Core.Storage.LeafNodeScratch",
         ]),
+        ("node-side: the worker and its CLI fence local folder identity and reserve storage during placement, expiry and uninstall", [
+            "RedCompute.Core.Storage.NodeStorageRoots",
+        ]),
         ("node-side: session worker provisioning records an owner-only configuration and its exclusive write lease under Leaf Node's data folder", [
             "RedCompute.Node.NodeCommands",
         ]),

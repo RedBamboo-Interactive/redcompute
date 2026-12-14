@@ -142,7 +142,7 @@ public sealed partial class LeafNodeScratch
             return FinishReclaim(retired, terminal.Identity);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or ArgumentException
-                                      or InvalidOperationException or KeyNotFoundException)
+                                      or InvalidOperationException or KeyNotFoundException or InvalidDataException)
         {
             return false; // An ambiguous path or writer retains the allocation.
         }
