@@ -48,9 +48,12 @@ function Install-LeafNode {
         $exe = Join-Path $folder 'leaf-node.exe'
         if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'the archive has no leaf-node.exe.' }
         Write-LeafNode 'installing (an installed leaf-node is stopped and upgraded)...'
-        $installArgs = @('install')
-        if ($DataRoot) { $installArgs += @('--data-root', $DataRoot.TrimEnd([char[]]@('\','/'))) }
-        Invoke-LeafNodeExe $exe $installArgs
+        if ($DataRoot) {
+            Invoke-LeafNodeExe $exe @('install', '--data-root', $DataRoot)
+        }
+        else {
+            Invoke-LeafNodeExe $exe @('install')
+        }
         $installed = Get-LeafNode
         Write-LeafNode "done. Pair this machine with the code from Leaf (Compute > Nodes > Add a node):"
         Write-LeafNode "  & `"$installed`" pair --server https://<leaf address> --code <code>"

@@ -255,7 +255,10 @@ public sealed class LeafNodeReleaseTests
         Assert.Contains("= \"$archive_size\" ]", script, StringComparison.Ordinal);
         Assert.Contains("= \"$archive_sha\" ]", script, StringComparison.Ordinal);
 
-        AssertOnlyInstallAndUninstall(Code(script, '#', "say "), "leaf-node\" install", "\" uninstall");
+        var code = Code(script, '#', "say ");
+        AssertOnlyInstallAndUninstall(code, "\"$work/leaf-node/leaf-node\" install \"$@\"", "exec \"$agent\" uninstall");
+        Assert.Equal(["set --", "set -- \"$@\" \"$install_options\"", "set -- \"$@\" --data-root \"$data_root\""],
+            Regex.Matches(code, @"(?m)\bset --[^\r\n]*$").Select(match => match.Value));
     }
 
     [Fact]
@@ -269,8 +272,11 @@ public sealed class LeafNodeReleaseTests
         Assert.Contains("(Get-Item -LiteralPath $zip).Length -ne $ArchiveSizeBytes -or (Get-LeafNodeHash $zip) -cne $ArchiveSha256", script, StringComparison.Ordinal);
 
         var code = Code(script, '#', "Write-LeafNode ");
-        Assert.Equal(["@('install')", "@('uninstall')"],
-            Regex.Matches(code, "Invoke-LeafNodeExe \\S+ (@\\([^)]*\\))").Select(match => match.Groups[1].Value));
+        Assert.Equal([
+            "Invoke-LeafNodeExe $exe @('install', '--data-root', $DataRoot)",
+            "Invoke-LeafNodeExe $exe @('install')",
+            "Invoke-LeafNodeExe $copy @('uninstall')",
+        ], Regex.Matches(code, @"(?m)^Invoke-LeafNodeExe .*").Select(match => match.Value));
         AssertOnlyInstallAndUninstall(code);
     }
 

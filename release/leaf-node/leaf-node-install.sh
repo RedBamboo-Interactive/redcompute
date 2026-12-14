@@ -91,10 +91,10 @@ tar -xzf "$work/leaf-node-linux-x64.tar.gz" -C "$work/leaf-node" --no-same-owner
 [ -x "$work/leaf-node/leaf-node" ] || die "the archive has no leaf-node executable."
 
 say "installing (an installed leaf-node is stopped and upgraded)..."
-set -- install
+set --
 [ -z "$install_options" ] || set -- "$@" "$install_options"
 [ -z "$data_root" ] || set -- "$@" --data-root "$data_root"
-"$work/leaf-node/leaf-node" "$@"
+"$work/leaf-node/leaf-node" install "$@"
 
 shim="$HOME/.local/bin/leaf-node"
 [ -z "${LEAF_NODE_HOME:-}" ] || shim="$LEAF_NODE_HOME/bin/leaf-node"
