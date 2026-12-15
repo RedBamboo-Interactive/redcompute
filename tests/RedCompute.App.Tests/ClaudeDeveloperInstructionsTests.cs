@@ -455,7 +455,9 @@ public sealed class ClaudeDeveloperInstructionsTests : IDisposable
 
         public JobRecord CreateJob(JobSubmission submission)
         {
-            var job = new JobRecord { CapabilitySlug = submission.CapabilitySlug, ProviderName = submission.ProviderName };
+            var placement = submission.Placement ?? SessionPlacementScope.CurrentNode;
+            var job = new JobRecord { CapabilitySlug = submission.CapabilitySlug, ProviderName = submission.ProviderName,
+                NodeId = placement?.NodeId, PlacementWhy = placement?.Why };
             _jobs[job.Id] = job;
             return job;
         }

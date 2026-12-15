@@ -2,7 +2,10 @@ using System.Security.Claims;
 using RedBamboo.AppHost.Auth;
 using RedCompute.App.Api.Endpoints;
 using RedCompute.Core.Nodes;
+using RedCompute.Core.Providers;
+using RedCompute.NodeLink;
 using RedCompute.PluginSdk;
+using RedCompute.PluginSdk.Hosting;
 
 namespace RedCompute.App.Services.Nodes;
 
@@ -71,8 +74,34 @@ public static class NodeAccess
         return candidates;
     }
 
+    /// <summary>The configured session node when the caller can start there, otherwise node zero.</summary>
+    internal static string SessionDefault(ClaimsPrincipal? caller, INodeRegistry? nodes, string? configured)
+    {
+        if (nodes is null) return INodeRegistry.LocalAlias;
+        if (nodes is NodeRegistry registry && configured is { Length: > 0 }
+            && registry.Find(configured) is { Kind: NodeKind.Remote } node
+            && SessionUnavailableReason(caller, registry, node) is null)
+            return node.Id;
+        return nodes.LocalNodeId;
+    }
+
+    internal static string? SessionUnavailableReason(ClaimsPrincipal? caller, NodeRegistry nodes, NodeDescriptor node)
+    {
+        if (node.Kind == NodeKind.Local) return null;
+        if (caller is null || Subject(caller) is not { } subject || !Owns(node, subject))
+            return "session_requires_node_owner";
+        if (!HostAvailable(nodes, node)) return "remote_execution_not_available";
+        return ManagedSessionRuntimes(nodes, node.Id).Any() ? null : "session_runtime_unavailable";
+    }
+
+    internal static IEnumerable<HostRuntime> ManagedSessionRuntimes(NodeRegistry nodes, string nodeId)
+        => nodes.RuntimesOf(nodeId).Where(runtime =>
+            runtime is { Kind: SessionRuntimeProtocol.Kind, Managed: HostRuntimeManagement.Attach,
+                         Enabled: true, Status: BackendStatus.Running, Ports.Count: 1 }
+            && runtime.Capabilities.Contains(SessionRuntimeProtocol.ManagedStartCapability, StringComparer.Ordinal));
+
     /// <summary>
-    /// The session placement helper selects the first matching candidate and otherwise uses node zero.
+    /// Selects the first matching Automatic candidate, with node zero as the fallback.
     /// Capability jobs check provider admission in the generate route instead.
     /// </summary>
     public static string RouteAutomatic(ClaimsPrincipal? caller, INodeRegistry nodes, Func<NodeDescriptor, bool> canServe)

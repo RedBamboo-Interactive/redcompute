@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using RedCompute.Core.Jobs;
 
 namespace RedCompute.PluginSdk;
 
@@ -11,15 +12,21 @@ namespace RedCompute.PluginSdk;
 /// </summary>
 public static class SessionPlacementScope
 {
-    private static readonly AsyncLocal<string?> CurrentValue = new();
+    private sealed record Placement(string? Json, PlacementResolution? Node);
+    private static readonly AsyncLocal<Placement?> CurrentValue = new();
 
     /// <summary>The canonical JSON text of the placement, or null when the start named none.</summary>
-    public static string? Current => CurrentValue.Value;
+    public static string? Current => CurrentValue.Value?.Json;
 
-    public static IDisposable Push(string? placementJson)
+    /// <summary>The placement to record when the provider creates the session's job.</summary>
+    public static PlacementResolution? CurrentNode => CurrentValue.Value?.Node;
+
+    public static IDisposable Push(string? placementJson) => Push(placementJson, null);
+
+    public static IDisposable Push(string? placementJson, PlacementResolution? node)
     {
         var previous = CurrentValue.Value;
-        CurrentValue.Value = placementJson;
+        CurrentValue.Value = new(placementJson, node);
         return new Restore(() => CurrentValue.Value = previous);
     }
 

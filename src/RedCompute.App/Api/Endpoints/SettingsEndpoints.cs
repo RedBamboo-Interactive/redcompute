@@ -45,13 +45,16 @@ public static class SettingsEndpoints
                     kvp => new
                     {
                         kvp.Value.ActiveProvider,
-                        defaultNodeId = candidates.Any(node => node.Id == kvp.Value.DefaultNodeId)
-                            || candidates.Count > 0 && kvp.Value.DefaultNodeId == INodeRegistry.LocalAlias
-                            ? kvp.Value.DefaultNodeId : null,
+                        defaultNodeId = candidates.Count == 0 ? null : kvp.Key == UnifiedSessionEndpoints.SessionCapability
+                            ? candidates.FirstOrDefault(node => node.Id == kvp.Value.DefaultNodeId
+                                && node.Status is not NodeStatus.Revoked)?.Id ?? nodes!.LocalNodeId
+                            : candidates.Any(node => node.Id == kvp.Value.DefaultNodeId)
+                                || kvp.Value.DefaultNodeId == INodeRegistry.LocalAlias
+                                ? kvp.Value.DefaultNodeId : null,
                         defaultNodeOptions = candidates.Count == 0 ? null : candidates.Where(node =>
-                            node.Kind == NodeKind.Local || registry.Get(kvp.Key)?.NodeProviders.Keys.Any(key => key.NodeId == node.Id) == true
-                            || kvp.Key == UnifiedSessionEndpoints.SessionCapability
-                                && node.Status is not NodeStatus.Revoked)
+                            node.Kind == NodeKind.Local || (kvp.Key == UnifiedSessionEndpoints.SessionCapability
+                                ? nodes is NodeRegistry sessionNodes && NodeAccess.SessionUnavailableReason(ctx.User, sessionNodes, node) is null
+                                : registry.Get(kvp.Key)?.NodeProviders.Keys.Any(key => key.NodeId == node.Id) == true))
                             .Select(node => new { node.Id, node.Name }),
                         providers = kvp.Value.Providers.ToDictionary(
                             p => p.Key,
@@ -108,11 +111,16 @@ public static class SettingsEndpoints
                     return Results.BadRequest(new { error = "invalid_default_node", message = "Expected a node ID or null." });
 
                 var requested = body.DefaultNodeId.ValueKind == JsonValueKind.String ? body.DefaultNodeId.GetString() : null;
+                var session = slug == UnifiedSessionEndpoints.SessionCapability;
+                if (session && (requested is null || string.Equals(requested, "automatic", StringComparison.OrdinalIgnoreCase)))
+                    requested = nodes.LocalNodeId;
                 var node = requested is null ? null : nodes.Find(requested);
                 if (requested is not null
                     && (node is null || node.Status == NodeStatus.Revoked
                         || !NodeAccess.AutomaticCandidates(ctx.User, nodes).Any(candidate => candidate.Id == node.Id)))
-                    return Results.NotFound(new { error = "node_not_found", message = "The node is unavailable for automatic placement." });
+                    return Results.NotFound(new { error = "node_not_found", message = "The node is unavailable for placement." });
+                if (session && node!.Id != NodeAccess.SessionDefault(ctx.User, nodes, node.Id))
+                    return Results.Json(new { error = "provider_unavailable_on_node", message = "This node cannot run AI sessions." }, statusCode: 422);
 
                 cap.DefaultNodeId = node?.Id;
             }
@@ -134,7 +142,7 @@ public static class SettingsEndpoints
             });
         })
             .WithParam("activeProvider", "string", description: "Provider name to make the capability's default", location: ParamLocation.Body)
-            .WithParam("defaultNodeId", "string", description: "Preferred node for unnamed work. Send null to clear the preference.", location: ParamLocation.Body);
+            .WithParam("defaultNodeId", "string", description: "Preferred node for work without a node. Null restores node zero for AI sessions and Automatic for jobs.", location: ParamLocation.Body);
 
         endpoints.MapGet("/settings/capability/{slug}/provider/{providerName}", "Current settings for one provider of a capability (secrets redacted). Accepts the config provider name or a provider entity slug", (string slug, string providerName) =>
         {

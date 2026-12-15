@@ -582,46 +582,48 @@ public static partial class UnifiedSessionEndpoints
 
             var (q, qualityError) = ResolveQuality(ctx, body);
             if (qualityError != null) return qualityError;
-            if (_nodes is NodeRegistry nodeRegistry && body.TryGetProperty("placement", out var rawPlacement)
-                && rawPlacement.ValueKind == JsonValueKind.Object && rawPlacement.TryGetProperty("nodeId", out var rawNode)
-                && rawNode.ValueKind == JsonValueKind.String && rawNode.GetString() is { } selectedNode
-                && nodeRegistry.Find(selectedNode) is { Kind: NodeKind.Remote })
-            {
-                if (!PlacementParser.TryParse(body, PlacementRoute.Session, false, out var requestedPlacement, out var parseError))
-                    return parseError!.ToResult();
-                if (PlacementParser.ResolveNode(requestedPlacement!, nodeRegistry, ctx.User, out var remoteNode) is { } nodeError)
-                    return nodeError.ToResult();
-                if (remote is null || _authority is null)
-                    return Error(503, "remote_session_unavailable", "This server cannot resolve a remote session.");
-                return await remote.StartPlacedAsync(ctx, body, requestedPlacement!, remoteNode!, nodeRegistry, _authority, q,
-                    (preview, provenance, ct) => AuthorizeRemoteStart(ctx, preview, provenance, ct));
-            }
-            var (provider, error) = ResolveProviderFromBody(ctx, registry, body, q.ProviderName, q.BackendName);
-            if (error != null) return error;
-
-            if (!provider!.Capabilities.HasFlag(SessionCapabilities.PersistentSessions))
-                return NotSupported(provider.ProviderId, "persistent sessions");
-
             var requestedExecutionProfile = body.TryGetProperty("executionProfile", out var profileValue)
                 && profileValue.ValueKind != JsonValueKind.Null
-                    ? profileValue.GetString()
+                    ? profileValue.ValueKind == JsonValueKind.String ? profileValue.GetString() : ""
                     : null;
             if (!SessionExecutionProfile.TryNormalize(requestedExecutionProfile, out var executionProfile))
                 return Error(422, "validation_failed",
                     $"executionProfile must be '{SessionExecutionProfile.Default}' or '{SessionExecutionProfile.ConversationOnly}'");
             var conversationOnly = SessionExecutionProfile.IsConversationOnly(executionProfile);
+            if (!PlacementParser.TryParse(body, PlacementRoute.Session, conversationOnly, out var placement, out var parseError))
+                return parseError!.ToResult();
+            string? explicitNode = null;
+            if (placement is not null && PlacementParser.ResolveNode(placement, nodes, ctx.User, out explicitNode) is { } nodeError)
+                return nodeError.ToResult();
+            var zero = nodes?.LocalNodeId ?? INodeRegistry.LocalAlias;
+            // Conversation-only sessions allocate their isolated workspace on the controller.
+            var nodeId = explicitNode ?? (conversationOnly ? zero : NodeAccess.SessionDefault(ctx.User, nodes,
+                config.Capabilities.GetValueOrDefault(SessionCapability)?.DefaultNodeId));
+            var why = explicitNode is null ? PlacementResolution.Default : PlacementResolution.Explicit;
+            if (PlacementParser.IsRemote(nodeId, nodes))
+            {
+                if (remote is null || _authority is null || nodes is not NodeRegistry nodeRegistry)
+                    return Error(503, "remote_session_unavailable", "This server cannot resolve a remote session.");
+                if (placement?.Workspace is null && placement?.Repository is null
+                    && (body.TryGetProperty("projectPath", out _) || body.TryGetProperty("repositoryId", out _)
+                        || body.TryGetProperty("scratchDir", out _)))
+                    return Error(422, "remote_placement_not_supported", "Remote sessions need a workspace or repository reference to use an existing path.");
+                return await remote.StartPlacedAsync(ctx, body, placement ?? new(null, null, null, null), nodeId, nodeRegistry, _authority, q,
+                    (preview, provenance, ct) => AuthorizeRemoteStart(ctx, preview, provenance, ct), why);
+            }
+
+            var (provider, error) = ResolveProviderFromBody(ctx, registry, body, q.ProviderName, q.BackendName);
+            if (error != null) return error;
+            if (!provider!.Capabilities.HasFlag(SessionCapabilities.PersistentSessions))
+                return NotSupported(provider.ProviderId, "persistent sessions");
             if (conversationOnly && !provider.ProviderId.Equals("codex", StringComparison.OrdinalIgnoreCase))
                 return Error(422, "execution_profile_not_supported",
                     $"Provider '{provider.ProviderId}' does not support the conversation-only execution profile");
-            // Validated and its node checked; the legacy fields below still decide the launch. The
-            // references are stored with the session.
-            if (ReadPlacement(body, PlacementRoute.Session, conversationOnly, ctx.User, out var placement) is { } placementError)
-                return placementError;
             // Stage B: while the kernel resolves placements, the placement decides and the legacy fields are compared.
             ResolvedPlacement? resolvedPlacement = null;
             if (placement is not null && !conversationOnly && _authority is { Active: true } authority)
             {
-                var resolution = await authority.ResolveAsync(placement, PlacementRoute.Session, ctx.User, ctx.RequestAborted);
+                var resolution = await authority.ResolveAsync(placement with { NodeId = nodeId }, PlacementRoute.Session, ctx.User, ctx.RequestAborted);
                 if (!resolution.Ok) return resolution.Error!.ToResult();
                 resolvedPlacement = resolution.Value;
             }
@@ -798,7 +800,7 @@ public static partial class UnifiedSessionEndpoints
                 using (SessionExecutionProfile.Push(executionProfile))
                 using (SessionAccessScope.Push(accessStart.State))
                 using (SessionDeliveryScope.Push(deliveredAsOneMessage))
-                using (SessionPlacementScope.Push(placement?.ToJson().ToJsonString()))
+                using (SessionPlacementScope.Push(placement?.ToJson().ToJsonString(), new(nodeId, IsLocal: true, why)))
                 {
                     if (conversationOnly)
                     {
@@ -4068,7 +4070,8 @@ public static partial class UnifiedSessionEndpoints
     internal const string PlacementDescription =
         "Where the work runs, by reference (ids, never paths): {nodeId, workspace: {agentId}, repository: {repositoryId, checkoutId?, branch?, subPath?}, "
         + "scratch: {owner, executionKey}, scratchAs: env|add-dir|cwd, references: [{workspace: {agentId}} | {repository: {repositoryId, checkoutId?, branch?, subPath?}}]}. "
-        + "nodeId is a /nodes id or 'local'; null or absent routes (the repository's only checkout node, then the capability's defaultNodeId, then node zero). "
+        + "nodeId is a /nodes id or 'local'. With no node, persistent sessions use the ai-session default when the caller can start there, otherwise node zero. "
+        + "One-shot execute uses Automatic (the repository's only checkout node, then the capability default, then node zero). "
         + "At most one of workspace or repository; scratchAs needs scratch, add-dir is execute-only, cwd excludes workspace and repository; "
         + "conversation-only sessions take nodeId only. Unknown members and malformed values are 422 validation_failed naming the member "
         + "in fields; an unknown node, or one the caller may not use (a remote node is its owner's and admins'; an Agent counts as its person), is 404 node_not_found with nodeId. "

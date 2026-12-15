@@ -15,6 +15,8 @@ using RedCompute.App.Services.Placement;
 using RedCompute.Core.Providers;
 using RedCompute.PluginSdk.Hosting;
 using RedCompute.Core.Nodes;
+using RedCompute.Core.Configuration;
+using RedCompute.Core.Jobs;
 using RedCompute.NodeLink;
 using Xunit;
 
@@ -216,6 +218,16 @@ public sealed class RemoteSessionEndpointsTests
         Assert.Equal(201, typedRetry.Status);
         Assert.Equal(typed.Body.GetProperty("id").GetString(), typedRetry.Body.GetProperty("id").GetString());
         Assert.Equal(2, starts);
+
+        if (!fixture.Config.Capabilities.TryGetValue("ai-session", out var capability))
+            fixture.Config.Capabilities["ai-session"] = capability = new CapabilityConfig();
+        capability.DefaultNodeId = nodeId;
+        var defaultStart = await Call("POST", "/ai-session/sessions", new { provider = "codex-default" }, key: "default-start");
+        Assert.Equal(201, defaultStart.Status);
+        Assert.Equal(nodeId, defaultStart.Body.GetProperty("nodeId").GetString());
+        Assert.Equal(PlacementResolution.Default, jobs.GetJob(defaultStart.Body.GetProperty("jobId").GetGuid())!.PlacementWhy);
+        Assert.Equal(PlacementResolution.Explicit, jobs.GetJob(typed.Body.GetProperty("jobId").GetGuid())!.PlacementWhy);
+        Assert.Equal(3, starts);
 
         object Start(bool validateOnly) => new
         {

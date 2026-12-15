@@ -104,6 +104,9 @@ public class JobTrackingService : IJobTracker
     private JobRecord? CreateOrReuseJob(JobSubmission submission, bool createIfMissing, string? originalInput = null,
         bool failOnConflict = true)
     {
+        if (submission.CapabilitySlug == "ai-session" && submission.Placement is null
+            && SessionPlacementScope.CurrentNode is { } sessionNode)
+            submission = submission with { Placement = sessionNode };
         submission.Provenance.ValidateForNewJob();
         var scope = string.IsNullOrWhiteSpace(submission.IdempotencyScope)
             ? ComputeIdempotencyScope(submission.CapabilitySlug, submission.Provenance)

@@ -30,7 +30,7 @@ public enum PlacementRoute
 /// only, never paths: each reference is resolved on the node's own host. RedCompute records it
 /// with the session; resolved paths are display-only.
 /// </summary>
-/// <param name="NodeId">A registry node id, the alias <c>local</c>, or null to route (2.3).</param>
+/// <param name="NodeId">A registry node id, <c>local</c>, or null for the session default or job routing.</param>
 /// <param name="ScratchAs">What the caller does with the scratch folder: env (default), add-dir or cwd.</param>
 /// <param name="References">
 /// Entities the work may read, by id: each a repository (checkout, branch, subPath) or an Agent workspace.
@@ -238,8 +238,7 @@ public static class PlacementParser
     /// tells which ids exist; 409 <c>node_offline</c> / <c>node_not_eligible</c> for a node the caller may use that
     /// cannot run work (<c>NodeRegistry.UnavailableReason</c>). An eligible remote node resolves; whether a provider
     /// serves the work there is the route's next check (422). Without a registry (hosts and tests with no node
-    /// identity) only <c>local</c> is known. A null node id is routed later (<see cref="NodeAccess.RouteAutomatic"/>)
-    /// and resolves to null here.
+    /// identity) only <c>local</c> is known. A null node id is resolved by the calling route.
     /// </summary>
     public static PlacementError? ResolveNode(PlacementRequest placement, INodeRegistry? nodes, ClaimsPrincipal? caller,
         out string? nodeId)

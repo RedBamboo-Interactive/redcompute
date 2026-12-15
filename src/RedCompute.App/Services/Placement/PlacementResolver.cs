@@ -68,18 +68,19 @@ public sealed class PlacementResolver
     {
         if (PlacementParser.ResolveNode(placement, _nodes, caller, out var requested) is { } nodeError)
             return new(null, nodeError);
-        // Sessions and execute run on node zero only in Phase 4: a remote node has no provider for them (design 1.2's 422).
-        if (PlacementParser.IsRemote(requested, _nodes))
-            return Resolution<ResolvedPlacement>.Fail(StatusCodes.Status422UnprocessableEntity, "provider_unavailable_on_node",
-                $"'{Api.Endpoints.UnifiedSessionEndpoints.SessionCapability}' has no provider on node '{requested}'");
         string nodeId;
         if (requested is not null) nodeId = requested;
+        else if (route == PlacementRoute.Session) nodeId = NodeAccess.SessionDefault(caller, _nodes, _defaultNode?.Invoke());
         else
         {
             var routed = await RouteAsync(placement, caller, ct);
             if (routed.Error is not null) return new(null, routed.Error);
             nodeId = routed.NodeId;
         }
+        // Remote session starts resolve their launch target through the typed remote endpoint path.
+        if (PlacementParser.IsRemote(route == PlacementRoute.Session ? nodeId : requested, _nodes))
+            return Resolution<ResolvedPlacement>.Fail(StatusCodes.Status422UnprocessableEntity, "provider_unavailable_on_node",
+                $"'{Api.Endpoints.UnifiedSessionEndpoints.SessionCapability}' has no local provider on node '{nodeId}'");
         IExecutionHost host;
         try
         {
@@ -183,7 +184,7 @@ public sealed class PlacementResolver
     }
 
     /// <summary>
-    /// Automatic (design 2.3): the repository's checkout node when it has exactly one and the caller may use it,
+    /// Automatic for one-shot work: the repository's checkout node when it has exactly one and the caller may use it,
     /// else the capability's default node, else the local node (the first node that can serve, node zero first).
     /// With one node nothing is asked: every step yields node zero.
     /// </summary>

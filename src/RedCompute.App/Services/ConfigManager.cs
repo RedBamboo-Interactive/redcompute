@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using RedCompute.Core.Configuration;
 using RedCompute.Core.Storage;
+using RedCompute.PluginSdk;
 
 namespace RedCompute.App.Services;
 
@@ -217,6 +218,13 @@ public class ConfigManager
                 Config.Capabilities[slug] = defaultCap;
                 dirty = true;
                 continue;
+            }
+
+            if (slug == "ai-session" && (string.IsNullOrWhiteSpace(existingCap.DefaultNodeId)
+                || string.Equals(existingCap.DefaultNodeId, "automatic", StringComparison.OrdinalIgnoreCase)))
+            {
+                existingCap.DefaultNodeId = INodeRegistry.LocalAlias;
+                dirty = true;
             }
 
             foreach (var (providerName, defaultProvider) in defaultCap.Providers)
@@ -554,6 +562,7 @@ public class ConfigManager
                 ["ai-session"] = new()
                 {
                     ActiveProvider = "claude-code",
+                    DefaultNodeId = INodeRegistry.LocalAlias,
                     Providers = new Dictionary<string, ProviderConfig>
                     {
                         ["claude-code"] = new()

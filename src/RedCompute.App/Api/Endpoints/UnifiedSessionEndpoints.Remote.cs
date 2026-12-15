@@ -58,7 +58,7 @@ public static partial class UnifiedSessionEndpoints
                 var job = jobs.CreateJob(new JobSubmission(SessionCapability, started.Placement.ProviderId,
                     JsonSerializer.Serialize(new { placement, sessionId = logicalId }), provenance,
                     IdempotencyKey: logicalId, Name: started.Placement.Workspace, ExternalExecution: true,
-                    Placement: new(started.Scope.NodeId, IsLocal: false, PlacementResolution.Explicit)));
+                    Placement: new(started.Scope.NodeId, IsLocal: false, request.Why)));
                 if (job.IsIdempotencyReuse)
                 {
                     var (current, _) = await reader.GetSessionInfoAsync(logicalId);
@@ -124,7 +124,7 @@ public static partial class UnifiedSessionEndpoints
 
         internal async Task<IResult> StartPlacedAsync(HttpContext ctx, JsonElement body, PlacementRequest placement,
             string nodeId, NodeRegistry nodes, PlacementAuthority authority, QualityResolution quality,
-            Func<RemoteSessionPlacementPreview, JobProvenance, CancellationToken, Task> authorize)
+            Func<RemoteSessionPlacementPreview, JobProvenance, CancellationToken, Task> authorize, string why)
         {
             var ct = ctx.RequestAborted;
             try
@@ -137,10 +137,7 @@ public static partial class UnifiedSessionEndpoints
                 var key = RequestKey(ctx) ?? Guid.NewGuid().ToString("N");
                 if (!ControllerRemoteSessions.Identifier(key))
                     return Error(422, "invalid_remote_request_key", "Use a valid X-Idempotency-Key.");
-                var runtimes = nodes.RuntimesOf(nodeId)
-                    .Where(runtime => runtime is { Kind: SessionRuntimeProtocol.Kind, Managed: HostRuntimeManagement.Attach,
-                              Enabled: true, Status: BackendStatus.Running, Ports.Count: 1 }
-                        && runtime.Capabilities.Contains(SessionRuntimeProtocol.ManagedStartCapability, StringComparer.Ordinal))
+                var runtimes = NodeAccess.ManagedSessionRuntimes(nodes, nodeId)
                     .OrderBy(runtime => runtime.Id, StringComparer.Ordinal).ToArray();
                 if (runtimes.Length == 0)
                     return Error(422, "provider_unavailable_on_node", "This node has no ready managed AI session runtime.");
@@ -170,7 +167,7 @@ public static partial class UnifiedSessionEndpoints
                         unavailable = error;
                         continue;
                     }
-                    return await StartAsync(ctx, body, authorize, new(candidate, key, validate, placement with { NodeId = nodeId }));
+                    return await StartAsync(ctx, body, authorize, new(candidate, key, validate, placement with { NodeId = nodeId }, why));
                 }
                 throw unavailable ?? new ControllerRemoteSessionException(422, "provider_unavailable_on_node");
             }
