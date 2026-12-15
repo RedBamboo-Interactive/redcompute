@@ -120,13 +120,12 @@ public sealed partial class NodeAssetStoreRoutes
 
         public async ValueTask OnRemoteCloseAsync(LinkChannelHandle channel, CancellationToken ct)
         {
-            try
-            {
-                if (socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
-                    await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, ct);
-                channel.Close();
-            }
-            finally { await lifetime.CancelAsync(); }
+            // Let the pending receive finish the WebSocket close handshake without dropping queued data.
+            lifetime.CancelAfter(WebSocketLinkTransport.CloseHandshake);
+            using var closing = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetime.Token);
+            if (socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+                await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, closing.Token);
+            channel.Close();
         }
 
         public void OnReset(LinkChannelHandle channel, string code, string message)
