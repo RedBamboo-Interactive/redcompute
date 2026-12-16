@@ -155,6 +155,9 @@ public sealed class ExecutionHostGuardTests
             + " RedCompute's data root, before the relay accepts sessions", [
             "RedCompute.App.Services.LegacySessionOwnershipMigration",
         ]),
+        ("offline server state: the single-instance checkpoint opens RedCompute's original job database, checks its SQLite sidecars and verifies the closed original by exclusive handle", [
+            "RedCompute.App.JobDatabaseCheckpointCommand",
+        ]),
         ("server state: the plugin session stores live with RedCompute", [
             "RedCompute.Plugin.Antigravity.AntigravitySessionStore",
             "RedCompute.Plugin.ClaudeCode.ClaudeDbContext",
