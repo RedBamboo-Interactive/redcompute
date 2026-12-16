@@ -199,6 +199,7 @@
 
   <ItemGroup>
     <AssemblyMetadata Include="RedCompute.OfflineJobSnapshot" Value="1" />
+    <AssemblyMetadata Include="RedCompute.OfflineJobCheckpoint" Value="1" />
   </ItemGroup>
 
   <!-- Publish has a separate output root. Keep the installed runtime graph identical

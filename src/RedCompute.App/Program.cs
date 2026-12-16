@@ -16,6 +16,9 @@ public static class Program
         if (JobDatabaseSnapshotCommand.IsInvocation(args))
             return JobDatabaseSnapshotCommand.RunAsync(args).GetAwaiter().GetResult();
 
+        if (JobDatabaseCheckpointCommand.IsInvocation(args))
+            return JobDatabaseCheckpointCommand.Run(args);
+
         var instance = RedComputeHost.TryEnterSingleInstance();
         if (instance is null)
             return RedComputeHost.SecondInstanceExitCode;

@@ -41,6 +41,12 @@ public partial class App : Application
             return;
         }
 
+        if (JobDatabaseCheckpointCommand.IsInvocation(e.Args))
+        {
+            Environment.Exit(await Task.Run(() => JobDatabaseCheckpointCommand.Run(e.Args)));
+            return;
+        }
+
         // Admitted for the life of the process: OnExit does not give the admission back (see HostInstance).
         if (RedComputeHost.TryEnterSingleInstance() is null)
         {
