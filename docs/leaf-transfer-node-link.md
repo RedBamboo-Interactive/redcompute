@@ -466,6 +466,23 @@ node zero may have run that the node does not report, each with the command its 
 folders are placeholders; only the owner registers runtimes). RedLeaf shows it after the switch
 (`src/RedLeaf.App/Services/LeafMove/LeafMoveAdoptedNode.cs`, workstream 5).
 
+What RedLeaf relies on (its `docs/architecture/leaf-transfer-not-carried.md`, "What a transfer of ownership carries
+now"); keep these stable:
+
+* It reads `nodeId`, `attached`, `eligible`, `reason`, `runtimes[].{id, kind, label, status, serving}` and
+  `missing[].{kind, setupCommand}`; `managed` and `capabilities` are informative. New members may be added; none of these
+  is renamed or removed without a new route.
+* It turns a provider placed on the node on only when `attached && eligible` and a runtime of its kind has `serving: true`;
+  otherwise it shows the kind as needing setup, with `missing[].setupCommand` (or its own `leaf-node runtime add <kind>
+  --attach …` when the kind is not listed).
+* Kind names are the node's runtime kinds: `comfyui`, `tts-local`, `stt-local`, `kev-local-quality` (and
+  `ai-session.v1`).
+* Status codes: `200` the report; `404` (`node_not_found`) or `405` (an older RedCompute without the route) make RedLeaf
+  fall back to its own setup steps; `429` and `5xx` are transient (retried at its next quiet start); `403` and anything
+  else a refusal.
+* Sessions: there is no route to resume a former node zero's sessions on the node. RedLeaf shows them readable, not
+  continuable; a resume route, when added, is announced here with its name and shape.
+
 Inventory, per kind:
 
 | Kind | Works through RemoteRuntimes | Owner's step | Gaps |
