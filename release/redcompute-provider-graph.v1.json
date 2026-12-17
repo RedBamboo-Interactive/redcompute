@@ -163,7 +163,7 @@
           "requirement": "optionalCapability",
           "versionConstraint": "explicit LaunchCommand only; no provisioning",
           "interface": "exact native process tree or WSL process group identified by PID and proc start time",
-          "sourceMarkers": ["LaunchCommand", "setsid", "WslStartTime"]
+          "sourceMarkers": ["LaunchCommand", "RuntimeRecipes.Kev(", "WslStartTime"]
         },
         {
           "id": "windows-subsystem-for-linux",

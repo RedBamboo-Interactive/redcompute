@@ -391,8 +391,17 @@ public sealed class RemoteExecutionHostTests : IAsyncLifetime
         report["managed"] = "spawn";
         Assert.Null(RemoteRuntimeReport.Parse(System.Text.Json.JsonSerializer.SerializeToElement(report)));
 
+        // A former node zero's leaf-node starts the speech servers and Kev its RedCompute launched: spawned, still served.
+        foreach (var (kind, capability) in new[] { ("tts-local", "tts"), ("stt-local", "stt"), ("kev-local-quality", "decision") })
+        {
+            report["kind"] = kind;
+            report["capabilities"] = new JsonArray(capability);
+            Assert.Equal([capability], RemoteRuntimeReport.Parse(System.Text.Json.JsonSerializer.SerializeToElement(report))!.Capabilities);
+        }
+
         report["managed"] = "attach";
         report["kind"] = "comfyui";
+        report["capabilities"] = new JsonArray("ai-session.v1", "image-gen");
         Assert.Equal(["image-gen"],
             RemoteRuntimeReport.Parse(System.Text.Json.JsonSerializer.SerializeToElement(report))!.Capabilities);
     }

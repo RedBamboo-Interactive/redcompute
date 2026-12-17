@@ -124,8 +124,9 @@ public static partial class RemoteRuntimeReport
             case "attach": managed = HostRuntimeManagement.Attach; break;
             default: return null;
         }
-        if (kind is (SessionRuntimeProtocol.Kind or "tts-local" or "stt-local" or "kev-local-quality")
-            && managed != HostRuntimeManagement.Attach) return null;
+        // A session worker is always attached. Speech servers and Kev may be either: a former node zero's leaf-node starts
+        // and keeps up the ones its RedCompute launched (transfer slice 1b, docs/leaf-transfer-node-link.md section 10.1).
+        if (kind == SessionRuntimeProtocol.Kind && managed != HostRuntimeManagement.Attach) return null;
         if (!entry.TryGetProperty("enabled", out var enabledValue) || enabledValue.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return null;
         if (Status(Text("status", 16)) is not { } status) return null;
