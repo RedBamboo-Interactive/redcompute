@@ -4725,12 +4725,14 @@ public partial class ClaudeSessionService
         if (!root.TryGetProperty("event", out var evt)) return;
         var evtType = evt.TryGetProperty("type", out var et) ? et.GetString() : null;
         if (evtType != "message_start") return;
+        // A subagent's or background task's request (parent_tool_use_id) runs its own context with its
+        // own prefix: it says nothing of this session's context size, latest request or cache. The
+        // turn's result pairs LatestPromptCacheRequest with the main loop's last request only.
+        if (ParentToolUseId(root) is not null) return;
         if (!evt.TryGetProperty("message", out var msg)) return;
         msg.TryGetProperty("usage", out var usage);
         session.LatestPromptCacheRequest = ReadPromptCacheCounts(usage);
-        // A subagent's request (parent_tool_use_id) has its own prefix and says nothing of this one's cache.
-        if (ParentToolUseId(root) is null)
-            session.Info.PromptCache = ObservePromptCacheRequest(session.Info.PromptCache, usage, DateTimeOffset.UtcNow);
+        session.Info.PromptCache = ObservePromptCacheRequest(session.Info.PromptCache, usage, DateTimeOffset.UtcNow);
         if (usage.ValueKind != JsonValueKind.Object) return;
 
         var input = usage.TryGetProperty("input_tokens", out var it) ? it.GetInt32() : 0;

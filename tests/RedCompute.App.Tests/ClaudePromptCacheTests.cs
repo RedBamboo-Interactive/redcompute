@@ -138,6 +138,42 @@ public sealed class ClaudePromptCacheTests : IDisposable
     }
 
     [Fact]
+    public async Task A_subagent_request_between_main_requests_leaves_context_latest_request_and_last_request_at_alone()
+    {
+        const string Result = """{"type":"result","subtype":"success","is_error":false,"result":"Done.","total_cost_usd":0.01,"usage":{"input_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":5}}""";
+        var (service, id) = await StartTurn();
+
+        // Turn 1: main request A, then an Agent/Task subagent's request with its own, larger context.
+        Feed(service, id, MessageStart(read: 150_000, written: 34_000, fiveMinute: 0, oneHour: 34_000));
+        var a = service.GetSessionInfo(id)!;
+        Assert.Equal(184_003, a.ContextTokens);
+        var aAt = a.PromptCache!.LastRequestAt;
+        await Task.Delay(20);
+        Feed(service, id, MessageStart(read: 0, written: 900_000, fiveMinute: 900_000, oneHour: 0, parentToolUseId: "toolu_agent"));
+        Assert.Equal(184_003, service.GetSessionInfo(id)!.ContextTokens);
+        Assert.Equal(aAt, service.GetSessionInfo(id)!.PromptCache!.LastRequestAt);
+        Assert.Equal(3600, service.GetSessionInfo(id)!.PromptCache!.TtlSeconds);
+        Feed(service, id, Result);
+        Assert.Equal(new PromptCacheCounts(184_003, 150_000), service.GetSessionInfo(id)!.PromptCache!.LatestRequest);
+
+        // Turn 2: main request B, a subagent request, then the result: still B's.
+        Assert.True(await service.SendInput(id, [SessionInputPart.TextPart("next")], messageUid: "user-2"));
+        Feed(service, id, UserEcho("next"));
+        await Task.Delay(20);
+        Feed(service, id, MessageStart(read: 184_000, written: 2_000, fiveMinute: 0, oneHour: 2_000));
+        var bAt = service.GetSessionInfo(id)!.PromptCache!.LastRequestAt;
+        Assert.True(bAt > aAt);
+        await Task.Delay(20);
+        Feed(service, id, MessageStart(read: 40_000, written: 1_000, fiveMinute: 1_000, oneHour: 0, parentToolUseId: "toolu_agent_2"),
+            Result);
+        var settled = service.GetSessionInfo(id)!;
+        Assert.Equal(186_003, settled.ContextTokens);
+        Assert.Equal(new PromptCacheCounts(186_003, 184_000), settled.PromptCache!.LatestRequest);
+        Assert.Equal(bAt, settled.PromptCache.LastRequestAt);
+        Assert.Equal(3600, settled.PromptCache.TtlSeconds);
+    }
+
+    [Fact]
     public async Task A_model_change_between_turns_invalidates_the_cache_until_the_next_request()
     {
         var (service, id) = await StartTurn();
