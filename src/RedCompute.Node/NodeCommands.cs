@@ -41,7 +41,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
           leaf-node runtime add comfyui --attach http://127.0.0.1:8188 [--id <id>] [--label <label>] [--gpu …]
                 --accept-graphs-run-installed-nodes
           leaf-node runtime add ai-session.v1 --attach http://127.0.0.1:<port> [--id <id>] [--label <label>]
-          leaf-node runtime provision ai-session.v1 --port <port> --api-port <port> [--repositories <folder>] [--id <id>]
+          leaf-node runtime provision ai-session.v1 --port <port> --api-port <port> [--repositories <folder>] [--id <id>] [--providers codex,claude-code]
           leaf-node runtime add <tts-local|stt-local|kev-local-quality> --attach http://127.0.0.1:<port>
           leaf-node runtime list | test <id> | enable <id> | disable <id> | remove <id> | start <id> | stop <id>
 

@@ -24,7 +24,7 @@ public sealed class NodeRuntimeReportRoutes(NodeRegistry registry)
     internal static readonly IReadOnlyList<(string Kind, string SetupCommand)> Kinds =
     [
         (RemoteRuntimeKinds.ComfyUi, "leaf-node runtime add comfyui --path <ComfyUI folder> --port 8188 --gpu cuda:0 --accept-graphs-run-installed-nodes"),
-        (SessionRuntimeProtocol.Kind, "leaf-node runtime provision ai-session.v1 --port <port> --api-port <port> --repositories <checkouts folder>"),
+        (SessionRuntimeProtocol.Kind, "leaf-node runtime provision ai-session.v1 --port <port> --api-port <port> --repositories <checkouts folder> --providers claude-code,codex"),
         ("tts-local", "leaf-node runtime add tts-local --attach http://127.0.0.1:<port>"),
         ("stt-local", "leaf-node runtime add stt-local --attach http://127.0.0.1:<port>"),
         ("kev-local-quality", "leaf-node runtime add kev-local-quality --attach http://127.0.0.1:<port>"),

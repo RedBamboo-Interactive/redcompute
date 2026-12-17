@@ -130,6 +130,37 @@ public sealed class LeafTransferHostTests : AssetStoreRig
         Assert.False(File.Exists(_home.Paths.TransferPermissionFile));
     }
 
+    [Fact]
+    public async Task A_former_node_zero_provisions_one_session_worker_for_claude_code_and_codex()
+    {
+        var checkouts = Directory.CreateDirectory(Path.Combine(_home.Root, "checkouts")).FullName;
+        var commands = new NodeCommands(_home.Environment(), new StringWriter());
+        Assert.Equal(NodeExitCodes.Usage, await commands.RunAsync(["runtime", "provision", "ai-session.v1", "--port", "18820",
+            "--api-port", "18821", "--providers", "codex,opencode"], CancellationToken.None));
+        Assert.Equal(NodeExitCodes.Usage, await commands.RunAsync(["runtime", "provision", "ai-session.v1", "--port", "18820",
+            "--api-port", "18821", "--providers", "codex,codex"], CancellationToken.None));
+        Assert.Equal(NodeExitCodes.Usage, await commands.RunAsync(["runtime", "provision", "ai-session.v1", "--port", "18820",
+            "--api-port", "18821", "--providers", "codex,"], CancellationToken.None));
+
+        Assert.Equal(NodeExitCodes.Ok, await commands.RunAsync(["runtime", "provision", "ai-session.v1", "--port", "18820",
+            "--api-port", "18821", "--repositories", checkouts, "--providers", "claude-code,codex"], CancellationToken.None));
+        var config = JsonSerializer.Deserialize<RedCompute.Core.Configuration.RedComputeConfig>(
+            File.ReadAllText(Path.Combine(_home.Paths.Data, "session-workers", "sessions", "config.json")))!;
+        Assert.Equal(["claude-code", "codex"], config.RemoteSessionRuntime!.ManagedProviderInstances);
+        var sessions = config.Capabilities["ai-session"];
+        Assert.Equal("claude-code", sessions.ActiveProvider);
+        Assert.Equal("ClaudeCode", sessions.Providers["claude-code"].Type);
+        Assert.Equal("Codex", sessions.Providers["codex"].Type);
+
+        // The same settings again are a no-op; another provider set never rewrites the installed worker.
+        Assert.Equal(NodeExitCodes.Ok, await commands.RunAsync(["runtime", "provision", "ai-session.v1", "--port", "18820",
+            "--api-port", "18821", "--repositories", checkouts, "--providers", "claude-code,codex"], CancellationToken.None));
+        Assert.NotEqual(NodeExitCodes.Ok, await commands.RunAsync(["runtime", "provision", "ai-session.v1", "--port", "18820",
+            "--api-port", "18821", "--repositories", checkouts], CancellationToken.None));
+        Assert.Equal(["claude-code", "codex"], JsonSerializer.Deserialize<RedCompute.Core.Configuration.RedComputeConfig>(
+            File.ReadAllText(Path.Combine(_home.Paths.Data, "session-workers", "sessions", "config.json")))!.RemoteSessionRuntime!.ManagedProviderInstances);
+    }
+
     // ================================================================= describe and prepare-receiver
 
     [Fact]

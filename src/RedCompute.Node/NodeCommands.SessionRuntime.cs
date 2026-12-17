@@ -11,14 +11,29 @@ namespace RedCompute.Node;
 
 public sealed partial class NodeCommands
 {
-    /// <summary>Creates an owner-run Codex worker configuration in Leaf Node's own data directory.</summary>
+    /// <summary>The session providers a provisioned worker can run, by instance id, and their provider types.</summary>
+    internal static readonly IReadOnlyDictionary<string, string> SessionWorkerProviders = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["codex"] = "Codex",
+        ["claude-code"] = "ClaudeCode",
+    };
+
+    /// <summary>
+    /// Creates an owner-run session worker configuration in Leaf Node's own data directory: Codex by default, or the
+    /// providers <c>--providers</c> names (<c>codex</c>, <c>claude-code</c>; the first is the default). A former node zero
+    /// that keeps running its Claude Code and Codex sessions in its checkouts after a transfer needs both.
+    /// </summary>
     private async Task<int> ProvisionSessionRuntimeAsync(string? kind, Dictionary<string, string?> options,
         RuntimeRegistry registry, CancellationToken ct)
     {
         if (kind != SessionRuntimeProtocol.Kind
-            || options.Keys.Any(key => key is not ("port" or "api-port" or "id" or "repositories")))
-            throw new NodeCommandException("usage", "Use leaf-node runtime provision ai-session.v1 --port <port> --api-port <port> [--repositories <folder>] [--id <id>].",
+            || options.Keys.Any(key => key is not ("port" or "api-port" or "id" or "repositories" or "providers")))
+            throw new NodeCommandException("usage", "Use leaf-node runtime provision ai-session.v1 --port <port> --api-port <port> [--repositories <folder>] [--id <id>] [--providers codex,claude-code].",
                 NodeExitCodes.Usage);
+        var providers = (options.GetValueOrDefault("providers") ?? "codex").Split(',', StringSplitOptions.TrimEntries);
+        if (options.ContainsKey("providers") && options["providers"] is null
+            || providers.Length == 0 || providers.Any(name => !SessionWorkerProviders.ContainsKey(name)) || providers.Distinct().Count() != providers.Length)
+            throw new NodeCommandException("usage", "--providers takes codex, claude-code or both, separated by a comma.", NodeExitCodes.Usage);
         if (!int.TryParse(options.GetValueOrDefault("port"), out var runtimePort)
             || !int.TryParse(options.GetValueOrDefault("api-port"), out var apiPort)
             || runtimePort is < 1024 or > 65535 || apiPort is < 1024 or > 65535 || runtimePort == apiPort)
@@ -56,15 +71,15 @@ public sealed partial class NodeCommands
                 PairingStatePath = env.Paths.StateFile,
                 NodeStorageAnchor = env.Paths.StorageAnchor,
                 WorkspaceControlPipe = OperatingSystem.IsWindows() ? ControlChannel.PipeName(env.Paths) : null,
-                ManagedProviderInstances = ["codex"],
+                ManagedProviderInstances = [.. providers],
                 ManagedRepositoryRoots = repositories is null ? [] : [Path.GetFullPath(repositories)],
             },
             Capabilities = new()
             {
                 ["ai-session"] = new CapabilityConfig
                 {
-                    ActiveProvider = "codex",
-                    Providers = new() { ["codex"] = new ProviderConfig { Type = "Codex" } },
+                    ActiveProvider = providers[0],
+                    Providers = providers.ToDictionary(name => name, name => new ProviderConfig { Type = SessionWorkerProviders[name] }),
                 },
             },
         };
@@ -105,8 +120,8 @@ public sealed partial class NodeCommands
                 NodeExitCodes.Configuration, error);
         }
 
-        env.Audit.Record("local", "runtime-provision", runtimeId, "codex");
-        output.WriteLine($"Session runtime '{runtimeId}' configured for Codex on port {runtimePort}.");
+        env.Audit.Record("local", "runtime-provision", runtimeId, string.Join(",", providers));
+        output.WriteLine($"Session runtime '{runtimeId}' configured for {string.Join(" and ", providers)} on port {runtimePort}.");
         output.WriteLine($"Run the installed RedCompute worker on this node with {ComputeStorage.DataRootVariable}={root}.");
         await NotifyAgentAsync(ct);
         return NodeExitCodes.Ok;
