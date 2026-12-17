@@ -122,10 +122,12 @@ internal sealed class LinkPair : IAsyncDisposable
         Func<ILinkTransport, CancellationToken, Task<ILinkTransport>>? clientSecure = null,
         Func<ILinkTransport, string, CancellationToken, Task<ILinkTransport>>? serverSecure = null,
         TimeSpan? needsUpdateRetry = null, IReadOnlyList<string>? serverFeatures = null,
-        Func<IReadOnlyList<string>>? currentServerFeatures = null)
+        Func<IReadOnlyList<string>>? currentServerFeatures = null,
+        Func<string, IReadOnlyList<string>>? currentServerFeaturesFor = null)
     {
         _serverSecure = serverSecure;
         _currentServerFeatures = currentServerFeatures;
+        _currentServerFeaturesFor = currentServerFeaturesFor;
         _serverFeatures = serverFeatures ?? [LinkFeatures.DescribeV1, LinkFeatures.DiagEcho];
         Options = options ?? FastOptions;
         NodeHandler = nodeHandler ?? new TestLinkHandler();
@@ -149,6 +151,7 @@ internal sealed class LinkPair : IAsyncDisposable
     private readonly AgentPolicy? _policy;
     private readonly IReadOnlyList<string> _serverFeatures;
     private readonly Func<IReadOnlyList<string>>? _currentServerFeatures;
+    private readonly Func<string, IReadOnlyList<string>>? _currentServerFeaturesFor;
     private readonly Func<ILinkTransport, string, CancellationToken, Task<ILinkTransport>>? _serverSecure;
     private int _epoch;
 
@@ -158,6 +161,7 @@ internal sealed class LinkPair : IAsyncDisposable
         HandlerFactory = _ => ServerHandler,
         Features = _serverFeatures,
         CurrentFeatures = _currentServerFeatures,
+        CurrentFeaturesFor = _currentServerFeaturesFor,
         AgentPolicy = _policy,
         Link = Options,
         Secure = _serverSecure,

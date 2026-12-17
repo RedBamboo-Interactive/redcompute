@@ -87,6 +87,16 @@ public static class LinkFeatures
     /// </summary>
     public const string AssetStoreLargeV1 = "asset.store.large.v1";
 
+    /// <summary>
+    /// Transfer ownership, slice 1a (<see cref="Transfer.LeafTransferProtocol"/>): the server describes the machine, has
+    /// the node install a dormant receiver RedLeaf from the official signed Linux installer, and reaches that receiver's
+    /// Leaf Move setup routes through a <c>transfer.http</c> forward. A node lists it only while its owner allowed it
+    /// locally (<c>leaf-node install --allow-leaf-transfer</c>) and only on a pinned, end-to-end encrypted link; the server
+    /// lists it only to a node the kernel armed for a transfer (a renewable lease), so every other link negotiates nothing
+    /// more.
+    /// </summary>
+    public const string LeafTransferV1 = "leaf.transfer.v1";
+
     /// <summary>Whether a link with <paramref name="has"/> may carry a write or range of <paramref name="size"/> bytes.</summary>
     public static bool AllowsAssetSize(Func<string, bool> has, long size) =>
         size <= Assets.AssetGrant.MaxWholeReadBytes || (has(AssetStoreV1) && has(AssetStoreRangeV1) && has(AssetStoreLargeV1));

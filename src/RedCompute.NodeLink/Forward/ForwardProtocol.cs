@@ -50,6 +50,21 @@ public static class ForwardErrorCodes
     public const string RuntimeBusy = "runtime_busy";
 }
 
+/// <summary>
+/// Which channel classes and features carry a forward. <see cref="Port"/> is the runtime forward (Phase 4 design 2.2);
+/// <see cref="LeafTransfer"/> is the same protocol on <c>transfer.http</c> under <see cref="LinkFeatures.LeafTransferV1"/>,
+/// HTTP only, so a link that negotiated one never opens the other.
+/// </summary>
+public sealed record ForwardChannel(string HttpClass, string HttpFeature, string? WsClass, string? WsFeature)
+{
+    public static ForwardChannel Port { get; } = new(ChannelClasses.Port.Name, LinkFeatures.ForwardHttpV1,
+        ChannelClasses.PortWs.Name, LinkFeatures.ForwardWsV1);
+
+    public static ForwardChannel LeafTransfer { get; } = new(ChannelClasses.TransferHttp.Name, LinkFeatures.LeafTransferV1, null, null);
+
+    public bool Carries(string @class) => @class == HttpClass || (WsClass is not null && @class == WsClass);
+}
+
 /// <summary>The forward's caps (design 2.3). Both sides use the same defaults.</summary>
 public sealed record ForwardLimits
 {

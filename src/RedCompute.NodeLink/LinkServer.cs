@@ -17,6 +17,13 @@ public sealed class LinkServerOptions
     /// sessions negotiated after it (<see cref="LinkServer.RenegotiateAsync"/> ends the others).
     /// </summary>
     public Func<IReadOnlyList<string>>? CurrentFeatures { get; init; }
+
+    /// <summary>
+    /// The features offered to one node's new session, read at its hello with the node id the ingress bound; it takes
+    /// precedence over <see cref="CurrentFeatures"/>. A per-node change takes effect once
+    /// <see cref="LinkServer.RenegotiateAsync"/> ends that node's session.
+    /// </summary>
+    public Func<string, IReadOnlyList<string>>? CurrentFeaturesFor { get; init; }
     public AgentPolicy? AgentPolicy { get; init; }
     public ProtocolRange Protocol { get; init; } = LinkProtocol.Supported;
     public LinkOptions Link { get; init; } = LinkOptions.Default;
@@ -168,7 +175,8 @@ public sealed class LinkServer : IAsyncDisposable
             if (!resumed)
             {
                 replaced = existing;
-                var features = LinkProtocol.IntersectFeatures(hello.Features, _options.CurrentFeatures?.Invoke() ?? _options.Features);
+                var features = LinkProtocol.IntersectFeatures(hello.Features,
+                    _options.CurrentFeaturesFor?.Invoke(boundNodeId) ?? _options.CurrentFeatures?.Invoke() ?? _options.Features);
                 entry.Session = new LinkSession(LinkRole.Server, Guid.NewGuid().ToString("N"), _options.HandlerFactory(boundNodeId),
                     _options.Link, features, _options.ServerEpoch);
             }

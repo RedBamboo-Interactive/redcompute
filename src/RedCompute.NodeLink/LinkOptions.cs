@@ -85,6 +85,12 @@ public static class ChannelClasses
 
     /// <summary>One forwarded WebSocket (<see cref="LinkFeatures.ForwardWsV1"/>): a link message per WS message.</summary>
     public static ChannelClass PortWs { get; } = new("port.ws", 2, 256 * KiB, false, true, 16 * MiB) { AutoTune = true };
+    /// <summary>
+    /// One forwarded HTTP exchange with the node's receiver RedLeaf (<see cref="LinkFeatures.LeafTransferV1"/>): the
+    /// <c>port</c> protocol on its own class, so a runtime forward and a transfer forward never share a gate.
+    /// </summary>
+    public static ChannelClass TransferHttp { get; } = new("transfer.http", 2, 256 * KiB, false, false, 0) { AutoTune = true };
+
     public static ChannelClass File { get; } = new("file", 2, 256 * KiB, false, true, 4 * MiB);
     public static ChannelClass Blob { get; } = new("blob", 3, 4 * MiB, false, false, 0);
     public static ChannelClass AssetSnapshot { get; } = new(AssetSnapshotLink.Channel, 3, MiB, false, true, AssetSnapshotLink.MaxMessageBytes);
@@ -93,7 +99,7 @@ public static class ChannelClasses
     public static ChannelClass TestStream { get; } = new("test.stream", 3, 256 * KiB, true, true, 1 * MiB);
 
     public static IReadOnlyDictionary<string, ChannelClass> All { get; } =
-        new[] { Control, DiagEcho, Stdio, Port, PortWs, File, Blob, AssetSnapshot, TestStream }.ToDictionary(c => c.Name, StringComparer.Ordinal);
+        new[] { Control, DiagEcho, Stdio, Port, PortWs, TransferHttp, File, Blob, AssetSnapshot, TestStream }.ToDictionary(c => c.Name, StringComparer.Ordinal);
 
     public static ChannelClass? Find(string? name) => name is not null && All.TryGetValue(name, out var found) ? found : null;
 }

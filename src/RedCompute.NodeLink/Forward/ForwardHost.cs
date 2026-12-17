@@ -81,14 +81,19 @@ public sealed class ForwardHost
     private readonly ConcurrentDictionary<Exchange, LinkChannelHandle> _live = new();
     private int _open;
 
-    public ForwardHost(IForwardTarget target, ForwardLimits? limits = null, Action<ForwardAudit>? audit = null)
+    public ForwardHost(IForwardTarget target, ForwardLimits? limits = null, Action<ForwardAudit>? audit = null,
+        ForwardChannel? channel = null)
     {
         _target = target;
+        Channel = channel ?? ForwardChannel.Port;
         _audit = audit;
         Limits = limits ?? ForwardLimits.Default;
     }
 
     public ForwardLimits Limits { get; }
+
+    /// <summary>The classes and features this host accepts (<see cref="ForwardChannel.Port"/> unless given).</summary>
+    public ForwardChannel Channel { get; }
 
     /// <summary>Exchanges open now.</summary>
     public int OpenExchanges => Volatile.Read(ref _open);
@@ -114,10 +119,10 @@ public sealed class ForwardHost
     /// </summary>
     public ChannelAcceptance Accept(LinkSession session, ChannelOpenInfo info)
     {
-        var http = info.Class == ChannelClasses.Port.Name;
-        if (!http && info.Class != ChannelClasses.PortWs.Name)
+        var http = info.Class == Channel.HttpClass;
+        if (!http && (Channel.WsClass is null || info.Class != Channel.WsClass))
             throw new LinkChannelResetException(LinkErrorCodes.ClassNotSupported, $"Channel class '{info.Class}' is not a forward.");
-        var feature = http ? LinkFeatures.ForwardHttpV1 : LinkFeatures.ForwardWsV1;
+        var feature = http ? Channel.HttpFeature : Channel.WsFeature!;
         if (!session.HasFeature(feature))
             throw new LinkChannelResetException(LinkErrorCodes.ClassNotSupported, $"This link did not negotiate {feature}.");
         var mode = http ? ForwardModes.Http : ForwardModes.Ws;

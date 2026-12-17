@@ -21,14 +21,18 @@ public sealed class ForwardClient
     private readonly SemaphoreSlim _link;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _runtimes = new(StringComparer.Ordinal);
 
-    public ForwardClient(Func<LinkSession?> session, ForwardLimits? limits = null)
+    public ForwardClient(Func<LinkSession?> session, ForwardLimits? limits = null, ForwardChannel? channel = null)
     {
         _session = session;
+        Channel = channel ?? ForwardChannel.Port;
         Limits = limits ?? ForwardLimits.Default;
         _link = new SemaphoreSlim(Limits.ChannelsPerLink, Limits.ChannelsPerLink);
     }
 
     public ForwardLimits Limits { get; }
+
+    /// <summary>The classes and features this client opens (<see cref="ForwardChannel.Port"/> unless given).</summary>
+    public ForwardChannel Channel { get; }
 
     /// <summary>Exchanges open now (tests).</summary>
     public int OpenExchanges => Limits.ChannelsPerLink - _link.CurrentCount;
@@ -75,8 +79,8 @@ public sealed class ForwardClient
         LinkChannelHandle handle;
         try
         {
-            handle = await OpenAsync(new ChannelOpenRequest(ChannelClasses.Port.Name, Meta: open.ToMeta()), reader,
-                LinkFeatures.ForwardHttpV1, ct);
+            handle = await OpenAsync(new ChannelOpenRequest(Channel.HttpClass, Meta: open.ToMeta()), reader,
+                Channel.HttpFeature, ct);
         }
         catch
         {
@@ -126,13 +130,14 @@ public sealed class ForwardClient
         {
             throw new ForwardException(ForwardErrorCodes.BadForward, error.Message, error);
         }
+        if (Channel is not { WsClass: { } wsClass, WsFeature: { } wsFeature })
+            throw new ForwardException(ForwardErrorCodes.Unsupported, "This forward carries HTTP exchanges only.");
         var lease = await AcquireAsync(runtime, ct);
         var socket = new ForwardWebSocket(Limits.MaxWsMessageBytes);
         LinkChannelHandle handle;
         try
         {
-            handle = await OpenAsync(new ChannelOpenRequest(ChannelClasses.PortWs.Name, Meta: open.ToMeta()), socket,
-                LinkFeatures.ForwardWsV1, ct);
+            handle = await OpenAsync(new ChannelOpenRequest(wsClass, Meta: open.ToMeta()), socket, wsFeature, ct);
         }
         catch
         {
