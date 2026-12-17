@@ -36,14 +36,16 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
 
         Runtimes the server may start, stop and reach (only you add them, on this machine):
           leaf-node runtime add comfyui --path <ComfyUI folder> [--venv <venv>] [--wsl <distro>] [--port 8188]
-                [--gpu cuda:0|cpu] [--models-dir <folder>] [--extra-args="<args>"] [--id <id>] [--label <label>]
-                --accept-graphs-run-installed-nodes
+                [--gpu cuda:0|cpu] [--models-dir <folder>] [--output-dir <folder>] [--input-dir <folder>]
+                [--temp-dir <folder>] [--user-dir <folder>] [--database-url sqlite:///…] [--extra-args="<args>"]
+                [--id <id>] [--label <label>] [--keep-running] --accept-graphs-run-installed-nodes
           leaf-node runtime add comfyui --attach http://127.0.0.1:8188 [--id <id>] [--label <label>] [--gpu …]
                 --accept-graphs-run-installed-nodes
           leaf-node runtime add ai-session.v1 --attach http://127.0.0.1:<port> [--id <id>] [--label <label>]
           leaf-node runtime provision ai-session.v1 --port <port> --api-port <port> [--repositories <folder>] [--id <id>] [--providers codex,claude-code]
           leaf-node runtime add <tts-local|stt-local> --path <folder with server.py> --port <port> [--venv <venv>]
                 [--wsl <distro>] [--model <model>] [--revision <revision>] [--gpu cuda:0] [--keep-running]
+                [--voices-dir <folder>]   (tts-local: your custom voices; also with --attach, with --model)
           leaf-node runtime add kev-local-quality --launch-command "<command>" --port <port> [--wsl <distro>]
                 [--merge-lora] [--dtype bfloat16] [--gpu cuda:0] [--keep-running]
           leaf-node runtime add <tts-local|stt-local|kev-local-quality> --attach http://127.0.0.1:<port>
@@ -603,7 +605,13 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
             WslDistro = attach ? null : wsl,
             ServerArgs = attach ? null : Option("extra-args", "server-args"),
             ModelsDirectory = attach ? null : Option("models-dir"),
-            Model = attach ? null : Option("model"),
+            OutputDirectory = attach ? null : Option("output-dir"),
+            InputDirectory = attach ? null : Option("input-dir"),
+            TempDirectory = attach ? null : Option("temp-dir"),
+            UserDirectory = attach ? null : Option("user-dir"),
+            DatabaseUrl = attach ? null : Option("database-url"),
+            VoicesDirectory = kind == RuntimeKinds.TtsLocal ? Option("voices-dir") : null,
+            Model = attach && kind != RuntimeKinds.TtsLocal ? null : Option("model"),
             ModelRevision = attach ? null : Option("revision"),
             LaunchCommand = attach ? null : Option("launch-command"),
             MergeLora = !attach && options.ContainsKey("merge-lora"),

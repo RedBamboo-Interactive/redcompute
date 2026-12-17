@@ -89,6 +89,43 @@ public sealed class NodeZeroRuntimePlanTests
     }
 
     [Fact]
+    public void ComfyUI_keeps_its_folders_and_database_and_TTS_its_voices()
+    {
+        var config = Config();
+        config.Capabilities["image-gen"] = new CapabilityConfig
+        {
+            ActiveProvider = "comfyui",
+            Providers = new()
+            {
+                ["comfyui"] = new ProviderConfig
+                {
+                    Type = "ComfyUI", ServerPath = "T:/ComfyUI", WslDistro = "Ubuntu", BackendPort = 8188,
+                    Extra = new()
+                    {
+                        ["OutputDirectory"] = Json("\"T:/Comfy/output\""), ["UserDirectory"] = Json("\"T:/Comfy/user\""),
+                        ["ServerArgs"] = Json("\"--lowvram\""),
+                    },
+                },
+            },
+        };
+        // music-gen on the same ComfyUI: one runtime.
+        config.Capabilities["music-gen"] = new CapabilityConfig
+        {
+            ActiveProvider = "comfyui",
+            Providers = new() { ["comfyui"] = new ProviderConfig { Type = "ComfyUI", ServerPath = "T:/ComfyUI", BackendPort = 8188 } },
+        };
+        config.Capabilities["tts"].Providers["local-wsl"].VoicesBasePath = "T:/Voices";
+        var runtimes = NodeZeroRuntimePlan.Build(config)
+            .Select(node => node.Deserialize<RuntimeRegistration>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!).ToList();
+        Assert.All(runtimes, runtime => Assert.Null(runtime.Validate()));
+        var comfy = Assert.Single(runtimes, r => r.Kind == "comfyui");
+        Assert.Equal((HostRuntimeManagement.Spawn, true, 8188, "T:/ComfyUI"), (comfy.Managed, comfy.KeepRunning, comfy.Port, comfy.ServerPath));
+        Assert.Equal(("T:/Comfy/output", "T:/Comfy/user", "--lowvram"), (comfy.OutputDirectory, comfy.UserDirectory, comfy.ServerArgs));
+        Assert.Null(comfy.InputDirectory); // unset on node zero: ComfyUI's own, as before
+        Assert.Equal("T:/Voices", runtimes.Single(r => r.Kind == "tts-local").VoicesDirectory);
+    }
+
+    [Fact]
     public void A_backend_on_another_machine_or_without_a_port_is_not_carried()
     {
         var config = Config();

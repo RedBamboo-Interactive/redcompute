@@ -22,6 +22,13 @@ public enum ResponseRule
     /// recorded (<see cref="ServerOutputs"/>), the only files <c>/view</c> then serves.
     /// </summary>
     HistoryOutputs,
+
+    /// <summary>
+    /// tts-local <c>GET /leaf-node/voices</c> (slice 1b): answered by the node itself, <c>{"custom": [names]}</c>, the
+    /// custom voices in the owner's voices folder (<see cref="RuntimeRegistration.VoicesDirectory"/>). The runtime is not
+    /// called and no path leaves the node.
+    /// </summary>
+    NodeVoices,
 }
 
 /// <summary>The node's rewrites of a runtime's answer (<see cref="ResponseRule"/>).</summary>

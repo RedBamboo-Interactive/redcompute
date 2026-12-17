@@ -411,7 +411,12 @@ public static class RemoteProviderConfig
     {
         var extra = new Dictionary<string, object?>(StringComparer.Ordinal);
         var isKev = type == "KevLocalQuality";
-        if (type == "TtsLocal") extra["AttachedNodeRuntime"] = true;
+        if (type == "TtsLocal")
+        {
+            extra["AttachedNodeRuntime"] = true;
+            // Voices by name through the node (slice 1b): the node lists its owner's custom voices and loads one.
+            extra["NodeVoices"] = true;
+        }
         if (nodeZero?.Extra is { } source)
             foreach (var (key, value) in source)
                 if ((key.StartsWith('_') && key.Length > 1) || (isKev && key == "BaseModelRevision")) extra[key] = value;

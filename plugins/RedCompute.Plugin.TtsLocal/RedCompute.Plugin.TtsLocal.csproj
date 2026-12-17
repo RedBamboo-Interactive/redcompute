@@ -9,4 +9,7 @@
     <ProjectReference Include="..\..\src\RedCompute.PluginSdk\RedCompute.PluginSdk.csproj" />
     <ProjectReference Include="..\RedCompute.Plugin.LocalWsl\RedCompute.Plugin.LocalWsl.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="RedCompute.App.Tests" />
+  </ItemGroup>
 </Project>

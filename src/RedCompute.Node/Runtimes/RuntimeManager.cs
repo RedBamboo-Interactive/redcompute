@@ -39,6 +39,9 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
     public static readonly TimeSpan MaxGrace = TimeSpan.FromSeconds(60);
 
     private readonly NodeEnvironment _env;
+
+    /// <summary>The node's execution host, for what reads the owner's files beside a runtime (its voices).</summary>
+    internal IExecutionHost Host => _env.Host;
     private readonly RuntimeRegistry _registry;
     private readonly Func<RuntimeRegistration, HostSpawnSpec> _spec;
     private readonly Func<RuntimeRegistration, CancellationToken, Task<bool>> _probe;
@@ -116,6 +119,11 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
             VenvPath = runtime.VenvPath,
             ServerArgs = runtime.ServerArgs ?? "",
             ModelsDirectory = runtime.ModelsDirectory ?? "",
+            OutputDirectory = runtime.OutputDirectory ?? "",
+            InputDirectory = runtime.InputDirectory ?? "",
+            TempDirectory = runtime.TempDirectory ?? "",
+            UserDirectory = runtime.UserDirectory ?? "",
+            DatabaseUrl = runtime.DatabaseUrl ?? "",
         }, _env.Host),
         RuntimeKinds.TtsLocal or RuntimeKinds.SttLocal => RuntimeRecipes.LocalWsl(new LocalWslRecipe
         {

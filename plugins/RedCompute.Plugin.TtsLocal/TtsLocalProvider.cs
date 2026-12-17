@@ -36,7 +36,19 @@ public class TtsLocalProvider : IPluginProvider, ICustomEndpointProvider, IServi
         Host = host ?? LocalExecutionHost.Shared;
         _inner = new LocalWslProvider(config, capabilitySlug, log, Host);
         _voicesBasePath = config.VoicesBasePath ?? "";
+        _nodeVoices = config.Extra?.GetValueOrDefault("NodeVoices") is true;
     }
+
+    /// <summary>
+    /// A node's runtime (transfer ownership, slice 1b): its custom voices stay in its owner's folder on that machine. The
+    /// node lists them (<c>GET /leaf-node/voices</c>) and loads one by name (<c>POST /leaf-node/voice</c>); this server
+    /// never sees or names a path.
+    /// </summary>
+    private readonly bool _nodeVoices;
+    private IReadOnlyList<string> _nodeCustomVoices = [];
+    private DateTimeOffset _nodeVoicesReadAt = DateTimeOffset.MinValue;
+    private int _nodeVoicesReading;
+    private static readonly TimeSpan NodeVoicesFresh = TimeSpan.FromSeconds(30);
 
     /// <summary>The host the backend and its voice files are on.</summary>
     private IExecutionHost Host { get; }
@@ -198,6 +210,12 @@ public class TtsLocalProvider : IPluginProvider, ICustomEndpointProvider, IServi
     private List<string> GetVoiceNames()
     {
         var voices = new List<string> { "Serena", "Aiden", "Ryan", "Vivian" };
+        if (_nodeVoices)
+        {
+            if (DateTimeOffset.UtcNow - _nodeVoicesReadAt > NodeVoicesFresh) _ = ReadNodeVoicesAsync(CancellationToken.None);
+            voices.AddRange(_nodeCustomVoices.Where(name => !voices.Contains(name, StringComparer.OrdinalIgnoreCase)));
+            return voices;
+        }
         if (!string.IsNullOrEmpty(_voicesBasePath) && Host.Files.DirectoryExists(Host.Path(_voicesBasePath)))
         {
             foreach (var dir in Host.Files.EnumerateDirectories(Host.Path(_voicesBasePath), "*", SearchOption.TopDirectoryOnly))
@@ -208,6 +226,41 @@ public class TtsLocalProvider : IPluginProvider, ICustomEndpointProvider, IServi
             }
         }
         return voices;
+    }
+
+    /// <summary>The node's custom voices, kept for the parameter list (read at most every 30 s, one read at a time).</summary>
+    internal async Task<IReadOnlyList<string>> ReadNodeVoicesAsync(CancellationToken ct)
+    {
+        if (Interlocked.Exchange(ref _nodeVoicesReading, 1) == 1) return _nodeCustomVoices;
+        try
+        {
+            if (GetProxyTargetUrl() is not { } baseUrl) return _nodeCustomVoices;
+            using var http = _inner.CreateServiceClient(TimeSpan.FromSeconds(10));
+            http.BaseAddress = new Uri(baseUrl);
+            using var response = await http.GetAsync("/leaf-node/voices", ct);
+            if (!response.IsSuccessStatusCode) return _nodeCustomVoices;
+            var answer = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken: ct);
+            if (answer.TryGetProperty("custom", out var custom) && custom.ValueKind == JsonValueKind.Array)
+            {
+                _nodeCustomVoices = custom.EnumerateArray()
+                    .Where(name => name.ValueKind == JsonValueKind.String)
+                    .Select(name => name.GetString()!)
+                    .Where(name => name.Length is > 0 and <= 64)
+                    .Take(256)
+                    .ToList();
+                _nodeVoicesReadAt = DateTimeOffset.UtcNow;
+            }
+        }
+        catch (Exception error) when (error is HttpRequestException or TaskCanceledException or JsonException
+                                          or InvalidOperationException or NotSupportedException)
+        {
+            // An older node, or one that is not reachable now: the built-in voices only.
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _nodeVoicesReading, 0);
+        }
+        return _nodeCustomVoices;
     }
 
     public Dictionary<string, object?> TransformParameters(Dictionary<string, object?> parameters)
@@ -226,8 +279,8 @@ public class TtsLocalProvider : IPluginProvider, ICustomEndpointProvider, IServi
         var speaker = body.GetValueOrDefault("speaker")?.ToString();
         if (string.IsNullOrEmpty(speaker)) return null;
 
-        // An attached node's owner starts its service with the checkpoint already loaded.
-        if (_config.Extra?.GetValueOrDefault("AttachedNodeRuntime") is true) return null;
+        // An attached node's owner starts its service with the checkpoint already loaded, unless the node chooses voices.
+        if (_config.Extra?.GetValueOrDefault("AttachedNodeRuntime") is true && !_nodeVoices) return null;
 
         using var http = _inner.CreateServiceClient(TimeSpan.FromSeconds(10));
         http.BaseAddress = new Uri(proxyUrl);
@@ -248,6 +301,27 @@ public class TtsLocalProvider : IPluginProvider, ICustomEndpointProvider, IServi
         catch
         {
             return null;
+        }
+
+        if (_nodeVoices)
+        {
+            // The node resolves the voice to its own checkpoint (its owner's voices folder, or its model).
+            try
+            {
+                using var choose = _inner.CreateServiceClient(TimeSpan.FromSeconds(120));
+                choose.BaseAddress = new Uri(proxyUrl);
+                using var chosen = await choose.PostAsJsonAsync("/leaf-node/voice", new { voice = speaker }, ct);
+                if (chosen.IsSuccessStatusCode)
+                {
+                    _log($"[tts] Model switched to '{speaker}' on the node");
+                    return null;
+                }
+                return $"Failed to load voice '{speaker}' on the node ({(int)chosen.StatusCode}).";
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !ct.IsCancellationRequested)
+            {
+                return $"Model reload on the node failed: {ex.Message}";
+            }
         }
 
         string checkpointPath;

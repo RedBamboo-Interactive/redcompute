@@ -490,9 +490,9 @@ Inventory, per kind:
 
 | Kind | Works through RemoteRuntimes | Owner's step | Gaps |
 |---|---|---|---|
-| `comfyui` | yes: spawned by leaf-node, image and video generation placed on the node | `runtime add comfyui --path … --port 8188 --gpu cuda:0 --accept-graphs-run-installed-nodes` | leaf-node's recipe uses ComfyUI's default output, input, temp and user folders and its default database, not those RedCompute's provider configured; earlier outputs stay where they were. |
+| `comfyui` | yes: carried from node zero (10.1) with its folders and database (10.2), kept up; image and video generation placed on the node | none when carried; else `runtime add comfyui --path … --port 8188 [--output-dir …] [--user-dir …] --keep-running --accept-graphs-run-installed-nodes` | none known |
 | `ai-session.v1` | yes for new sessions: `/ai-session/sessions` with a remote `placement.nodeId` starts on a managed session worker (`/ai-session/execute` stays 422) | `runtime provision ai-session.v1 --port … --api-port … --repositories <checkouts folder> --providers claude-code,codex`, then run the worker it prints (attach-only: nothing starts it) | 1b added `--providers` (it was Codex only). One `--repositories` root. The worker has its own data root: the old `claude.db`/`codex.db` sessions are not its sessions, so they are readable on the new server but not resumable there (open; RedLeaf workstream 5 shows them as such). `leaf-node uninstall` deletes the worker's databases. |
-| `tts-local`, `stt-local`, `kev-local-quality` | yes: carried from node zero (10.1), started and kept up by leaf-node with node zero's launch; attached when node zero only reached them | none when carried; else `runtime add <kind> --path … --port … --keep-running` (Kev: `--launch-command`) or `--attach` | Kev needs the model revision from the new server's own config. TTS custom voices are not carried. |
+| `tts-local`, `stt-local`, `kev-local-quality` | yes: carried from node zero (10.1), started and kept up by leaf-node with node zero's launch; attached when node zero only reached them; TTS custom voices served from their folder (10.2) | none when carried; else `runtime add <kind> --path … --port … --keep-running` (Kev: `--launch-command`; TTS: `--voices-dir`) or `--attach` | Kev needs the model revision from the new server's own config. |
 
 Not done (owner decisions, later slices): resuming old sessions on the node. The diarization backend STT calls on
 127.0.0.1:8768 is not a node runtime kind: a diarizing STT on the node needs it started by hand.
@@ -530,4 +530,29 @@ keeps it with the runtime's state (so a restarted agent still knows it) and stop
 after a wrapper died, before anything starts again; ending `wsl.exe` alone leaves the Linux side running. Kev's output is
 drained, never written to its log. The node reaches a WSL backend on 127.0.0.1 (WSL's localhost forwarding), where node
 zero's provider used the distribution's address.
+
+### 10.2 What stays on the old PC, served from where it was
+
+Nothing is copied or duplicated: the node runs the old zero's backends on the same folders.
+
+* **ComfyUI.** The carried registration has node zero's `OutputDirectory`, `InputDirectory`, `TempDirectory`,
+  `UserDirectory` and `DatabaseUrl` (config extras), and the node launches ComfyUI with the same `--output-directory`,
+  `--input-directory`, `--temp-directory`, `--user-directory` and `--database-url` (derived from the user folder when unset,
+  as on node zero) through the shared recipe. Unset on node zero means ComfyUI's own folders inside its server folder,
+  the same on the node. Earlier outputs, uploads, workflows and job history stay where they were. The owner sets them by
+  hand with `runtime add comfyui … --output-dir --input-dir --temp-dir --user-dir --database-url`.
+* **TTS custom voices.** They stay in node zero's `VoicesBasePath`, carried as the runtime's `voicesDirectory` with its
+  `model` (`runtime add tts-local … --voices-dir <folder> --model <model>`, also with `--attach`). Two routes join the
+  tts-local allowlist, and `GET /model/info` (the loaded speakers):
+  * `GET /leaf-node/voices`, answered by the node: `{"custom": [names]}`, each folder of the voices folder holding
+    `model/checkpoint/model.safetensors` (node zero's rule).
+  * `POST /leaf-node/voice` with exactly `{"voice": "<name>"}` (1-64 letters, digits, spaces, `_`, `-`, `.`; not starting
+    with a dot): the node sends the runtime `POST /model/reload {"checkpoint_path"}` with the voice's checkpoint folder
+    (as WSL sees it on Windows, as node zero did) or, for any other name (a built-in voice), the runtime's model. Anything
+    else is refused before the runtime is called. `POST /model/reload` itself stays off the list: the server never names a
+    path.
+
+  The new server's provider for a node's TTS (`RemoteProviderConfig`: `NodeVoices`) lists the node's custom voices among
+  its voices (read at most every 30 s) and, before a job, chooses the voice by name when it is not loaded. An older node
+  without these routes answers neither, and the provider keeps the voice the node's service loaded, as before.
 

@@ -80,6 +80,9 @@ public sealed class RuntimeForwardTarget(RuntimeManager runtimes, TimeProvider? 
     public async Task<ForwardUpstreamResponse> ExchangeAsync(ForwardOpen open, ForwardDecision decision, Stream requestBody, CancellationToken ct)
     {
         var (runtime, route, boundary) = (Admitted)decision.State!;
+        if (route.Response == ResponseRule.NodeVoices)
+            return new ForwardUpstreamResponse(200, [new("content-type", "application/json"), new("cache-control", "no-store")],
+                new MemoryStream(TtsVoices.VoicesAnswer(runtimes.Host, runtime)));
         var request = new HttpRequestMessage(new HttpMethod(open.Method!), Uri(runtime, route))
         {
             Version = HttpVersion.Version11,
@@ -98,7 +101,13 @@ public sealed class RuntimeForwardTarget(RuntimeManager runtimes, TimeProvider? 
             return new ForwardUpstreamResponse((int)answer.StatusCode,
                 [new("content-type", "application/json")], new MemoryStream(bytes));
         }
-        if (open.BodyBytes != 0 && route.Body != BodyRule.None)
+        if (route.Body == BodyRule.VoiceSelect)
+        {
+            var chosen = await RuntimeAnswers.ReadCappedAsync(requestBody, route.MaxBody, "voice choice", ct);
+            request.Content = new ByteArrayContent(TtsVoices.ReloadBody(runtimes.Host, runtime, chosen));
+            request.Content.Headers.ContentType = new("application/json");
+        }
+        else if (open.BodyBytes != 0 && route.Body != BodyRule.None)
         {
             Func<string, bool> submitted = id => Submitted.Contains(runtime.Id, id);
             Stream body = route.Body switch
@@ -118,7 +127,7 @@ public sealed class RuntimeForwardTarget(RuntimeManager runtimes, TimeProvider? 
         }
         foreach (var (name, value) in RuntimeRoutes.ForwardedHeaders(open.Headers))
         {
-            if (route.Body == BodyRule.ImageUpload && name.Equals("content-type", StringComparison.OrdinalIgnoreCase)) continue;
+            if (route.Body is BodyRule.ImageUpload or BodyRule.VoiceSelect && name.Equals("content-type", StringComparison.OrdinalIgnoreCase)) continue;
             if (route.Response != ResponseRule.Pass && name.Equals("accept-encoding", StringComparison.OrdinalIgnoreCase)) continue;
             if (!request.Headers.TryAddWithoutValidation(name, value))
                 request.Content?.Headers.TryAddWithoutValidation(name, value);

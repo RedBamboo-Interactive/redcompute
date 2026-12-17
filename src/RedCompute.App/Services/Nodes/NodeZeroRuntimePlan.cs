@@ -20,6 +20,7 @@ public static class NodeZeroRuntimePlan
         ["TtsLocal"] = "tts-local",
         ["SttLocal"] = "stt-local",
         ["KevLocalQuality"] = "kev-local-quality",
+        ["ComfyUI"] = "comfyui",
     };
 
     /// <summary>The registrations, in <c>runtimes.json</c>'s shape (camelCase; <c>managed</c> 0 = spawn, 1 = attach).</summary>
@@ -59,9 +60,30 @@ public static class NodeZeroRuntimePlan
                 }
                 : []);
         }
+        if (kind == "comfyui")
+        {
+            // Its outputs, uploads, workflows and job history stay where node zero kept them: the same folders and database.
+            var server = !string.IsNullOrWhiteSpace(provider.ServerPath);
+            return Registration(kind, provider.BackendPort ?? 8188, server, accelerator, server
+                ? new JsonObject
+                {
+                    ["wslDistro"] = Blank(provider.WslDistro),
+                    ["serverPath"] = provider.ServerPath,
+                    ["venvPath"] = Blank(provider.VenvPath),
+                    ["serverArgs"] = Blank(Extra(provider, "ServerArgs")),
+                    ["modelsDirectory"] = Blank(Extra(provider, "ModelsDirectory")),
+                    ["outputDirectory"] = Blank(Extra(provider, "OutputDirectory")),
+                    ["inputDirectory"] = Blank(Extra(provider, "InputDirectory")),
+                    ["tempDirectory"] = Blank(Extra(provider, "TempDirectory")),
+                    ["userDirectory"] = Blank(Extra(provider, "UserDirectory")),
+                    ["databaseUrl"] = Blank(Extra(provider, "DatabaseUrl")),
+                    ["acceptedGraphsRunInstalledNodes"] = true,
+                }
+                : new JsonObject { ["acceptedGraphsRunInstalledNodes"] = true });
+        }
         if (provider.BackendPort is not { } backendPort) return null;
         var launched = !string.IsNullOrWhiteSpace(provider.ServerPath);
-        return Registration(kind, backendPort, launched, accelerator, launched
+        var settings = launched
             ? new JsonObject
             {
                 ["wslDistro"] = Blank(provider.WslDistro),
@@ -70,7 +92,14 @@ public static class NodeZeroRuntimePlan
                 ["model"] = Blank(provider.Model),
                 ["modelRevision"] = Blank(provider.ModelRevision),
             }
-            : []);
+            : new JsonObject();
+        if (kind == "tts-local")
+        {
+            // The custom voices stay in node zero's folder; the node loads them by name, and its own model for the rest.
+            settings["voicesDirectory"] = Blank(provider.VoicesBasePath);
+            settings["model"] = Blank(provider.Model);
+        }
+        return Registration(kind, backendPort, launched, accelerator, settings);
     }
 
     private static JsonObject Registration(string kind, int port, bool spawn, string accelerator, JsonObject launch)

@@ -37,6 +37,13 @@ public enum BodyRule
     /// (review item 5). The node also refuses it with <c>runtime_busy</c> while the owner's own prompts run or wait.
     /// </summary>
     FreeOnly,
+
+    /// <summary>
+    /// tts-local <c>POST /leaf-node/voice</c> (slice 1b): exactly <c>{"voice": name}</c>. The node sends the runtime's
+    /// <c>/model/reload</c> the checkpoint it resolves itself, the voice's folder under the owner's voices folder or, for
+    /// any other name, the runtime's own model (<see cref="TtsVoices"/>): the server never names a path.
+    /// </summary>
+    VoiceSelect,
 }
 
 /// <summary>
@@ -50,7 +57,7 @@ public sealed record AllowedRoute(string Path, string Query, long MaxBody, BodyR
 {
     /// <summary>Whether the route needs a body (its rule reads one): a body-less request there is refused.</summary>
     public bool NeedsBody => Body is BodyRule.ImageUpload or BodyRule.QueueDeleteOnly or BodyRule.PromptSubmit or BodyRule.InterruptOwnPrompt
-        or BodyRule.FreeOnly || SessionOperation is not null;
+        or BodyRule.FreeOnly or BodyRule.VoiceSelect || SessionOperation is not null;
 }
 
 /// <summary>
@@ -90,6 +97,19 @@ public static class RuntimeRoutes
                 return new AllowedRoute(rebuiltPath, "", SessionRuntimeProtocol.MaxExchangeBodyBytes, BodyRule.Any, SessionOperation: operation);
             refusal = $"{method} {path} is not on the {kind} allowlist.";
             return null;
+        }
+        if (kind == RuntimeKinds.TtsLocal && pairs.Count == 0)
+        {
+            // Choosing a voice, as node zero did before each job (slice 1b): the loaded speakers, the owner's custom
+            // voices (answered by the node) and a voice by name, never a checkpoint path.
+            var voice = (method, rebuiltPath) switch
+            {
+                ("GET", "/model/info") => new AllowedRoute(rebuiltPath, "", 0, BodyRule.None),
+                ("GET", "/leaf-node/voices") => new AllowedRoute(rebuiltPath, "", 0, BodyRule.None, Response: ResponseRule.NodeVoices),
+                ("POST", "/leaf-node/voice") => new AllowedRoute("/model/reload", "", 4 * KiB, BodyRule.VoiceSelect),
+                _ => null,
+            };
+            if (voice is not null) return voice;
         }
         if (kind != RuntimeKinds.ComfyUi)
         {

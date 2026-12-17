@@ -65,6 +65,28 @@ public sealed record RuntimeRegistration
     public string? ServerArgs { get; init; }
     public string? ModelsDirectory { get; init; }
 
+    /// <summary>
+    /// ComfyUI's <c>--output-directory</c>, <c>--input-directory</c>, <c>--temp-directory</c>, <c>--user-directory</c> and
+    /// <c>--database-url</c>, as node zero's provider passed them: a former node zero keeps its outputs, uploads, workflows
+    /// and job history where they were (slice 1b). Empty: ComfyUI's own folders inside the server folder.
+    /// </summary>
+    public string? OutputDirectory { get; init; }
+
+    public string? InputDirectory { get; init; }
+
+    public string? TempDirectory { get; init; }
+
+    public string? UserDirectory { get; init; }
+
+    public string? DatabaseUrl { get; init; }
+
+    /// <summary>
+    /// tts-local: the folder of the owner's custom voices (<c>&lt;voice&gt;/model/checkpoint/model.safetensors</c>), node
+    /// zero's <c>VoicesBasePath</c>. The node lists them and loads one by name (<c>/leaf-node/voice</c>); the server never
+    /// names a path.
+    /// </summary>
+    public string? VoicesDirectory { get; init; }
+
     /// <summary>tts-local, stt-local: <c>server.py --model</c> and <c>--revision</c>, as node zero's provider passed them.</summary>
     public string? Model { get; init; }
 
