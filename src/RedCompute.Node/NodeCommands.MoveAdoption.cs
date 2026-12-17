@@ -215,6 +215,7 @@ public sealed partial class NodeCommands
         var keys = env.KeyStores.ForKeyRef(pending.KeyRef);
         if (state.Pairing?.KeyRef != pending.KeyRef) keys.Delete(pending.KeyRef, origin);
         env.StateStore.Save(state with { PendingAdoption = null });
+        Transfer.CarriedRuntimes.Discard(env);
         env.Audit.Record("local", "adoption-discard", "done", origin);
         return true;
     }
@@ -256,6 +257,9 @@ public sealed partial class NodeCommands
                 ["receiverInstallId"] = pending.ReceiverInstallId,
                 ["custodySealed"] = pending.ChallengeSha256 is not null,
                 ["warmSealed"] = pending.WarmChallengeSha256 is not null,
+                ["carriedRuntimes"] = Transfer.CarriedRuntimes.Load(env) is { } plan && plan.ReceiverOrigin == pending.ReceiverOrigin
+                    ? new JsonArray(plan.Runtimes.Select(r => (JsonNode)JsonValue.Create(r.Id)!).ToArray())
+                    : new JsonArray(),
             }
             : null;
         return answer;
@@ -276,6 +280,8 @@ public sealed partial class NodeCommands
         output.WriteLine($"Server link key {pairing.LinkPin!.Fingerprint}: the link is end-to-end encrypted.");
         if (await ControlClient.SendAsync(env.Paths, new JsonObject { ["verb"] = "reload" }, ct: ct) is null)
             output.WriteLine("Leaf Node is not running yet: it connects when it starts.");
+        else
+            await ControlClient.SendAsync(env.Paths, new JsonObject { ["verb"] = "runtimes" }, ct: ct);
         return NodeExitCodes.Ok;
     }
 
@@ -314,6 +320,7 @@ public sealed partial class NodeCommands
             throw new AdoptionPairingException("adoption_changed", "The pending adoption changed while pairing.", false);
         new AssetStore(env.Paths, env.Time).Enable(pairing.NodeId, null);
         env.StateStore.Save(new NodeState { Pairing = pairing });
+        Transfer.CarriedRuntimes.Register(env, adoption);
         env.Audit.Record("local", "pair", "adopted-by-key-proof", pairing.NodeId);
         env.Log.Info($"Adopted as {pairing.NodeId} by {pairing.ServerOrigin} (key proof; key in {pairing.CredentialStore}).");
         return pairing;

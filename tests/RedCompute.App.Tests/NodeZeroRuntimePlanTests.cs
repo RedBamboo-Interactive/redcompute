@@ -1,0 +1,101 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using RedCompute.App.Services.Nodes;
+using RedCompute.Core.Configuration;
+using RedCompute.Node;
+using RedCompute.Node.Runtimes;
+using RedCompute.PluginSdk.Hosting;
+using Xunit;
+
+namespace RedCompute.App.Tests;
+
+/// <summary>
+/// Transfer ownership, slice 1b: what node zero runs, as the runtime registrations its own leaf-node keeps serving after
+/// the fence. Each capability's active provider: a backend RedCompute launches becomes a runtime the node starts and keeps
+/// up with node zero's launch settings; one it only reaches becomes an attached runtime on the same port. Each entry is a
+/// registration the node accepts as it is.
+/// </summary>
+public sealed class NodeZeroRuntimePlanTests
+{
+    private static JsonElement Json(string text) => JsonDocument.Parse(text).RootElement.Clone();
+
+    private static RedComputeConfig Config() => new()
+    {
+        Capabilities = new()
+        {
+            ["tts"] = new CapabilityConfig
+            {
+                ActiveProvider = "local-wsl",
+                Providers = new()
+                {
+                    ["local-wsl"] = new ProviderConfig
+                    {
+                        Type = "TtsLocal", WslDistro = "Ubuntu-24.04", ServerPath = @"T:\Projects\Qwen3-TTS", VenvPath = "/home/me/.venvs/tts",
+                        BackendPort = 8765, Model = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+                        Extra = new() { ["AcceleratorId"] = Json("\"cuda:1\"") },
+                    },
+                },
+            },
+            ["stt"] = new CapabilityConfig
+            {
+                ActiveProvider = "local-wsl",
+                Providers = new()
+                {
+                    ["local-wsl"] = new ProviderConfig { Type = "SttLocal", BackendPort = 8766, ServerPath = null, Model = "large-v3" },
+                    ["local-wsl-turbo"] = new ProviderConfig { Type = "SttLocal", BackendPort = 8767, ServerPath = @"C:\RedCompute\backends\stt-local" },
+                },
+            },
+            ["decision"] = new CapabilityConfig
+            {
+                ActiveProvider = "kev-local-quality",
+                Providers = new()
+                {
+                    ["kev-local-quality"] = new ProviderConfig
+                    {
+                        Type = "KevLocalQuality", Endpoint = "http://127.0.0.1:8008", WslDistro = "Ubuntu-24.04", LaunchCommand = "kev serve --port 8008",
+                        Extra = new() { ["MergeLora"] = Json("true"), ["Dtype"] = Json("\"bfloat16\"") },
+                    },
+                },
+            },
+            ["llm"] = new CapabilityConfig
+            {
+                ActiveProvider = "cloud",
+                Providers = new() { ["cloud"] = new ProviderConfig { Type = "OpenAI", Endpoint = "https://api.example.test" } },
+            },
+        },
+    };
+
+    [Fact]
+    public void The_active_local_backends_become_the_nodes_runtimes()
+    {
+        var plan = NodeZeroRuntimePlan.Build(Config());
+        var runtimes = plan.Select(node => node.Deserialize<RuntimeRegistration>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!).ToList();
+        Assert.All(runtimes, runtime => Assert.Null(runtime.Validate()));
+        Assert.Equal(["kev-local-quality", "stt-local", "tts-local"], runtimes.Select(r => r.Id));
+
+        var tts = runtimes.Single(r => r.Kind == "tts-local");
+        Assert.Equal((HostRuntimeManagement.Spawn, true, 8765, "cuda:1"), (tts.Managed, tts.KeepRunning, tts.Port, tts.Accelerator));
+        Assert.Equal((@"T:\Projects\Qwen3-TTS", "Ubuntu-24.04", "/home/me/.venvs/tts", "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"),
+            (tts.ServerPath, tts.WslDistro, tts.VenvPath, tts.Model));
+
+        // The active STT provider launches nothing of RedCompute's (no server folder): attached on its port, never started.
+        var stt = runtimes.Single(r => r.Kind == "stt-local");
+        Assert.Equal((HostRuntimeManagement.Attach, false, 8766), (stt.Managed, stt.KeepRunning, stt.Port));
+        Assert.Null(stt.ServerPath);
+
+        var kev = runtimes.Single(r => r.Kind == "kev-local-quality");
+        Assert.Equal((HostRuntimeManagement.Spawn, true, 8008), (kev.Managed, kev.KeepRunning, kev.Port));
+        Assert.Equal(("kev serve --port 8008", true, "bfloat16"), (kev.LaunchCommand, kev.MergeLora, kev.Dtype));
+    }
+
+    [Fact]
+    public void A_backend_on_another_machine_or_without_a_port_is_not_carried()
+    {
+        var config = Config();
+        config.Capabilities["decision"].Providers["kev-local-quality"].Endpoint = "http://192.168.1.20:8008";
+        config.Capabilities["tts"].Providers["local-wsl"].BackendPort = null;
+        var kinds = NodeZeroRuntimePlan.Build(config).Select(n => n!["kind"]!.GetValue<string>());
+        Assert.Equal(["stt-local"], kinds);
+        Assert.Empty(NodeZeroRuntimePlan.Build(new RedComputeConfig()));
+    }
+}

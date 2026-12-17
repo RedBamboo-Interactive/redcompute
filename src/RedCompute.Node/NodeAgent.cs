@@ -54,6 +54,12 @@ public sealed class NodeEnvironment
     /// <summary>Tests: the runtimes' health probe, instead of GET /system_stats.</summary>
     public Func<RuntimeRegistration, CancellationToken, Task<bool>>? RuntimeProbe { get; init; }
 
+    /// <summary>Tests: how a runtime's helper (the WSL process-group stop) is launched, instead of this machine.</summary>
+    public Func<PluginSdk.Hosting.HostSpawnSpec, PluginSdk.Hosting.IHostProcess?>? RuntimeHelper { get; init; }
+
+    /// <summary>The first and the longest wait before a kept runtime that exited is started again (slice 1b).</summary>
+    public (TimeSpan First, TimeSpan Longest) RuntimeRestart { get; init; } = (TimeSpan.FromSeconds(2), TimeSpan.FromMinutes(5));
+
     /// <summary>The first and the longest wait between key-proof adoption attempts during their first hour.</summary>
     public (TimeSpan First, TimeSpan Longest) AdoptionRetry { get; init; } = (TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(60));
 
@@ -293,6 +299,8 @@ public sealed class NodeAgent : IAsyncDisposable
             await _lifecycle.WaitAsync(ct);
             _lifecycle.Release();
             var state = _env.StateStore.Load();
+            // Kept runtimes serve the paired server: up while paired, held while not (slice 1b).
+            await _runtimes.SetKeepUpAsync(state.Pairing is not null);
             if (state.Pairing is null && NodeCommands.ReadyAdoption(_env, state) is { } adoption
                 && _adoptionRefused != adoption.ChallengeSha256)
             {
@@ -351,6 +359,8 @@ public sealed class NodeAgent : IAsyncDisposable
         {
             var pairing = await NodeCommands.AdoptByKeyProofAsync(_env, null, ct);
             _env.Log.Info($"Paired by key proof as {pairing.NodeId} with {pairing.ServerOrigin}.");
+            // The runtimes this PC ran as node zero were registered with the pairing: read them, keep them up.
+            await _runtimes.ReloadAsync();
             _adoptingFor = null;
             return null;
         }

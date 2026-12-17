@@ -53,14 +53,19 @@ public sealed class SourcePcAdoptionTests : IAsyncLifetime
             try { await _run.WaitAsync(TimeSpan.FromSeconds(10)); }
             catch (OperationCanceledException) { }
         }
-        if (_agent is not null) await _agent.DisposeAsync();
+        if (_agent is not null)
+        {
+            await _agent.Runtimes.StopAllManagedAsync("test end");
+            await _agent.DisposeAsync();
+        }
         _receiverKey.Dispose();
         _serverLink.Dispose();
         _home.Dispose();
     }
 
     private NodeEnvironment Env() => _home.Environment(server: () => new NodeServerClient(new StubHttp(Kernel)),
-        dial: (_, _) => _ => Task.FromException<ILinkTransport>(new IOException("no link in this test")));
+        dial: (_, _) => _ => Task.FromException<ILinkTransport>(new IOException("no link in this test")),
+        runtimeSpec: RuntimeAgentTests.Sleeper, runtimeProbe: (_, _) => Task.FromResult(true));
 
     private async Task StartAgentAsync()
     {
@@ -217,6 +222,73 @@ public sealed class SourcePcAdoptionTests : IAsyncLifetime
             Assert.Equal(ReservedNode, claims["iss"]!.GetValue<string>());
             Assert.Equal(Receiver + NodeServerClient.AdoptPinPath, claims["aud"]!.GetValue<string>());
         }
+    }
+
+    [Fact]
+    public async Task What_this_PC_ran_as_node_zero_is_registered_at_its_adoption_and_kept_up()
+    {
+        await StartAgentAsync();
+        // Before an adoption identity exists, nothing is carried.
+        Assert.Equal("adoption_key_missing",
+            (await AskAsync(new JsonObject { ["verb"] = "local-adoption-runtimes", ["runtimes"] = new JsonArray() }))["error"]!.GetValue<string>());
+        await AskAsync(new JsonObject { ["verb"] = "local-adoption-key", ["server"] = Receiver, ["allowFileKey"] = true });
+
+        var ttsPort = RuntimeAgentTests.FreePort();
+        JsonArray Plan(int sttPort) =>
+        [
+            new JsonObject
+            {
+                ["id"] = "tts-local", ["kind"] = "tts-local", ["managed"] = 0, ["port"] = ttsPort, ["keepRunning"] = true,
+                ["serverPath"] = Path.Combine(_home.Root, "qwen3-tts"), ["wslDistro"] = "Ubuntu", ["accelerator"] = "cuda:0",
+            },
+            new JsonObject { ["id"] = "stt-local", ["kind"] = "stt-local", ["managed"] = 1, ["port"] = sttPort },
+        ];
+        var repeated = await AskAsync(new JsonObject { ["verb"] = "local-adoption-runtimes", ["runtimes"] = Plan(ttsPort) });
+        Assert.Equal("invalid_request", repeated["error"]!.GetValue<string>());
+        var spawnedWithoutPath = await AskAsync(new JsonObject
+        {
+            ["verb"] = "local-adoption-runtimes",
+            ["runtimes"] = new JsonArray(new JsonObject { ["id"] = "x", ["kind"] = "stt-local", ["managed"] = 0, ["port"] = 9 }),
+        });
+        Assert.Equal("invalid_request", spawnedWithoutPath["error"]!.GetValue<string>());
+        var sttPort = RuntimeAgentTests.FreePort();
+        var carried = await AskAsync(new JsonObject { ["verb"] = "local-adoption-runtimes", ["runtimes"] = Plan(sttPort) });
+        Assert.True(carried["ok"]!.GetValue<bool>());
+        Assert.Equal(["tts-local", "stt-local"],
+            (await AskAsync(new JsonObject { ["verb"] = "local-adoption-describe" }))["pending"]!["carriedRuntimes"]!.AsArray().Select(n => n!.GetValue<string>()));
+        Assert.Empty(new Runtimes.RuntimeRegistry(_home.Host, _home.Paths).Load()); // registered only when adopted
+
+        var (challengeFile, folder, inventory, _) = WriteChallenge();
+        await AskAsync(new JsonObject
+        {
+            ["verb"] = "local-adoption-custody-start", ["challenge"] = challengeFile, ["receiverFingerprint"] = ReceiverFingerprint,
+            ["folder"] = folder, ["inventory"] = inventory,
+        });
+        await Wait.UntilAsync(() => _home.Environment().StateStore.Load().Pairing is not null
+            && !File.Exists(Transfer.CarriedRuntimes.File(_home.Paths)), "the key-proof pairing and its runtimes", 30_000);
+
+        var registered = new Runtimes.RuntimeRegistry(_home.Host, _home.Paths).Load();
+        Assert.Equal(["stt-local", "tts-local"], registered.Select(r => r.Id));
+        Assert.All(registered, r => Assert.Equal(Transfer.CarriedRuntimes.Origin, r.Origin));
+        Assert.False(File.Exists(Transfer.CarriedRuntimes.File(_home.Paths)));
+        // Paired: the speech server it launched as node zero is started and kept up; the attached one is only reached.
+        await Wait.UntilAsync(() => _agent!.Runtimes.Status("tts-local")?.StartedAt is not null, "the kept runtime started");
+        Assert.Null(_agent!.Runtimes.Status("stt-local")!.StartedAt);
+    }
+
+    [Fact]
+    public async Task A_discarded_adoption_carries_no_runtime()
+    {
+        await StartAgentAsync();
+        await AskAsync(new JsonObject { ["verb"] = "local-adoption-key", ["server"] = Receiver, ["allowFileKey"] = true });
+        await AskAsync(new JsonObject
+        {
+            ["verb"] = "local-adoption-runtimes", ["server"] = Receiver,
+            ["runtimes"] = new JsonArray(new JsonObject { ["id"] = "stt-local", ["kind"] = "stt-local", ["managed"] = 1, ["port"] = 18766 }),
+        });
+        Assert.True(File.Exists(Transfer.CarriedRuntimes.File(_home.Paths)));
+        await AskAsync(new JsonObject { ["verb"] = "local-adoption-discard", ["server"] = Receiver });
+        Assert.False(File.Exists(Transfer.CarriedRuntimes.File(_home.Paths)));
     }
 
     [Fact]

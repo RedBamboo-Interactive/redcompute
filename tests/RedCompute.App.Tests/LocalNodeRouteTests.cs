@@ -208,6 +208,28 @@ public sealed class LocalNodeRouteTests : IAsyncLifetime
 
     // ================================================================= rig
 
+    [Fact]
+    public async Task The_custody_first_hands_this_machines_runtimes_to_its_leaf_node()
+    {
+        var plan = new JsonArray(new JsonObject { ["id"] = "stt-local", ["kind"] = "stt-local", ["managed"] = 1, ["port"] = 8766 });
+        var routes = new LocalNodeRoutes(_fake, line => _log.Enqueue(line), () => (JsonArray)plan.DeepClone());
+        const string body = """{"challengePath":"C:/c.json","receiverFingerprint":"f","folder":"C:/a","inventoryPath":"C:/i"}""";
+        Assert.Equal(202, (await SendAsync(routes, "POST", "/prepare-adoption", body)).Status);
+        var sent = _fake.Requests.ToArray();
+        Assert.Equal(["local-adoption-runtimes", "local-adoption-custody-start"], sent.Select(r => r["verb"]!.GetValue<string>()));
+        Assert.Equal(plan.ToJsonString(), sent[0]["runtimes"]!.ToJsonString());
+        Assert.Null(sent[0]["server"]); // the pending adoption's own receiving Leaf
+
+        // An older agent (or a refusal) leaves the custody as it was: it still starts.
+        while (_fake.Requests.TryDequeue(out _)) { }
+        _fake.Answer = request => request["verb"]!.GetValue<string>() == "local-adoption-runtimes"
+            ? new JsonObject { ["ok"] = false, ["error"] = "unknown_verb" }
+            : new JsonObject { ["ok"] = true, ["operation"] = new JsonObject { ["operationId"] = "op", ["state"] = "running" } };
+        Assert.Equal(202, (await SendAsync(routes, "POST", "/prepare-adoption", body)).Status);
+        Assert.Equal(2, _fake.Requests.Count);
+        Assert.Contains("[LocalNode] local-adoption-runtimes: unknown_verb", _log);
+    }
+
     private sealed record Answer(int Status, IHeaderDictionary Headers, JsonObject Json);
 
     private static (int, string?) Head(Answer answer) => (answer.Status, answer.Json["error"]?.GetValue<string>());

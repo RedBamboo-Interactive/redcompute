@@ -57,12 +57,35 @@ public sealed record RuntimeRegistration
     /// <summary>What the owner says it runs on: <c>cpu</c>, <c>cuda:0</c>, … (reported, never trusted for access).</summary>
     public string Accelerator { get; init; } = "cpu";
 
-    // ---- spawn mode (ComfyUI): the owner's local settings, fed to RuntimeRecipes.ComfyUi
+    // ---- spawn mode: the owner's local settings, fed to the shared recipe of its kind (RuntimeRecipes.ComfyUi,
+    // RuntimeRecipes.LocalWsl for tts-local and stt-local, RuntimeRecipes.Kev). The server never supplies any of them.
     public string? ServerPath { get; init; }
     public string? VenvPath { get; init; }
     public string? WslDistro { get; init; }
     public string? ServerArgs { get; init; }
     public string? ModelsDirectory { get; init; }
+
+    /// <summary>tts-local, stt-local: <c>server.py --model</c> and <c>--revision</c>, as node zero's provider passed them.</summary>
+    public string? Model { get; init; }
+
+    public string? ModelRevision { get; init; }
+
+    /// <summary>kev-local-quality: the owner's command that starts the sidecar, and its <c>KEV_MERGE</c>/<c>KEV_DTYPE</c>.</summary>
+    public string? LaunchCommand { get; init; }
+
+    public bool MergeLora { get; init; }
+
+    public string? Dtype { get; init; }
+
+    /// <summary>
+    /// Leaf Node keeps it up: started when the agent starts and paired, and again after it exits on its own (2 s,
+    /// doubling to 5 min while it keeps failing). A stop by the owner or the server holds it down until the next start
+    /// or agent start, as node zero's RedCompute started its backends again at each start (slice 1b).
+    /// </summary>
+    public bool KeepRunning { get; init; }
+
+    /// <summary><c>node-zero</c> when it was carried from this machine's own RedCompute at a transfer of ownership.</summary>
+    public string? Origin { get; init; }
 
     /// <summary>
     /// ComfyUI runs the node types installed in it, whatever a graph asks; the owner accepted that with
@@ -83,8 +106,14 @@ public sealed record RuntimeRegistration
         if (!ForwardOpen.IsRuntimeId(Id)) return $"A runtime id is 1-{ForwardOpen.MaxRuntimeLength} of a-z, 0-9, '.', '_', '@' or '-', starting with a letter or digit.";
         if (!RuntimeKinds.All.Contains(Kind)) return $"Unknown runtime kind '{Kind}' (this Leaf Node knows: {string.Join(", ", RuntimeKinds.All)}).";
         if (Port is < 1 or > 65535) return "The port is 1-65535.";
-        if (Kind != RuntimeKinds.ComfyUi && Managed != HostRuntimeManagement.Attach)
+        if (Kind == SessionRuntimeProtocol.Kind && Managed != HostRuntimeManagement.Attach)
             return $"A {Kind} runtime must be attached to an owner-run loopback service.";
+        if (Managed == HostRuntimeManagement.Spawn && Kind is RuntimeKinds.TtsLocal or RuntimeKinds.SttLocal && string.IsNullOrWhiteSpace(ServerPath))
+            return $"A {Kind} that Leaf Node starts needs --path (the folder with server.py); use --attach for one you run yourself.";
+        if (Managed == HostRuntimeManagement.Spawn && Kind == RuntimeKinds.Kev && string.IsNullOrWhiteSpace(LaunchCommand))
+            return "A Kev that Leaf Node starts needs --launch-command; use --attach for one you run yourself.";
+        if (KeepRunning && Managed != HostRuntimeManagement.Spawn)
+            return "Only a runtime Leaf Node starts can be kept running.";
         if (Kind == RuntimeKinds.ComfyUi && !AcceptedGraphsRunInstalledNodes)
             return "A ComfyUI runs whatever node types are installed in it, including ones that run code. "
                    + "Add it with --accept-graphs-run-installed-nodes to say you accept that.";

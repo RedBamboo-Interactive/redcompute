@@ -127,7 +127,7 @@ public class LocalWslProvider : IPluginProvider, IServiceProxyClient
             _process.OutputLine += line =>
             {
                 if (line == null) return;
-                if (TryParseProcessMarker(line, out var pid, out var startTime))
+                if (RuntimeRecipes.TryParseWslProcessMarker(line, ProcessMarker, out var pid, out var startTime))
                 {
                     _wslProcessGroupId = pid;
                     _wslStartTime = startTime;
@@ -266,17 +266,7 @@ public class LocalWslProvider : IPluginProvider, IServiceProxyClient
                 _wslProcessGroupId is { } pid &&
                 _wslStartTime is { } startTime)
             {
-                using var stop = LaunchStopProcess(new HostSpawnSpec
-                {
-                    FileName = "wsl.exe",
-                    ArgumentList = ["-d", _config.WslDistro, "--", "bash", "-lc", BuildWslStopScript(pid, startTime)],
-                    CreateNoWindow = true,
-                    UseShellExecute = false,
-                    StandardOutput = StdioMode.Pipe,
-                    StandardError = StdioMode.Pipe,
-                    Containment = ContainmentMode.None,
-                    OwnerLabel = "localwsl-stop",
-                });
+                using var stop = LaunchStopProcess(RuntimeRecipes.WslProcessGroupStop(_config.WslDistro, pid, startTime, "localwsl-stop"));
                 if (stop is not null) await stop.WaitForExitAsync(ct);
             }
             else if (!process.HasExited)
@@ -304,32 +294,7 @@ public class LocalWslProvider : IPluginProvider, IServiceProxyClient
     }
 
     internal static string BuildWslStopScript(int pid, string startTime)
-    {
-        if (pid <= 1 || !startTime.All(char.IsDigit))
-            throw new ArgumentException("Invalid owned WSL process identity");
-        var dollar = ((char)36).ToString();
-        return
-            $"pid={pid}; expected={startTime}; " +
-            $"current={dollar}(awk '{{print {dollar}22}}' \"/proc/{dollar}pid/stat\" 2>/dev/null || true); " +
-            $"if [ \"{dollar}current\" = \"{dollar}expected\" ]; then " +
-            $"kill -TERM -- \"-{dollar}pid\" 2>/dev/null || true; " +
-            "for i in 1 2 3 4 5 6 7 8 9 10; do " +
-            $"kill -0 -- \"-{dollar}pid\" 2>/dev/null || exit 0; sleep 0.25; done; " +
-            $"current={dollar}(awk '{{print {dollar}22}}' \"/proc/{dollar}pid/stat\" 2>/dev/null || true); " +
-            $"[ \"{dollar}current\" = \"{dollar}expected\" ] && kill -KILL -- \"-{dollar}pid\" 2>/dev/null || true; fi";
-    }
-
-    private static bool TryParseProcessMarker(string line, out int pid, out string startTime)
-    {
-        pid = 0;
-        startTime = "";
-        if (!line.StartsWith(ProcessMarker, StringComparison.Ordinal)) return false;
-        var parts = line[ProcessMarker.Length..].Split(':', 2);
-        if (parts.Length != 2 || !int.TryParse(parts[0], out pid) ||
-            pid <= 1 || !parts[1].All(char.IsDigit)) return false;
-        startTime = parts[1];
-        return true;
-    }
+        => RuntimeRecipes.WslProcessGroupStopScript(pid, startTime);
 
     private async Task<bool> CheckHealthAsync()
     {

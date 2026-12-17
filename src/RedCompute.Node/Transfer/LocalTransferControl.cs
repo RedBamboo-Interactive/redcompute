@@ -13,6 +13,8 @@ namespace RedCompute.Node.Transfer;
 /// <item><c>local-adoption-custody-start {challenge, receiverFingerprint, folder, inventory, quotaBytes?}</c> and
 /// <c>local-adoption-custody-status</c>: <c>storage prepare-adoption</c>, which hashes the whole original folder (minutes
 /// for a large one), so it runs as one operation the caller follows. The same parameters again join it.</item>
+/// <item><c>local-adoption-runtimes {server, runtimes}</c>: the runtimes this PC ran as node zero, registered when the
+/// pending adoption pairs (<see cref="CarriedRuntimes"/>).</item>
 /// <item><c>local-adoption-discard {server}</c>: <c>storage discard-adoption</c> (an abort before the grant).</item>
 /// <item><c>local-retire {nodeId, leafInstallId}</c>: the transfer target became node zero; its own node pairing ends
 /// here, cleanly and without calling the old server (<see cref="NodeAgent.RetireAsync"/>).</item>
@@ -27,11 +29,12 @@ internal sealed class LocalTransferControl(NodeAgent agent, NodeEnvironment env)
     public const string CustodyStatus = "local-adoption-custody-status";
     public const string Discard = "local-adoption-discard";
     public const string Retire = "local-retire";
+    public const string Runtimes = "local-adoption-runtimes";
 
     private readonly object _gate = new();
     private Custody? _custody;
 
-    public static bool Handles(string? verb) => verb is Describe or Key or CustodyStart or CustodyStatus or Discard or Retire;
+    public static bool Handles(string? verb) => verb is Describe or Key or CustodyStart or CustodyStatus or Discard or Retire or Runtimes;
 
     private NodeCommands Commands => new(env, TextWriter.Null);
 
@@ -75,6 +78,25 @@ internal sealed class LocalTransferControl(NodeAgent agent, NodeEnvironment env)
                 var discarded = Commands.DiscardAdoption(origin);
                 if (discarded) agent.Reload();
                 return new JsonObject { ["ok"] = true, ["discarded"] = discarded };
+            }
+            case Runtimes:
+            {
+                if (request["runtimes"] is not JsonArray runtimes)
+                    throw new NodeCommandException("invalid_request", "'runtimes' must be an array.", NodeExitCodes.Usage);
+                var server = request["server"] is null ? null : Text(request, "server");
+                var carried = CarriedRuntimes.Record(env, server, runtimes);
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["runtimes"] = new JsonArray(carried.Select(r => (JsonNode)new JsonObject
+                    {
+                        ["id"] = r.Id,
+                        ["kind"] = r.Kind,
+                        ["managed"] = r.Managed == PluginSdk.Hosting.HostRuntimeManagement.Spawn ? "spawn" : "attach",
+                        ["keepRunning"] = r.KeepRunning,
+                        ["port"] = r.Port,
+                    }).ToArray()),
+                };
             }
             case Retire:
             {

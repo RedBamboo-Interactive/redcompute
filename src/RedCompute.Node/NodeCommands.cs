@@ -42,7 +42,12 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
                 --accept-graphs-run-installed-nodes
           leaf-node runtime add ai-session.v1 --attach http://127.0.0.1:<port> [--id <id>] [--label <label>]
           leaf-node runtime provision ai-session.v1 --port <port> --api-port <port> [--repositories <folder>] [--id <id>] [--providers codex,claude-code]
+          leaf-node runtime add <tts-local|stt-local> --path <folder with server.py> --port <port> [--venv <venv>]
+                [--wsl <distro>] [--model <model>] [--revision <revision>] [--gpu cuda:0] [--keep-running]
+          leaf-node runtime add kev-local-quality --launch-command "<command>" --port <port> [--wsl <distro>]
+                [--merge-lora] [--dtype bfloat16] [--gpu cuda:0] [--keep-running]
           leaf-node runtime add <tts-local|stt-local|kev-local-quality> --attach http://127.0.0.1:<port>
+                (--keep-running: Leaf Node starts it with the agent and again after a crash; any kind it starts)
           leaf-node runtime list | test <id> | enable <id> | disable <id> | remove <id> | start <id> | stop <id>
 
         Files the paired Leaf may keep here (only you turn it on, on this machine; turning it off deletes nothing):
@@ -232,6 +237,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
         var pairing = await server.PairAsync(origin, code, machine.Name, store, machine, AgentIdentity.Info, env.Time.GetUtcNow(), ct, adoption);
         assets?.Enable(pairing.NodeId, null);
         env.StateStore.Save(new NodeState { Pairing = pairing });
+        var carried = adoption is null ? 0 : Transfer.CarriedRuntimes.Register(env, adoption);
         env.Audit.Record("local", "pair", "paired", pairing.NodeId);
         env.Log.Info($"Paired as {pairing.NodeId} with {origin} (key in {pairing.CredentialStore}).");
         output.WriteLine(pairing.LinkPin is { } pinned
@@ -240,9 +246,12 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
 
         output.WriteLine($"Paired as {pairing.NodeId} — fingerprint {pairing.Fingerprint}. Confirm it in Leaf.");
         if (pairing.CredentialStore == "file") output.WriteLine($"The node key is kept in {env.Paths.KeyFile} (readable only by you).");
+        if (carried > 0) output.WriteLine($"Registered {carried} runtime(s) this PC ran as its Leaf's server (leaf-node runtime list).");
         var reloaded = await ControlClient.SendAsync(env.Paths, new JsonObject { ["verb"] = "reload" }, ct: ct);
         if (reloaded is null)
             output.WriteLine("Leaf Node is not running yet: it connects when it starts (leaf-node install starts it at logon).");
+        else if (carried > 0)
+            await ControlClient.SendAsync(env.Paths, new JsonObject { ["verb"] = "runtimes" }, ct: ct);
         return NodeExitCodes.Ok;
     }
 
@@ -426,7 +435,11 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
                 }
                 else if (runtime.Kind != RuntimeKinds.ComfyUi)
                 {
-                    output.WriteLine("You run the service. The paired controller can reach only its allowlisted inference routes.");
+                    output.WriteLine(attach
+                        ? "You run the service. The paired controller can reach only its allowlisted inference routes."
+                        : "Leaf Node starts it, as you, with what you set here (never a program, argument or folder of the server's)"
+                          + (runtime.KeepRunning ? ", keeps it up while paired" : "")
+                          + "; the paired controller can reach only its allowlisted inference routes.");
                 }
                 else
                 {
@@ -539,9 +552,15 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
         {
             if (kind == SessionRuntimeProtocol.Kind)
                 throw new NodeCommandException("usage", "An AI Session runtime needs --attach http://127.0.0.1:<port>.", NodeExitCodes.Usage);
-            if (RuntimeKinds.All.Contains(kind) && kind != RuntimeKinds.ComfyUi)
-                throw new NodeCommandException("usage", $"A {kind} runtime needs --attach http://127.0.0.1:<port>.", NodeExitCodes.Usage);
+            if (kind is RuntimeKinds.TtsLocal or RuntimeKinds.SttLocal && Option("path", "server-path") is null)
+                throw new NodeCommandException("usage", $"A {kind} runtime needs --path <folder with server.py> --port <port>, or --attach http://127.0.0.1:<port>.", NodeExitCodes.Usage);
+            if (kind == RuntimeKinds.Kev && Option("launch-command") is null)
+                throw new NodeCommandException("usage", "A Kev runtime needs --launch-command \"<command>\" --port <port>, or --attach http://127.0.0.1:<port>.", NodeExitCodes.Usage);
+            if (kind != RuntimeKinds.ComfyUi && Option("port") is null)
+                throw new NodeCommandException("usage", $"A {kind} runtime that Leaf Node starts needs --port <port>.", NodeExitCodes.Usage);
         }
+        if (attach && options.ContainsKey("keep-running"))
+            throw new NodeCommandException("usage", "--keep-running is for a runtime Leaf Node starts, not one you --attach.", NodeExitCodes.Usage);
         int port;
         if (attach && attachUrl is not null)
         {
@@ -562,8 +581,9 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
         var path = Option("path", "server-path");
         if (!attach && path is not null && wsl is null)
         {
-            if (!env.Host.Files.FileExists(env.Host.Path(Path.Combine(path, "main.py"))))
-                throw new NodeCommandException("bad_runtime", $"{path} has no main.py: --path is the ComfyUI folder.", NodeExitCodes.Usage);
+            var main = kind == RuntimeKinds.ComfyUi ? "main.py" : "server.py";
+            if (!env.Host.Files.FileExists(env.Host.Path(Path.Combine(path, main))))
+                throw new NodeCommandException("bad_runtime", $"{path} has no {main}: --path is the {(kind == RuntimeKinds.ComfyUi ? "ComfyUI" : "server")} folder.", NodeExitCodes.Usage);
             if (!PortFree(port))
                 throw new NodeCommandException("port_taken", $"Something already listens on 127.0.0.1:{port}. Pick another --port, or --attach to it.",
                     NodeExitCodes.Usage);
@@ -583,6 +603,12 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
             WslDistro = attach ? null : wsl,
             ServerArgs = attach ? null : Option("extra-args", "server-args"),
             ModelsDirectory = attach ? null : Option("models-dir"),
+            Model = attach ? null : Option("model"),
+            ModelRevision = attach ? null : Option("revision"),
+            LaunchCommand = attach ? null : Option("launch-command"),
+            MergeLora = !attach && options.ContainsKey("merge-lora"),
+            Dtype = attach ? null : Option("dtype"),
+            KeepRunning = !attach && options.ContainsKey("keep-running"),
             AcceptedGraphsRunInstalledNodes = options.ContainsKey("accept-graphs-run-installed-nodes"),
             AddedAt = env.Time.GetUtcNow(),
         };

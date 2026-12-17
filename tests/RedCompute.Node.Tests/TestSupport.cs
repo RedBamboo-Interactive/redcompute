@@ -45,7 +45,8 @@ internal sealed class NodeHome : IDisposable
         Func<NodePairing, Func<ECDsa>, Func<CancellationToken, Task<ILinkTransport>>>? dial = null, LinkOptions? link = null,
         TimeSpan? hardwareReport = null, Func<RuntimeRegistration, HostSpawnSpec>? runtimeSpec = null,
         Func<RuntimeRegistration, CancellationToken, Task<bool>>? runtimeProbe = null, TimeSpan? runtimeProbeInterval = null,
-        Transfer.TransferHostOptions? transfer = null, INodeKeyStores? keyStores = null)
+        Transfer.TransferHostOptions? transfer = null, INodeKeyStores? keyStores = null,
+        Func<HostSpawnSpec, IHostProcess?>? runtimeHelper = null)
         => new()
         {
             Paths = Paths,
@@ -64,6 +65,8 @@ internal sealed class NodeHome : IDisposable
             RuntimeProbeInterval = runtimeProbeInterval ?? TimeSpan.FromMilliseconds(100),
             Transfer = transfer,
             AdoptionRetry = (TimeSpan.FromMilliseconds(30), TimeSpan.FromMilliseconds(120)),
+            RuntimeHelper = runtimeHelper,
+            RuntimeRestart = (TimeSpan.FromMilliseconds(40), TimeSpan.FromMilliseconds(160)),
         };
 
     public void Dispose()

@@ -44,7 +44,7 @@ public sealed class LocalLeafNode(LocalNodeEndpoint? endpoint = null) : ILocalLe
 /// loopback peer with no forwarding header. Hidden from <c>/discover</c>; the kernel's <c>/compute</c> proxy blocks
 /// <c>/compute/nodes/internal</c>. Nothing here is logged but the operation and its outcome.
 /// </summary>
-public sealed class LocalNodeRoutes(ILocalLeafNode node, Action<string> log)
+public sealed class LocalNodeRoutes(ILocalLeafNode node, Action<string> log, Func<JsonArray>? carriedRuntimes = null)
 {
     public const string Prefix = "/nodes/internal/local-node";
 
@@ -146,6 +146,8 @@ public sealed class LocalNodeRoutes(ILocalLeafNode node, Action<string> log)
         }
         var ask = request(body);
         var verb = ask["verb"]!.GetValue<string>();
+        if (verb == "local-adoption-custody-start" && carriedRuntimes is not null)
+            await CarryRuntimesAsync(context.RequestAborted);
         JsonObject? answer;
         try
         {
@@ -180,6 +182,28 @@ public sealed class LocalNodeRoutes(ILocalLeafNode node, Action<string> log)
         log($"[LocalNode] {verb}: done");
         context.Response.StatusCode = status;
         await context.Response.WriteAsJsonAsync(shape(answer));
+    }
+
+    /// <summary>
+    /// Before the custody (the step before the fence), what this machine serves as node zero goes to its leaf-node, which
+    /// registers it when it is adopted (section 10.1). Best effort: an older agent, or one that refuses, leaves the custody
+    /// as it was; the owner then registers the runtimes by hand (the node-runtimes report lists the commands).
+    /// </summary>
+    private async Task CarryRuntimesAsync(CancellationToken ct)
+    {
+        try
+        {
+            var runtimes = carriedRuntimes!();
+            var answer = await node.SendAsync(new JsonObject { ["verb"] = "local-adoption-runtimes", ["runtimes"] = runtimes }, CallTimeout, ct);
+            if (answer is null) return;
+            log(answer["ok"]?.GetValueKind() == JsonValueKind.True
+                ? $"[LocalNode] local-adoption-runtimes: {runtimes.Count} carried"
+                : $"[LocalNode] local-adoption-runtimes: {answer["error"]?.ToString() ?? "refused"}");
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or JsonException or OperationCanceledException)
+        {
+            log($"[LocalNode] local-adoption-runtimes: no answer ({error.GetType().Name})");
+        }
     }
 
     /// <summary>The agent's refusal as an HTTP one: its own code, with the status its kind deserves.</summary>

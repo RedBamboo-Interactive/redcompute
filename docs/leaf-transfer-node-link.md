@@ -361,7 +361,8 @@ no forwarding header), `Cache-Control: no-store`, hidden from `/discover`. Bodie
   `keyStore` is where the adoption key would live (`cng`, `secret-service`, `file`); `fileKeyOnly` true when only a
   0600 file is available (a headless Linux server without a Secret Service), in which case the kernel decides and passes
   `allowFileKey: true` (the CLI's `--allow-file-key`); `paired` true refuses an adoption (this PC is already a node);
-  `pending` is null or `{receiverOrigin, nodeId, receiverInstallId, custodySealed, warmSealed}`.
+  `pending` is null or `{receiverOrigin, nodeId, receiverInstallId, custodySealed, warmSealed, carriedRuntimes}`
+  (`carriedRuntimes`: the ids of the runtimes section 10.1 will register).
 * `adoption-key` is `leaf-node storage adoption-key --server <receiverOrigin> [--allow-file-key]`: the key is created and
   kept in the store at once (section 8 depends on it surviving). Calling it again for the same origin answers the same key
   (`created: false`).
@@ -372,7 +373,9 @@ no forwarding header), `Cache-Control: no-store`, hidden from `/discover`. Bodie
   with `document` (the custody document as the JSON object it is, for the receiver), or `failed` with `error` and
   `message`. The same parameters while it runs join it; other parameters are `409 adoption_busy`. The operation lives in
   the agent's memory: an agent restart forgets it (start again; the sealed state on disk is kept). On success the agent
-  reloads, which arms section 8.
+  reloads, which arms section 8. Before it starts the custody, RedCompute hands the agent what this machine runs as node
+  zero (section 10.1, control verb `local-adoption-runtimes`); an agent that refuses or does not know the verb leaves the
+  custody unchanged.
 * `discard-adoption` forgets the pending adoption for that origin and deletes the prepared store only when it was never
   enabled, its adopted folder is outside the store, and its own `files/` is empty: the original files are never touched.
 * `retire`: section 9.
@@ -489,7 +492,42 @@ Inventory, per kind:
 |---|---|---|---|
 | `comfyui` | yes: spawned by leaf-node, image and video generation placed on the node | `runtime add comfyui --path … --port 8188 --gpu cuda:0 --accept-graphs-run-installed-nodes` | leaf-node's recipe uses ComfyUI's default output, input, temp and user folders and its default database, not those RedCompute's provider configured; earlier outputs stay where they were. |
 | `ai-session.v1` | yes for new sessions: `/ai-session/sessions` with a remote `placement.nodeId` starts on a managed session worker (`/ai-session/execute` stays 422) | `runtime provision ai-session.v1 --port … --api-port … --repositories <checkouts folder> --providers claude-code,codex`, then run the worker it prints (attach-only: nothing starts it) | 1b added `--providers` (it was Codex only). One `--repositories` root. The worker has its own data root: the old `claude.db`/`codex.db` sessions are not its sessions, so they are readable on the new server but not resumable there (open; RedLeaf workstream 5 shows them as such). `leaf-node uninstall` deletes the worker's databases. |
-| `tts-local`, `stt-local`, `kev-local-quality` | as attach-only runtimes, once something listens on the port | `runtime add <kind> --attach http://127.0.0.1:<port>` | Nothing runs the backend after the fence: RedCompute's providers stopped their WSL processes when RedCompute stopped, and leaf-node has no recipe for them; the owner starts them by hand (or a startup task). Kev needs the model revision from the new server's own config. TTS custom voices are not carried. |
+| `tts-local`, `stt-local`, `kev-local-quality` | yes: carried from node zero (10.1), started and kept up by leaf-node with node zero's launch; attached when node zero only reached them | none when carried; else `runtime add <kind> --path … --port … --keep-running` (Kev: `--launch-command`) or `--attach` | Kev needs the model revision from the new server's own config. TTS custom voices are not carried. |
 
-Not done (owner decisions, later slices): importing the old `config.json` into runtime registrations, spawn recipes for
-the WSL backends, and resuming old sessions on the node.
+Not done (owner decisions, later slices): resuming old sessions on the node. The diarization backend STT calls on
+127.0.0.1:8768 is not a node runtime kind: a diarizing STT on the node needs it started by hand.
+
+### 10.1 What node zero ran, carried to its leaf-node and kept up
+
+Nobody re-registers the old zero's backends by hand. Before the custody (section 7, `prepare-adoption`), the source's
+RedCompute builds the plan from its effective config (`NodeZeroRuntimePlan`: config.json with the defaults and the
+kernel's provider entities applied) and sends it to its own leaf-node, `local-adoption-runtimes {runtimes}`. For each
+capability's **active** provider (what RedCompute starts at each start) of type `TtsLocal`, `SttLocal` or
+`KevLocalQuality`:
+
+| Node zero | Runtime on the node |
+|---|---|
+| RedCompute launched it (`ServerPath` set; Kev: `LaunchCommand` set) | `managed: spawn`, `keepRunning: true`, with the same distro, server folder, venv, model and revision (Kev: launch command, `MergeLora`, `Dtype`) and port, launched by the same shared recipe (`RuntimeRecipes.LocalWsl`, `RuntimeRecipes.Kev`) |
+| RedCompute only reached it (no `ServerPath`; Kev without a launch command) | `managed: attach` on the same loopback port |
+| A Kev endpoint that is not loopback, a provider without a port | not carried |
+
+Ids are the kind (`tts-local`, …; a second runtime of a kind adds `-<port>`), accelerators the provider's `AcceleratorId`
+(else `cuda:0`), each marked `origin: node-zero`. The agent accepts a plan only for its pending adoption (else
+`adoption_key_missing`), validates each entry as `leaf-node runtime add` would (else `invalid_request`), keeps it in
+`<data>/carried-runtimes.json` and registers it when that adoption pairs (section 8, or `pair --adopt-source-pc` with a
+code); an id or port the owner registered meanwhile keeps the owner's. A discard drops it.
+
+**Kept up.** A `keepRunning` runtime (the owner can set it too: `runtime add … --keep-running`) runs while the node is
+paired: the agent starts it when it starts, at the pairing, and after it exits on its own (2 s, doubling to 5 min while
+it keeps exiting within a minute). A stop (the owner's or the server's `runtime.stop`), kill-all, a revoke, an unpair or
+a retirement holds it down until the next start; a new pairing or an agent restart is a fresh start. Node zero did no
+more: RedCompute started its active backends at each of its starts and nothing restarted a crashed one, while the kernel
+restarted RedCompute itself. A hung process (running, not answering) stays in error, as on node zero.
+
+**WSL.** The wrappers announce their process group (`REDCOMPUTE_LOCALWSL_PROCESS=`, `REDCOMPUTE_KEV_PROCESS=`); the agent
+keeps it with the runtime's state (so a restarted agent still knows it) and stops it with node zero's stop script
+(`RuntimeRecipes.WslProcessGroupStop`: TERM to the group while its leader is that process, then KILL) at every stop and
+after a wrapper died, before anything starts again; ending `wsl.exe` alone leaves the Linux side running. Kev's output is
+drained, never written to its log. The node reaches a WSL backend on 127.0.0.1 (WSL's localhost forwarding), where node
+zero's provider used the distribution's address.
+

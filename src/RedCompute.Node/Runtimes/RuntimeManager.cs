@@ -28,6 +28,10 @@ public enum RuntimeRequester
 /// <item>An attach-mode runtime is the owner's own (ComfyUI Desktop, a service): only probed and forwarded to;
 /// start and stop answer <c>runtime_not_managed</c>.</item>
 /// <item>Kill-all, a revoke, an unpair and an uninstall stop every managed runtime; attach-mode ones stay up.</item>
+/// <item>A <see cref="RuntimeRegistration.KeepRunning"/> runtime is kept up while the node is paired (slice 1b): started
+/// by the probe loop, and again after it exits on its own with a growing delay; a stop holds it down until the next
+/// start. tts-local, stt-local and Kev run in WSL as on node zero: the process group their wrapper announces is stopped
+/// with the shared stop script, at a stop and after the wrapper died, before anything starts again.</item>
 /// </list>
 /// </summary>
 public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
@@ -60,11 +64,28 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
         public bool Adopted { get; set; }
         /// <summary>The runtime's output file, rolled as the agent's own log is (5 MB, five files).</summary>
         public NodeLog? Log { get; set; }
+        /// <summary>The WSL process group the wrapper announced (tts-local, stt-local, Kev in WSL).</summary>
+        public WslGroup? Group { get; set; }
+        /// <summary>A stop by the owner or the server, kill-all, a revoke or an unpair: not kept up until a start.</summary>
+        public bool Held { get; set; }
+        /// <summary>Exits in a row that came soon after their start; the next restart waits longer for each.</summary>
+        public int Failures { get; set; }
+        public DateTimeOffset? RestartAt { get; set; }
+        /// <summary>The stop of a group a dead wrapper left, awaited before the next start.</summary>
+        public Task? Cleanup { get; set; }
         public bool Managed => Registration.Managed == HostRuntimeManagement.Spawn;
         public bool Alive => Pid != 0;
     }
 
-    private sealed record ProcessState(int Pid, long CreatedUtcTicks, DateTimeOffset StartedAt);
+    private sealed record ProcessState(int Pid, long CreatedUtcTicks, DateTimeOffset StartedAt, WslGroup? Group = null);
+
+    /// <summary>A WSL process group: its distribution, leader pid and the leader's start time (clock ticks).</summary>
+    public sealed record WslGroup(string Distro, int Pid, string StartTime);
+
+    /// <summary>A run at least this long resets the restart delay.</summary>
+    public static readonly TimeSpan StableRun = TimeSpan.FromSeconds(60);
+
+    private bool _keepUp;
 
     public RuntimeManager(NodeEnvironment env, Func<RuntimeRegistration, HostSpawnSpec>? spec = null,
         Func<RuntimeRegistration, CancellationToken, Task<bool>>? probe = null)
@@ -73,7 +94,10 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
         _registry = new RuntimeRegistry(env.Host, env.Paths);
         _spec = spec ?? DefaultSpec;
         _probe = probe ?? DefaultProbeAsync;
+        _helper = env.RuntimeHelper ?? (helper => env.Host.Processes.Start(helper));
     }
+
+    private readonly Func<HostSpawnSpec, IHostProcess?> _helper;
 
     public event Action<HostRuntime>? Changed;
 
@@ -93,8 +117,35 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
             ServerArgs = runtime.ServerArgs ?? "",
             ModelsDirectory = runtime.ModelsDirectory ?? "",
         }, _env.Host),
+        RuntimeKinds.TtsLocal or RuntimeKinds.SttLocal => RuntimeRecipes.LocalWsl(new LocalWslRecipe
+        {
+            WslDistro = string.IsNullOrWhiteSpace(runtime.WslDistro) ? null : runtime.WslDistro,
+            ServerPath = runtime.ServerPath,
+            VenvPath = runtime.VenvPath,
+            Model = runtime.Model,
+            ModelRevision = runtime.ModelRevision,
+            BackendPort = runtime.Port,
+        }),
+        RuntimeKinds.Kev => RuntimeRecipes.Kev(new KevRecipe
+        {
+            WslDistro = string.IsNullOrWhiteSpace(runtime.WslDistro) ? null : runtime.WslDistro,
+            LaunchCommand = runtime.LaunchCommand,
+            MergeLora = runtime.MergeLora,
+            Dtype = runtime.Dtype,
+        }),
         _ => throw new HostRuntimeException(HostRuntimeException.Unknown, $"No recipe for kind '{runtime.Kind}'."),
     };
+
+    /// <summary>The marker a kind's WSL wrapper prints its process group with, or null.</summary>
+    private static string? GroupMarker(RuntimeRegistration runtime) => string.IsNullOrWhiteSpace(runtime.WslDistro) ? null : runtime.Kind switch
+    {
+        RuntimeKinds.TtsLocal or RuntimeKinds.SttLocal => RuntimeRecipes.LocalWslProcessMarker,
+        RuntimeKinds.Kev => RuntimeRecipes.KevProcessMarker,
+        _ => null,
+    };
+
+    /// <summary>Kev's output may carry raw decision state: drained, never written to its log (as on node zero).</summary>
+    private static bool Quiet(RuntimeRegistration runtime) => runtime.Kind == RuntimeKinds.Kev;
 
     private static readonly HttpClient ProbeClient = new(new SocketsHttpHandler
     {
@@ -175,6 +226,7 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
         }
         Load();
         foreach (var view in removed) Raise(view);
+        await KeepUpAsync();
     }
 
     private void Adopt(Entry entry)
@@ -205,6 +257,7 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
             return;
         }
         entry.Tree = tree;
+        entry.Group = state.Group;
         entry.Pid = state.Pid;
         entry.Created = state.CreatedUtcTicks;
         entry.StartedAt = state.StartedAt;
@@ -271,6 +324,9 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
             // server retries once the runtime reports stopped. The flag is cleared as soon as the stopped process is gone.
             if (entry.Stopping)
                 throw new HostRuntimeException(HostRuntimeException.Stopping, $"'{id}' is stopping; start it again once it has stopped.");
+            entry.Held = false;
+            entry.Failures = 0;
+            entry.RestartAt = null;
             if (entry.Alive) return Task.FromResult(View(entry));
             Spawn(entry, why);
             view = View(entry);
@@ -292,6 +348,7 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
             entry.Status = BackendStatus.Error;
             entry.Detail = "Its launch could not be built: " + error.Message;
             _env.Audit.Record("runtime", id, "start-failed", error.GetType().Name);
+            ScheduleRestart(entry, _env.Time.GetUtcNow());
             return;
         }
         IHostProcess? process;
@@ -309,6 +366,7 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
             entry.Status = BackendStatus.Error;
             entry.Detail = "It did not start" + (entry.Detail is null ? "." : $": {entry.Detail}");
             _env.Audit.Record("runtime", id, "start-failed", null);
+            ScheduleRestart(entry, _env.Time.GetUtcNow());
             return;
         }
         entry.Process = process;
@@ -317,6 +375,8 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
         entry.Stopping = false;
         entry.StopOverdue = false;
         entry.Adopted = false;
+        entry.Group = null;
+        entry.RestartAt = null;
         entry.Status = BackendStatus.Starting;
         entry.Detail = null;
         entry.StartedAt = _env.Time.GetUtcNow();
@@ -333,21 +393,33 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
         _env.Host.Files.ReplaceAtomically(_env.Host.Path(StatePath(id)),
             JsonSerializer.Serialize(new ProcessState(process.Id, process.CreatedUtcTicks, entry.StartedAt.Value), NodeStateStore.Json));
         OpenLog(entry);
+        var marker = GroupMarker(entry.Registration);
+        var quiet = Quiet(entry.Registration);
+        var distro = entry.Registration.WslDistro;
         if (spec.StandardOutput == StdioMode.Pipe)
         {
-            process.OutputLine += line => { if (line is not null) Remember(entry, line); };
+            process.OutputLine += line =>
+            {
+                if (line is null) return;
+                if (marker is not null && distro is not null
+                    && RuntimeRecipes.TryParseWslProcessMarker(line, marker, out var groupPid, out var groupStart))
+                    Announced(entry, process, new WslGroup(distro, groupPid, groupStart));
+                else if (!quiet) Remember(entry, line);
+            };
             process.BeginOutputReadLine();
         }
         if (spec.StandardError == StdioMode.Pipe)
         {
-            process.ErrorLine += line => { if (line is not null) Remember(entry, line); };
+            process.ErrorLine += line => { if (line is not null && !quiet) Remember(entry, line); };
             process.BeginErrorReadLine();
         }
+        // Read before the exit handler can reap (and dispose) a process that ends at once.
+        var pid = process.Id;
+        _env.Audit.Record("runtime", id, "started", $"pid {pid}; {why}");
+        _env.Log.Info($"Runtime {id} started (PID {pid}, {why}).");
         process.EnableRaisingEvents = true;
         process.Exited += (_, _) => OnExited(entry, process);
         if (process.HasExited) OnExited(entry, process);
-        _env.Audit.Record("runtime", id, "started", $"pid {process.Id}; {why}");
-        _env.Log.Info($"Runtime {id} started (PID {process.Id}, {why}).");
     }
 
     private void OnExited(Entry entry, IHostProcess process)
@@ -365,11 +437,19 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
             {
             }
             var expected = entry.Stopping || entry.StopOverdue;
+            var startedAt = entry.StartedAt;
+            var group = entry.Group;
             // Written before the reap closes the runtime's log file.
             Remember(entry, $"[leaf-node] exited{(code is null ? "" : $" with code {code}")}");
             ReapAndForget(entry);
             entry.Status = expected ? BackendStatus.Stopped : BackendStatus.Error;
             entry.Detail = expected ? null : $"It exited{(code is null ? "" : $" with code {code}")}.";
+            if (!expected)
+            {
+                // The wrapper is gone; what it started in WSL may not be. Stopped before anything starts again.
+                if (group is not null) entry.Cleanup = StopGroupAsync(entry.Registration.Id, group);
+                ScheduleRestart(entry, _env.Time.GetUtcNow(), startedAt);
+            }
             view = View(entry);
         }
         _env.Audit.Record("runtime", entry.Registration.Id, entry.Status == BackendStatus.Stopped ? "stopped" : "exited", null);
@@ -400,10 +480,26 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
         IHostProcess? process;
         int pid;
         long created;
+        WslGroup? group;
         lock (_gate)
         {
-            if (!_entries.TryGetValue(id, out entry) || !entry.Managed || !entry.Alive) return;
+            if (!_entries.TryGetValue(id, out entry) || !entry.Managed) return;
+            entry.Held = true;
+            entry.RestartAt = null;
+            if (!entry.Alive) return;
             entry.Stopping = true;
+            group = entry.Group;
+        }
+        // In WSL the server's process group is stopped first: ending wsl.exe alone leaves it running (node zero did the same).
+        if (group is not null) await StopGroupAsync(id, group);
+        lock (_gate)
+        {
+            if (!entry.Alive || !entry.Stopping)
+            {
+                // Its exit, seen while the group stopped, already reaped it.
+                _env.Log.Info($"Runtime {id} stopped ({why}).");
+                return;
+            }
             // What this stop stops: only that process (or, adopted, that pid and creation time) is reaped below.
             process = entry.Process;
             pid = entry.Pid;
@@ -519,7 +615,13 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
     public async Task<int> StopAllManagedAsync(string why)
     {
         List<string> ids;
-        lock (_gate) ids = _entries.Values.Where(e => e.Managed && e.Alive).Select(e => e.Registration.Id).ToList();
+        lock (_gate)
+        {
+            // Nothing is kept up after kill-all, a revoke or an unpair, not even what is waiting for its restart.
+            foreach (var entry in _entries.Values.Where(e => e.Managed))
+                (entry.Held, entry.RestartAt) = (true, null);
+            ids = _entries.Values.Where(e => e.Managed && e.Alive).Select(e => e.Registration.Id).ToList();
+        }
         foreach (var id in ids) await StopCoreAsync(id, why);
         return ids.Count;
     }
@@ -611,9 +713,12 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
                 var stillGone = adoptedGone && entry.Process is null && entry.Pid == gonePid && entry.Created == goneCreated;
                 if (stillGone)
                 {
+                    var group = entry.Group;
                     ReapAndForget(entry);
                     entry.Status = BackendStatus.Error;
                     entry.Detail = "It exited while Leaf Node was not watching it.";
+                    if (group is not null) entry.Cleanup = StopGroupAsync(registration.Id, group);
+                    ScheduleRestart(entry, _env.Time.GetUtcNow());
                 }
                 else if (!entry.Managed)
                 {
@@ -638,6 +743,109 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
                 if ((entry.Status, entry.Detail) != before) changed = View(entry);
             }
             if (changed is not null) Raise(changed);
+        }
+        await KeepUpAsync();
+    }
+
+    // ================================================================= keeping runtimes up (slice 1b)
+
+    /// <summary>
+    /// The agent says whether the node is paired: runtimes are kept up only while it is. Turning it on is a fresh start
+    /// (a new pairing, an adoption): what a revoke, an unpair or kill-all held down is kept up again.
+    /// </summary>
+    public async Task SetKeepUpAsync(bool on)
+    {
+        lock (_gate)
+        {
+            if (_keepUp == on) return;
+            _keepUp = on;
+            if (on)
+                foreach (var entry in _entries.Values)
+                    (entry.Held, entry.Failures, entry.RestartAt) = (false, 0, null);
+        }
+        if (on) await KeepUpAsync();
+    }
+
+    /// <summary>Starts each kept runtime that should run and does not, once its restart delay passed.</summary>
+    public async Task KeepUpAsync()
+    {
+        List<Entry> due;
+        var now = _env.Time.GetUtcNow();
+        lock (_gate)
+        {
+            if (!_keepUp) return;
+            due = _entries.Values.Where(e => ShouldRun(e) && (e.RestartAt is null || e.RestartAt <= now)).ToList();
+        }
+        foreach (var entry in due)
+        {
+            if (entry.Cleanup is { } cleanup)
+            {
+                try { await cleanup.WaitAsync(TimeSpan.FromSeconds(15)); }
+                catch (Exception error) when (error is TimeoutException or OperationCanceledException) { }
+                entry.Cleanup = null;
+            }
+            HostRuntime? view = null;
+            lock (_gate)
+            {
+                if (_keepUp && ShouldRun(entry) && _entries.TryGetValue(entry.Registration.Id, out var current) && current == entry)
+                {
+                    var restart = entry.Failures > 0;
+                    Spawn(entry, restart ? "kept running: started again after it exited" : "kept running");
+                    view = View(entry);
+                }
+            }
+            if (view is not null) Raise(view);
+        }
+    }
+
+    private static bool ShouldRun(Entry entry)
+        => entry is { Managed: true, Alive: false, Stopping: false, Held: false, Registration: { KeepRunning: true, Enabled: true } };
+
+    /// <summary>A kept runtime that exited or did not start: started again after 2 s, doubling to 5 min while it fails soon.</summary>
+    private void ScheduleRestart(Entry entry, DateTimeOffset now, DateTimeOffset? startedAt = null)
+    {
+        if (!entry.Registration.KeepRunning || entry.Held) return;
+        entry.Failures = startedAt is { } started && now - started >= StableRun ? 1 : entry.Failures + 1;
+        var (first, longest) = _env.RuntimeRestart;
+        var delay = TimeSpan.FromTicks(Math.Min(longest.Ticks, first.Ticks << Math.Min(entry.Failures - 1, 20)));
+        entry.RestartAt = now + delay;
+        entry.Detail = (entry.Detail ?? "It stopped.") + $" Leaf Node starts it again in {Math.Ceiling(delay.TotalSeconds):0} s.";
+        _env.Log.Warn($"Runtime {entry.Registration.Id}: {entry.Detail}");
+    }
+
+    /// <summary>The wrapper announced its WSL process group: kept with the process state, for a stop after an agent restart.</summary>
+    private void Announced(Entry entry, IHostProcess process, WslGroup group)
+    {
+        lock (_gate)
+        {
+            if (entry.Process != process) return;
+            entry.Group = group;
+            try
+            {
+                _env.Host.Files.ReplaceAtomically(_env.Host.Path(StatePath(entry.Registration.Id)), JsonSerializer.Serialize(
+                    new ProcessState(entry.Pid, entry.Created, entry.StartedAt ?? _env.Time.GetUtcNow(), group), NodeStateStore.Json));
+            }
+            catch (IOException error)
+            {
+                _env.Log.Warn($"Runtime {entry.Registration.Id}: its WSL process group was not saved ({error.Message}).");
+            }
+        }
+        Remember(entry, $"[leaf-node] WSL process group {group.Pid} in {group.Distro}");
+    }
+
+    /// <summary>Stops a WSL process group with the shared stop script (only while its leader is still that process).</summary>
+    private async Task StopGroupAsync(string id, WslGroup group)
+    {
+        try
+        {
+            using var stop = _helper(RuntimeRecipes.WslProcessGroupStop(group.Distro, group.Pid, group.StartTime, $"leaf-node runtime {id} stop"));
+            if (stop is null) return;
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            await stop.WaitForExitAsync(timeout.Token);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            _env.Log.Warn($"Runtime {id}: its WSL process group did not stop cleanly ({error.Message}).");
         }
     }
 

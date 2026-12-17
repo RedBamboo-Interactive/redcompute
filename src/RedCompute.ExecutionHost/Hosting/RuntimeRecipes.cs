@@ -52,6 +52,22 @@ public sealed record LocalWslRecipe
     public int? BackendPort { get; init; }
 }
 
+/// <summary>What a Kev sidecar launch is built from: node zero's config, or the runtime a node carried from it.</summary>
+public sealed record KevRecipe
+{
+    /// <summary>The WSL distribution to run in, or null for the native <c>cmd.exe</c> launch.</summary>
+    public string? WslDistro { get; init; }
+
+    /// <summary>The owner's command that starts the sidecar (config <c>LaunchCommand</c>).</summary>
+    public string? LaunchCommand { get; init; }
+
+    /// <summary><c>KEV_MERGE</c> (config extra <c>MergeLora</c>).</summary>
+    public bool MergeLora { get; init; }
+
+    /// <summary><c>KEV_DTYPE</c> (config extra <c>Dtype</c>; <c>bfloat16</c> when null).</summary>
+    public string? Dtype { get; init; }
+}
+
 /// <summary>
 /// The shared launch recipes (Phase 4, design 2.4): the one place a ComfyUI or LocalWsl command line
 /// is built. Node zero's providers launch what these return; Leaf Node will build its managed
@@ -328,6 +344,121 @@ public static class RuntimeRecipes
     /// <summary>A value for inside single quotes in a bash command (each quote closed, escaped, reopened).</summary>
     public static string ShellLiteral(string value)
         => value.Replace("'", "'\"'\"'", StringComparison.Ordinal);
+
+    // ---- Kev (the decision sidecar) --------------------------------------------------------------
+
+    /// <summary>The line Kev's WSL wrapper prints with the sidecar's process group and start time.</summary>
+    public const string KevProcessMarker = "REDCOMPUTE_KEV_PROCESS=";
+
+    /// <summary>
+    /// The Kev sidecar launch: the owner's configured command (config <c>LaunchCommand</c>), in WSL with
+    /// <c>KEV_MERGE</c>/<c>KEV_DTYPE</c> exported and its process group announced, or through <c>cmd.exe</c>.
+    /// Uncontained, as the sidecar always ran (design section 6).
+    /// </summary>
+    public static HostSpawnSpec Kev(KevRecipe recipe)
+    {
+        if (string.IsNullOrWhiteSpace(recipe.LaunchCommand))
+            throw new ArgumentException("Kev has no launch command.", nameof(recipe));
+        var merge = recipe.MergeLora ? "1" : "0";
+        var dtype = recipe.Dtype ?? "bfloat16";
+        if (string.IsNullOrWhiteSpace(recipe.WslDistro))
+        {
+            return new HostSpawnSpec
+            {
+                FileName = "cmd.exe",
+                RawArguments = $"/d /s /c \"{recipe.LaunchCommand.Replace("\"", "\\\"", StringComparison.Ordinal)}\"",
+                EnvironmentOverlay = new Dictionary<string, string> { ["KEV_MERGE"] = merge, ["KEV_DTYPE"] = dtype },
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                StandardOutput = StdioMode.Pipe,
+                StandardError = StdioMode.Pipe,
+                Containment = ContainmentMode.None,
+                OwnerLabel = "kev",
+            };
+        }
+
+        var encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(recipe.LaunchCommand));
+        var dollar = ((char)36).ToString();
+        var wrapper =
+            "set -euo pipefail; " +
+            $"export KEV_MERGE={merge}; " +
+            $"export KEV_DTYPE='{ShellLiteral(dtype)}'; " +
+            $"command={dollar}(printf '%s' '{encoded}' | base64 -d); " +
+            $"setsid bash -lc \"exec {dollar}command\" & child={dollar}!; " +
+            $"start={dollar}(awk '{{print {dollar}22}}' \"/proc/{dollar}child/stat\"); " +
+            $"printf '{KevProcessMarker}%s:%s\n' \"{dollar}child\" \"{dollar}start\"; " +
+            "cleanup() { " +
+            $"current={dollar}(awk '{{print {dollar}22}}' \"/proc/{dollar}child/stat\" 2>/dev/null || true); " +
+            $"[ \"{dollar}current\" = \"{dollar}start\" ] && kill -TERM -- \"-{dollar}child\" 2>/dev/null || true; }}; " +
+            $"trap cleanup TERM INT EXIT; wait \"{dollar}child\"";
+        return new HostSpawnSpec
+        {
+            FileName = "wsl.exe",
+            ArgumentList = ["-d", recipe.WslDistro, "--", "bash", "-lc", wrapper],
+            CreateNoWindow = true,
+            UseShellExecute = false,
+            StandardOutput = StdioMode.Pipe,
+            StandardError = StdioMode.Pipe,
+            Containment = ContainmentMode.None,
+            OwnerLabel = "kev",
+        };
+    }
+
+    // ---- WSL process groups (LocalWsl and Kev) ---------------------------------------------------
+
+    /// <summary>
+    /// Reads a WSL wrapper's announcement (<see cref="LocalWslProcessMarker"/>, <see cref="KevProcessMarker"/>):
+    /// <c>&lt;marker&gt;&lt;pid&gt;:&lt;start time in clock ticks&gt;</c>.
+    /// </summary>
+    public static bool TryParseWslProcessMarker(string line, string marker, out int pid, out string startTime)
+    {
+        pid = 0;
+        startTime = "";
+        if (!line.StartsWith(marker, StringComparison.Ordinal)) return false;
+        var parts = line[marker.Length..].Split(':', 2);
+        if (parts.Length != 2 || !int.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out pid)
+            || pid <= 1 || parts[1].Length == 0 || !parts[1].All(char.IsAsciiDigit))
+        {
+            pid = 0;
+            return false;
+        }
+        startTime = parts[1];
+        return true;
+    }
+
+    /// <summary>
+    /// Stops a WSL process group a wrapper announced, only while its leader is still that process (same start time):
+    /// TERM to the group, up to 2.5 s, then KILL. Killing <c>wsl.exe</c> alone leaves the Linux side running.
+    /// </summary>
+    public static string WslProcessGroupStopScript(int pid, string startTime)
+    {
+        if (pid <= 1 || startTime.Length == 0 || !startTime.All(char.IsAsciiDigit))
+            throw new ArgumentException("Invalid owned WSL process identity");
+
+        var dollar = ((char)36).ToString();
+        return
+            $"pid={pid}; expected={startTime}; " +
+            $"current={dollar}(awk '{{print {dollar}22}}' \"/proc/{dollar}pid/stat\" 2>/dev/null || true); " +
+            $"if [ \"{dollar}current\" = \"{dollar}expected\" ]; then " +
+            $"kill -TERM -- \"-{dollar}pid\" 2>/dev/null || true; " +
+            "for i in 1 2 3 4 5 6 7 8 9 10; do " +
+            $"kill -0 -- \"-{dollar}pid\" 2>/dev/null || exit 0; sleep 0.25; done; " +
+            $"current={dollar}(awk '{{print {dollar}22}}' \"/proc/{dollar}pid/stat\" 2>/dev/null || true); " +
+            $"[ \"{dollar}current\" = \"{dollar}expected\" ] && kill -KILL -- \"-{dollar}pid\" 2>/dev/null || true; fi";
+    }
+
+    /// <summary>The <c>wsl.exe</c> launch of <see cref="WslProcessGroupStopScript"/>.</summary>
+    public static HostSpawnSpec WslProcessGroupStop(string distro, int pid, string startTime, string ownerLabel) => new()
+    {
+        FileName = "wsl.exe",
+        ArgumentList = ["-d", distro, "--", "bash", "-lc", WslProcessGroupStopScript(pid, startTime)],
+        CreateNoWindow = true,
+        UseShellExecute = false,
+        StandardOutput = StdioMode.Pipe,
+        StandardError = StdioMode.Pipe,
+        Containment = ContainmentMode.None,
+        OwnerLabel = ownerLabel,
+    };
 
     // ---- shared ----------------------------------------------------------------------------------
 

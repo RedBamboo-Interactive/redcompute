@@ -42,8 +42,6 @@ public sealed class KevOwnedProcess
 
 public sealed class KevProcessController : IKevProcessController
 {
-    private const string Marker = "REDCOMPUTE_KEV_PROCESS=";
-
     private readonly IExecutionHost _host;
 
     public KevProcessController(IExecutionHost? host = null)
@@ -72,37 +70,10 @@ public sealed class KevProcessController : IKevProcessController
             throw new PlatformNotSupportedException(PlatformSupport.LocalBackendUnsupported("Launching Kev"));
 
         if (string.IsNullOrWhiteSpace(config.WslDistro))
-            return StartNative(config.LaunchCommand, log, config);
+            return StartNative(config, log);
 
-        var encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(config.LaunchCommand));
-        var merge = ExtraBool(config, "MergeLora", false) ? "1" : "0";
-        var dtype = ExtraString(config, "Dtype") ?? "bfloat16";
-        var dollar = ((char)36).ToString();
-        var wrapper =
-            "set -euo pipefail; " +
-            $"export KEV_MERGE={merge}; " +
-            $"export KEV_DTYPE='{ShellLiteral(dtype)}'; " +
-            $"command={dollar}(printf '%s' '{encoded}' | base64 -d); " +
-            $"setsid bash -lc \"exec {dollar}command\" & child={dollar}!; " +
-            $"start={dollar}(awk '{{print {dollar}22}}' \"/proc/{dollar}child/stat\"); " +
-            $"printf '{Marker}%s:%s\n' \"{dollar}child\" \"{dollar}start\"; " +
-            "cleanup() { " +
-            $"current={dollar}(awk '{{print {dollar}22}}' \"/proc/{dollar}child/stat\" 2>/dev/null || true); " +
-            $"[ \"{dollar}current\" = \"{dollar}start\" ] && kill -TERM -- \"-{dollar}child\" 2>/dev/null || true; }}; " +
-            $"trap cleanup TERM INT EXIT; wait \"{dollar}child\"";
-
-        // Uncontained, as the sidecar always ran (design section 6).
-        var process = LaunchServerProcess(new HostSpawnSpec
-            {
-                FileName = "wsl.exe",
-                ArgumentList = ["-d", config.WslDistro, "--", "bash", "-lc", wrapper],
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                StandardOutput = StdioMode.Pipe,
-                StandardError = StdioMode.Pipe,
-                Containment = ContainmentMode.None,
-                OwnerLabel = "kev",
-            })
+        // Uncontained, as the sidecar always ran (design section 6); the shared recipe builds the wrapper.
+        var process = LaunchServerProcess(RuntimeRecipes.Kev(Recipe(config)))
             ?? throw new InvalidOperationException("wsl.exe did not start");
         var owned = new TaskCompletionSource<(int Pid, string StartTime)>(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -110,7 +81,7 @@ public sealed class KevProcessController : IKevProcessController
         process.OutputLine += line =>
         {
             if (line is null) return;
-            if (TryParseMarker(line, out var pid, out var startTime))
+            if (RuntimeRecipes.TryParseWslProcessMarker(line, RuntimeRecipes.KevProcessMarker, out var pid, out var startTime))
                 owned.TrySetResult((pid, startTime));
             // Other output is drained but not forwarded: a sidecar may print
             // request bodies containing raw decision state.
@@ -146,17 +117,7 @@ public sealed class KevProcessController : IKevProcessController
                 owned.WslProcessGroupId is { } pid &&
                 owned.WslStartTime is { } startTime)
             {
-                using var stop = LaunchStopProcess(new HostSpawnSpec
-                {
-                    FileName = "wsl.exe",
-                    ArgumentList = ["-d", owned.WslDistro, "--", "bash", "-lc", BuildWslStopScript(pid, startTime)],
-                    CreateNoWindow = true,
-                    UseShellExecute = false,
-                    StandardOutput = StdioMode.Pipe,
-                    StandardError = StdioMode.Pipe,
-                    Containment = ContainmentMode.None,
-                    OwnerLabel = "kev-stop",
-                });
+                using var stop = LaunchStopProcess(RuntimeRecipes.WslProcessGroupStop(owned.WslDistro, pid, startTime, "kev-stop"));
                 if (stop is not null)
                     await stop.WaitForExitAsync(ct);
             }
@@ -185,40 +146,20 @@ public sealed class KevProcessController : IKevProcessController
     }
 
     internal static string BuildWslStopScript(int pid, string startTime)
-    {
-        if (pid <= 1 || !startTime.All(char.IsDigit))
-            throw new ArgumentException("Invalid owned WSL process identity");
+        => RuntimeRecipes.WslProcessGroupStopScript(pid, startTime);
 
-        var dollar = ((char)36).ToString();
-        return
-            $"pid={pid}; expected={startTime}; " +
-            $"current={dollar}(awk '{{print {dollar}22}}' \"/proc/{dollar}pid/stat\" 2>/dev/null || true); " +
-            $"if [ \"{dollar}current\" = \"{dollar}expected\" ]; then " +
-            $"kill -TERM -- \"-{dollar}pid\" 2>/dev/null || true; " +
-            "for i in 1 2 3 4 5 6 7 8 9 10; do " +
-            $"kill -0 -- \"-{dollar}pid\" 2>/dev/null || exit 0; sleep 0.25; done; " +
-            $"current={dollar}(awk '{{print {dollar}22}}' \"/proc/{dollar}pid/stat\" 2>/dev/null || true); " +
-            $"[ \"{dollar}current\" = \"{dollar}expected\" ] && kill -KILL -- \"-{dollar}pid\" 2>/dev/null || true; fi";
-    }
-
-    private KevOwnedProcess StartNative(string command, Action<string> log, ProviderConfig config)
+    /// <summary>The shared recipe's input from this provider's config.</summary>
+    internal static KevRecipe Recipe(ProviderConfig config) => new()
     {
-        var process = LaunchServerProcess(new HostSpawnSpec
-            {
-                FileName = "cmd.exe",
-                RawArguments = $"/d /s /c \"{command.Replace("\"", "\\\"", StringComparison.Ordinal)}\"",
-                EnvironmentOverlay = new Dictionary<string, string>
-                {
-                    ["KEV_MERGE"] = ExtraBool(config, "MergeLora", false) ? "1" : "0",
-                    ["KEV_DTYPE"] = ExtraString(config, "Dtype") ?? "bfloat16",
-                },
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                StandardOutput = StdioMode.Pipe,
-                StandardError = StdioMode.Pipe,
-                Containment = ContainmentMode.None,
-                OwnerLabel = "kev",
-            })
+        WslDistro = string.IsNullOrWhiteSpace(config.WslDistro) ? null : config.WslDistro,
+        LaunchCommand = config.LaunchCommand,
+        MergeLora = ExtraBool(config, "MergeLora", false),
+        Dtype = ExtraString(config, "Dtype"),
+    };
+
+    private KevOwnedProcess StartNative(ProviderConfig config, Action<string> log)
+    {
+        var process = LaunchServerProcess(RuntimeRecipes.Kev(Recipe(config)))
             ?? throw new InvalidOperationException("configured Kev process did not start");
         // Drain child output without relaying possible raw decision state.
         process.OutputLine += _ => { };
@@ -226,20 +167,6 @@ public sealed class KevProcessController : IKevProcessController
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
         return new KevOwnedProcess(process, null, null, null);
-    }
-
-    private static bool TryParseMarker(string line, out int pid, out string startTime)
-    {
-        pid = 0;
-        startTime = "";
-        if (!line.StartsWith(Marker, StringComparison.Ordinal))
-            return false;
-        var parts = line[Marker.Length..].Split(':', 2);
-        if (parts.Length != 2 || !int.TryParse(parts[0], out pid) ||
-            pid <= 1 || !parts[1].All(char.IsDigit))
-            return false;
-        startTime = parts[1];
-        return true;
     }
 
     private static string? ExtraString(ProviderConfig config, string key)
@@ -257,7 +184,4 @@ public sealed class KevProcessController : IKevProcessController
         var value = ExtraString(config, key);
         return bool.TryParse(value, out var parsed) ? parsed : fallback;
     }
-
-    private static string ShellLiteral(string value)
-        => value.Replace("'", "'\"'\"'", StringComparison.Ordinal);
 }
