@@ -22,8 +22,12 @@ public interface IReceiverInstallerRunner
     /// <summary>The bytes at <paramref name="url"/> (HTTPS only, redirects too), at most <paramref name="maxBytes"/>.</summary>
     Task<byte[]> DownloadAsync(Uri url, int maxBytes, CancellationToken ct);
 
-    /// <summary>Runs the installer script at <paramref name="script"/> for <paramref name="layout"/> in server mode.</summary>
-    Task<ReceiverInstallerResult> RunInstallerAsync(string script, ReceiverLayout layout, string channel, CancellationToken ct);
+    /// <summary>
+    /// Runs the installer script at <paramref name="script"/> for <paramref name="layout"/> in server mode, with
+    /// <c>REDLEAF_PUBLIC_ORIGIN</c> set to <paramref name="publicOrigin"/> when the owner gave this machine a domain.
+    /// </summary>
+    Task<ReceiverInstallerResult> RunInstallerAsync(string script, ReceiverLayout layout, string channel, string? publicOrigin,
+        CancellationToken ct);
 
     /// <summary>Has the receiver issue a setup code if it has none (<c>redleaf-server setup-code</c>); true when the helper succeeded.</summary>
     Task<bool> IssueSetupCodeAsync(ReceiverLayout layout, CancellationToken ct);
@@ -88,7 +92,8 @@ public sealed class LinuxReceiverInstallerRunner : IReceiverInstallerRunner
         return buffer.ToArray();
     }
 
-    public async Task<ReceiverInstallerResult> RunInstallerAsync(string script, ReceiverLayout layout, string channel, CancellationToken ct)
+    public async Task<ReceiverInstallerResult> RunInstallerAsync(string script, ReceiverLayout layout, string channel, string? publicOrigin,
+        CancellationToken ct)
     {
         var start = new ProcessStartInfo("/bin/sh")
         {
@@ -105,6 +110,8 @@ public sealed class LinuxReceiverInstallerRunner : IReceiverInstallerRunner
         start.Environment["XDG_DATA_HOME"] = layout.DataHome;
         start.Environment["REDLEAF_QUIET_SETUP_CODE"] = "1";
         if (channel != LeafTransferChannels.Nightly) start.Environment["REDLEAF_CHANNEL"] = channel;
+        if (publicOrigin is not null) start.Environment["REDLEAF_PUBLIC_ORIGIN"] = publicOrigin;
+        else start.Environment.Remove("REDLEAF_PUBLIC_ORIGIN");
         return await RunAsync(start, InstallTimeout, ct);
     }
 

@@ -153,6 +153,9 @@ public sealed class TransferHost : IAsyncDisposable
             ["os"] = _options.Os,
             ["arch"] = _options.Arch,
             ["agentVersion"] = AgentIdentity.Version,
+            // The owner's server domain (leaf-node install --domain), to prefill the new server's address; the source
+            // proves it before trusting it. Null when none was given.
+            ["publicOrigin"] = NodePublicOrigin.Load(_paths)?.Origin,
             ["receiver"] = receiver,
             ["operation"] = Current?.ToJson(),
         };
@@ -269,7 +272,10 @@ public sealed class TransferHost : IAsyncDisposable
             await File.WriteAllBytesAsync(script, installer, ct);
             if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             Directory.CreateDirectory(layout.DataHome);
-            var result = await _runner.RunInstallerAsync(script, layout, request.Channel, ct);
+            // The owner's server domain: the receiver's service gets it as its public origin, as server provisioning does.
+            var publicOrigin = NodePublicOrigin.Load(_paths)?.Origin;
+            if (publicOrigin is not null) layout.WritePublicOrigin(publicOrigin);
+            var result = await _runner.RunInstallerAsync(script, layout, request.Channel, publicOrigin, ct);
             if (result.ExitCode != 0)
             {
                 Fail(operation, LeafTransferErrors.InstallFailed,

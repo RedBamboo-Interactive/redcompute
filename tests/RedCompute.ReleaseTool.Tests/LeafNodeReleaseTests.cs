@@ -257,8 +257,27 @@ public sealed class LeafNodeReleaseTests
 
         var code = Code(script, '#', "say ");
         AssertOnlyInstallAndUninstall(code, "\"$work/leaf-node/leaf-node\" install \"$@\"", "exec \"$agent\" uninstall");
-        Assert.Equal(["set --", "set -- \"$@\" \"$install_options\"", "set -- \"$@\" --data-root \"$data_root\""],
+        Assert.Equal(["set --", "set -- \"$@\" \"$install_options\"", "set -- \"$@\" \"$transfer_option\"",
+                "set -- \"$@\" --domain \"$domain\"", "set -- \"$@\" --data-root \"$data_root\""],
             Regex.Matches(code, @"(?m)\bset --[^\r\n]*$").Select(match => match.Value));
+    }
+
+    [Fact]
+    public void The_linux_installers_domain_step_renders_redleafs_managed_caddyfile()
+    {
+        var script = File.ReadAllText(Path.Combine(RepositoryRoot(), "release", "leaf-node", "leaf-node-install.sh"));
+        // The same managed marker and site block as RedLeaf's provision-server.sh, so its repair commands recognize it.
+        Assert.Contains("managed='# Managed by RedLeaf server provisioning.'", script, StringComparison.Ordinal);
+        Assert.Contains("$1 {\n\treverse_proxy 127.0.0.1:18804 {\n\t\theader_up -Cf-*\n\t\theader_up -Forwarded\n"
+            + "\t\theader_up -X-Original-For\n\t\theader_up -X-Original-Proto\n\t}\n}\nCADDY", script, StringComparison.Ordinal);
+        // Only the HTTPS step runs as root, a foreign Caddyfile is never replaced, and a firewall that is off stays off.
+        Assert.Single(Regex.Matches(script, @"\bsudo sh -s\b"));
+        Assert.Contains("belongs to another setup; nothing was changed", script, StringComparison.Ordinal);
+        Assert.DoesNotContain("ufw --force enable", script, StringComparison.Ordinal);
+        // The name is checked, and must resolve here, before anything is installed.
+        Assert.True(script.IndexOf("  check_public_dns\n", StringComparison.Ordinal)
+                    < script.IndexOf("\"$work/leaf-node/leaf-node\" install", StringComparison.Ordinal));
+        Assert.True(script.IndexOf("  check_public_dns\n", StringComparison.Ordinal) > 0);
     }
 
     [Fact]

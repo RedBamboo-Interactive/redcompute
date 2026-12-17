@@ -29,6 +29,29 @@ public sealed record ReceiverLayout(string DataHome, string UserHome)
     public string UnitFile => Path.Combine(UserHome, ".config", "systemd", "user", "redleaf.service");
     public string ServerEntry => Path.Combine(UserHome, ".local", "libexec", "redleaf-server");
 
+    /// <summary>
+    /// The user unit's drop-in that gives the receiver its public origin, at the same place and with the same content as
+    /// RedLeaf's <c>provision-server.sh</c> (<c>write_public_origin</c>), so its <c>--repair-public-origin</c> keeps working.
+    /// </summary>
+    public string PublicOriginDropIn => Path.Combine(UserHome, ".config", "systemd", "user", "redleaf.service.d",
+        "20-redleaf-public-origin.conf");
+
+    /// <summary>Exactly what <c>provision-server.sh</c> writes for <paramref name="origin"/>.</summary>
+    public static string PublicOriginDropInText(string origin) => $"[Service]\nEnvironment=REDLEAF_PUBLIC_ORIGIN={origin}\n";
+
+    /// <summary>
+    /// Writes <see cref="PublicOriginDropIn"/> for <paramref name="origin"/> unless it already says exactly that (owner-only
+    /// temporary file, renamed over it). Only called for this node's own receiver (no foreign installation).
+    /// </summary>
+    public void WritePublicOrigin(string origin)
+    {
+        var text = PublicOriginDropInText(origin);
+        var file = PublicOriginDropIn;
+        if (File.Exists(file) && File.ReadAllText(file) == text) return;
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        Core.Storage.DurableFile.WriteAllText(file, text);
+    }
+
     /// <summary>The line the installer renders into <see cref="ServerEntry"/> for this data home (Python's <c>repr</c> of a plain path).</summary>
     public string EmbeddedDataHomeLine => $"DATA_HOME = '{DataHome}'";
 

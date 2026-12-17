@@ -28,6 +28,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
           leaf-node unpair
           leaf-node install [--data-root <empty absolute folder>] [--keep-running-when-logged-out]
                 [--allow-leaf-transfer | --disallow-leaf-transfer]   (let your Leaf move its server to this machine; Linux)
+                [--domain <host> | --no-domain]   (this server's public HTTPS name; leaf-node-install.sh --domain also sets up Caddy)
           leaf-node uninstall
           leaf-node run              (Leaf Node in the background; started by install)
           leaf-node stop | kill-all | logs [--lines N] | version
@@ -607,6 +608,9 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
         var allowTransfer = options.ContainsKey("allow-leaf-transfer");
         if (allowTransfer && options.ContainsKey("disallow-leaf-transfer"))
             throw new NodeCommandException("usage", "Choose --allow-leaf-transfer or --disallow-leaf-transfer, not both.", NodeExitCodes.Usage);
+        if (options.ContainsKey("domain") && (options.ContainsKey("no-domain")
+                                              || Transfer.NodePublicOrigin.NormalizeDomain(options["domain"]) is null))
+            throw new NodeCommandException("usage", "Use --domain <host> with a DNS name such as leaf.example.com, or --no-domain.", NodeExitCodes.Usage);
         // An upgrade (or a reinstall): the running agent stops first, so the new one can take the lock
         // and the version folder it runs from can be replaced.
         if (await ControlClient.SendAsync(env.Paths, new JsonObject { ["verb"] = "stop" }, ct: ct) is not null)
@@ -616,6 +620,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
         }
         var installer = new NodeInstaller(env.Paths, env.Host, Platform(), env.Log);
         ApplyLeafTransferPermission(options);
+        var origin = ApplyPublicOrigin(options);
         var executable = installer.Install(AppContext.BaseDirectory, AgentIdentity.Version, options.ContainsKey("keep-running-when-logged-out"));
         output.WriteLine($"Installed leaf-node {AgentIdentity.Version} ({executable}); it starts at logon and is running now.");
         output.WriteLine($"Node data folder: {env.Paths.Data}");
@@ -623,9 +628,35 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
             output.WriteLine(OperatingSystem.IsLinux()
                 ? "Leaf transfers: allowed. During a transfer your Leaf may install a receiver RedLeaf beside leaf-node."
                 : "Leaf transfers: allowed, but only Linux machines can receive a Leaf for now.");
+        if (origin is not null)
+            output.WriteLine($"Public address: {origin.Origin}. A Leaf transferred to this machine is reached there.");
         if (env.StateStore.Load().Pairing is null)
             output.WriteLine("Next: leaf-node pair --server https://<leaf address> --code <code from Leaf>");
         return NodeExitCodes.Ok;
+    }
+
+    /// <summary>
+    /// <c>--domain &lt;host&gt;</c> records this machine's public HTTPS name (<see cref="Transfer.NodePublicOrigin"/>),
+    /// <c>--no-domain</c> forgets it, neither keeps it. Checked before anything is installed. Returns the one in force.
+    /// </summary>
+    internal Transfer.NodePublicOriginState? ApplyPublicOrigin(IReadOnlyDictionary<string, string?> options)
+    {
+        var hasDomain = options.TryGetValue("domain", out var text);
+        if (hasDomain && options.ContainsKey("no-domain"))
+            throw new NodeCommandException("usage", "Choose --domain <host> or --no-domain, not both.", NodeExitCodes.Usage);
+        if (hasDomain)
+        {
+            var domain = Transfer.NodePublicOrigin.NormalizeDomain(text)
+                         ?? throw new NodeCommandException("usage", $"'{text}' is not a server name: give a DNS name such as leaf.example.com.",
+                             NodeExitCodes.Usage);
+            if (Transfer.NodePublicOrigin.Set(env.Host, env.Paths, domain, env.Time.GetUtcNow()))
+                env.Audit.Record("local", "public-origin-set", "done", domain);
+        }
+        else if (options.ContainsKey("no-domain") && Transfer.NodePublicOrigin.Clear(env.Paths))
+        {
+            env.Audit.Record("local", "public-origin-clear", "done");
+        }
+        return Transfer.NodePublicOrigin.Load(env.Paths);
     }
 
     /// <summary>

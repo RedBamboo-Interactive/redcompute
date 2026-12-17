@@ -146,7 +146,54 @@ public sealed class LeafTransferHostTests : AssetStoreRig
         Assert.False(receiver["installed"]!.GetValue<bool>());
         Assert.Null(receiver["version"]);
         Assert.Equal(18804, receiver["port"]!.GetValue<int>());
+        Assert.Null(described["publicOrigin"]); // no server domain given
         Assert.DoesNotContain(_home.Root, described.ToJsonString()); // no local path goes to the server
+    }
+
+    [Fact]
+    public async Task The_owners_server_domain_is_described_and_given_to_the_receiver_it_prepares()
+    {
+        Allow();
+        var commands = new NodeCommands(_home.Environment(), new StringWriter());
+        Assert.Equal("https://leaf.example.com",
+            commands.ApplyPublicOrigin(new Dictionary<string, string?> { ["domain"] = "Leaf.Example.COM" })!.Origin);
+        var session = await StartTransferAsync(serverOffers: true);
+        var described = JsonNode.Parse((await session.CallAsync(LeafTransferProtocol.DescribeMethod, new JsonObject())).GetRawText())!;
+        Assert.Equal("https://leaf.example.com", described["publicOrigin"]!.GetValue<string>());
+
+        await session.CallAsync(LeafTransferProtocol.PrepareReceiverMethod, PrepareParams());
+        Assert.Equal(TransferStates.Succeeded, (await FinishedAsync(session)).State);
+        Assert.Equal("https://leaf.example.com", _runner.PublicOrigins.Single());
+        // The same drop-in RedLeaf's server provisioning writes, so the receiver's service knows its public origin.
+        Assert.Equal("[Service]\nEnvironment=REDLEAF_PUBLIC_ORIGIN=https://leaf.example.com\n", File.ReadAllText(Layout.PublicOriginDropIn));
+        Assert.EndsWith(Path.Combine(".config", "systemd", "user", "redleaf.service.d", "20-redleaf-public-origin.conf"), Layout.PublicOriginDropIn);
+    }
+
+    [Fact]
+    public void The_install_domain_flags_record_keep_and_forget_the_public_origin()
+    {
+        var commands = new NodeCommands(_home.Environment(), new StringWriter());
+        Assert.Null(commands.ApplyPublicOrigin(new Dictionary<string, string?>()));
+        Assert.Equal("leaf.example.com", commands.ApplyPublicOrigin(new Dictionary<string, string?> { ["domain"] = "leaf.example.com" })!.Domain);
+        // An upgrade with neither flag keeps it.
+        Assert.Equal("https://leaf.example.com", commands.ApplyPublicOrigin(new Dictionary<string, string?>())!.Origin);
+        Assert.Null(commands.ApplyPublicOrigin(new Dictionary<string, string?> { ["no-domain"] = null }));
+        Assert.False(File.Exists(NodePublicOrigin.File(_home.Paths)));
+        foreach (var bad in new[] { "localhost", "https://leaf.example.com", "leaf.example.com/x", "-a.example.com", "a..b", "" })
+            Assert.Equal(NodeExitCodes.Usage, Assert.Throws<NodeCommandException>(() =>
+                commands.ApplyPublicOrigin(new Dictionary<string, string?> { ["domain"] = bad })).ExitCode);
+        Assert.Equal(NodeExitCodes.Usage, Assert.Throws<NodeCommandException>(() => commands.ApplyPublicOrigin(
+            new Dictionary<string, string?> { ["domain"] = "leaf.example.com", ["no-domain"] = null })).ExitCode);
+    }
+
+    [Fact]
+    public async Task Install_with_a_bad_domain_is_a_usage_error_before_anything_changes()
+    {
+        var code = await new NodeCommands(_home.Environment(), new StringWriter(), () => new RedCompute.Node.Install.IsolatedInstallPlatform(_home.Paths, _home.Host))
+            .RunAsync(["install", "--domain", "not_a_name", "--allow-leaf-transfer"], CancellationToken.None);
+        Assert.Equal(NodeExitCodes.Usage, code);
+        Assert.False(File.Exists(_home.Paths.TransferPermissionFile));
+        Assert.False(File.Exists(NodePublicOrigin.File(_home.Paths)));
     }
 
     [Fact]
@@ -516,6 +563,7 @@ public sealed class LeafTransferHostTests : AssetStoreRig
         public ConcurrentQueue<string> Channels { get; } = new();
         public ConcurrentQueue<ReceiverLayout> Layouts { get; } = new();
         public ConcurrentQueue<string> Scripts { get; } = new();
+        public ConcurrentQueue<string?> PublicOrigins { get; } = new();
         private volatile bool _installed;
 
         public Task<byte[]> DownloadAsync(Uri url, int maxBytes, CancellationToken ct)
@@ -525,9 +573,11 @@ public sealed class LeafTransferHostTests : AssetStoreRig
             return Task.FromResult(Installer);
         }
 
-        public Task<ReceiverInstallerResult> RunInstallerAsync(string script, ReceiverLayout layout, string channel, CancellationToken ct)
+        public Task<ReceiverInstallerResult> RunInstallerAsync(string script, ReceiverLayout layout, string channel, string? publicOrigin,
+            CancellationToken ct)
         {
             Interlocked.Increment(ref Installs);
+            PublicOrigins.Enqueue(publicOrigin);
             Assert.Equal(Installer, File.ReadAllBytes(script));
             Scripts.Enqueue(script);
             Channels.Enqueue(channel);
