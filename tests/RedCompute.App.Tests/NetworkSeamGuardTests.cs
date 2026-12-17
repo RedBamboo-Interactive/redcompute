@@ -77,6 +77,10 @@ public sealed class NetworkSeamGuardTests
             "RedCompute.Node.Runtimes.RuntimeForwardTarget",
             "RedCompute.Node.Runtimes.RuntimeManager",
         ]),
+        ("node-side: a Leaf transfer. leaf-node reaches the receiver RedLeaf it prepared on its own 127.0.0.1 (no proxy, no redirects) and downloads the official installer from the fixed release prefix, both from the node's own machine", [
+            "RedCompute.Node.Transfer.ReceiverForwardTarget",
+            "RedCompute.Node.Transfer.LinuxReceiverInstallerRunner",
+        ]),
     ];
 
     [Fact]

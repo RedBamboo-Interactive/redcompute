@@ -85,6 +85,12 @@ public sealed class ExecutionHostGuardTests
         ("node-side: leaf-node kills the tree of a runtime it started and re-adopted with no containment tree (Linux), after checking its PID and creation time through the host (the host's KillIdentity reads creation times on Windows only)", [
             "RedCompute.Node.Runtimes.RuntimeManager",
         ]),
+        ("node-side: a Leaf transfer (leaf.transfer.v1) reads the owner's permission file in Leaf Node's data folder, prepares the receiver RedLeaf in the node's own per-user receiver folder (downloads the official installer to a private folder, runs it, reads the release selection, unit and server entry it wrote, the receiver's setup-code file and the free space there) on the machine it runs as", [
+            "RedCompute.Node.Transfer.LeafTransferPermission",
+            "RedCompute.Node.Transfer.LinuxReceiverInstallerRunner",
+            "RedCompute.Node.Transfer.ReceiverLayout",
+            "RedCompute.Node.Transfer.TransferHost",
+        ]),
         // ---- RedCompute's own state under its data root (%LOCALAPPDATA%/RedCompute by default) ----------
         ("server state: the data root resolver (asks the OS for the default folder)", [
             "RedCompute.Core.Storage.ComputeStorage",
