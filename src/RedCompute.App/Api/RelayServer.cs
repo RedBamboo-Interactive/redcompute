@@ -710,6 +710,7 @@ public class RelayServer
         NodeTransferRoutes.Map(_app!, new NodeTransferRoutes(nodes, hub, transferArming, transferProgress, message => _log(message, null)));
         // Transfer ownership, slice 1b: this machine's own leaf-node (the source PC's adoption, the promoted target's retirement).
         LocalNodeRoutes.Map(_app!, new LocalNodeRoutes(LocalLeafNode ?? new LocalLeafNode(), message => _log(message, null)));
+        NodeRuntimeReportRoutes.Map(_app!, new NodeRuntimeReportRoutes(nodes));
 
         broadcaster.RegisterEvent(new WsEventSchema(NodeEvents.StatusEvent,
             "A node's status changed (online, offline, revoked, needs-update, pending-confirmation); transitions only, never per heartbeat",
