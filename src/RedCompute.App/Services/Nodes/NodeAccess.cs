@@ -23,6 +23,12 @@ public enum NodeUse
     /// itself (<c>service:redleaf</c>) on a remote node, nobody else, never node zero. Decided before every other rule.
     /// </summary>
     AssetStore,
+
+    /// <summary>
+    /// Drive a transfer of ownership to it (<c>/nodes/internal/transfer/*</c>, slice 1a): the kernel itself
+    /// (<c>service:redleaf</c>) on a remote node, nobody else, never node zero. Decided before every other rule.
+    /// </summary>
+    LeafTransfer,
 }
 
 /// <summary>
@@ -43,7 +49,7 @@ public static class NodeAccess
         // The storage use first (S8 audit 3, finding 1): node zero's "everyone's" and the owner/admin defaults
         // below never reach it. The kernel already decided who may read the asset; a person, an Agent, a plugin
         // or the anonymous local identity asking for node bytes by id would bypass that decision.
-        if (use == NodeUse.AssetStore)
+        if (use is NodeUse.AssetStore or NodeUse.LeafTransfer)
             return node.Kind == NodeKind.Remote && caller is not null && SettingsEndpoints.IsRedLeafService(caller);
         if (node.Kind == NodeKind.Local) return true;
         if (caller is null) return false;

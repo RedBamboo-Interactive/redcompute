@@ -680,11 +680,16 @@ public class RelayServer
         // S8: the owner's node storage switch as the kernel last set it (off until it does).
         var storage = NodeAssetStorage.Load(ComputeStorage.Current.NodeAssetStorage, message => _log(message, null));
         var projection = _workspaceProjection = KernelWorkspaceProjectionClient.ForLoopback(_config.RedLeafUrl, jwt, inputQueueStore);
+        // Transfer ownership (slice 1a): the nodes the kernel armed for a transfer, and what their TransferHosts reported.
+        var transferArming = new NodeTransferArming();
+        var transferProgress = new NodeTransferProgressBoard();
         var hub = _nodeHub = new NodeHub(nodes, message => _log(message, null),
             new NodeHubOptions
             {
                 Resync = sync.RefreshAsync, LinkKeys = linkKeys, RecordHardware = recorder.ObserveRemote,
                 AssetStore = () => storage.Armed,
+                LeafTransferArmed = transferArming.IsArmed,
+                TransferProgress = transferProgress.Record,
                 ProjectWorkspace = projection is null ? null : projection.ProjectAsync,
             });
         if (RemoteProviders is not null)
@@ -698,6 +703,8 @@ public class RelayServer
         // S8: the kernel's node storage (switch, machines, read, write, delete); the asset routes refuse until the kernel arms it.
         NodeAssetStoreRoutes.Map(_app!, new NodeAssetStoreRoutes(nodes, hub, storage, ComputeStorage.Current.NodeAssetSpool,
             message => _log(message, null)));
+        transferArming.Changed += nodeId => _ = hub.RenegotiateNodeAsync(nodeId);
+        NodeTransferRoutes.Map(_app!, new NodeTransferRoutes(nodes, hub, transferArming, transferProgress, message => _log(message, null)));
 
         broadcaster.RegisterEvent(new WsEventSchema(NodeEvents.StatusEvent,
             "A node's status changed (online, offline, revoked, needs-update, pending-confirmation); transitions only, never per heartbeat",

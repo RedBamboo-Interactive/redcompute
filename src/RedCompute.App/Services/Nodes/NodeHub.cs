@@ -74,6 +74,17 @@ public sealed class NodeHubOptions
     /// </summary>
     public Func<bool>? AssetStore { get; init; }
 
+    /// <summary>
+    /// Transfer ownership, slice 1a: whether the kernel armed a transfer to this node (<see cref="NodeTransferArming"/>),
+    /// read at each hello with the node's id. While true the hub also lists <see cref="LinkFeatures.LeafTransferV1"/> to
+    /// that node alone, so a node whose owner allowed transfers negotiates it; every other link lists nothing more. Arming
+    /// or disarming a node renegotiates that node's link only (<see cref="NodeHub.RenegotiateNodeAsync"/>).
+    /// </summary>
+    public Func<string, bool>? LeafTransferArmed { get; init; }
+
+    /// <summary>A node's <c>transfer.progress</c> notification, on a link that negotiated the feature.</summary>
+    public Action<string, NodeLink.Transfer.TransferProgress>? TransferProgress { get; init; }
+
     internal Func<string, WorkspaceProjectionRequest, ReadOnlyMemory<byte>, CancellationToken, Task<WorkspaceProjectionReply>>? ProjectWorkspace { get; init; }
 
     internal Action<HardwareSnapshot>? RecordHardware { get; init; }
@@ -157,6 +168,9 @@ public sealed partial class NodeHub : IAsyncDisposable
             HandlerFactory = nodeId => new HubLinkHandler(this, nodeId),
             Features = Features,
             CurrentFeatures = CurrentFeaturesForHello,
+            CurrentFeaturesFor = nodeId => _options.LeafTransferArmed?.Invoke(nodeId) == true
+                ? [.. CurrentFeaturesForHello(), LinkFeatures.LeafTransferV1]
+                : CurrentFeaturesForHello(),
             AgentPolicy = _options.AgentPolicy,
             Link = _options.Link,
             Secure = _options.LinkKeys is null ? null : SecureAsync,
@@ -806,6 +820,15 @@ public sealed partial class NodeHub : IAsyncDisposable
                     hub._log($"[NodeHub] Dropped a malformed or oversized runtime.changed from {nodeId}");
                 return ValueTask.CompletedTask;
             }
+            if (method == NodeLink.Transfer.LeafTransferProtocol.ProgressNotification && session.HasFeature(LinkFeatures.LeafTransferV1))
+            {
+                if (parameters.ValueKind == JsonValueKind.Object && parameters.GetRawText().Length <= MaxReportBytes
+                    && NodeLink.Transfer.TransferProgress.Parse(parameters) is { } progress)
+                    hub._options.TransferProgress?.Invoke(nodeId, progress);
+                else
+                    hub._log($"[NodeHub] Dropped a malformed or oversized transfer.progress from {nodeId}");
+                return ValueTask.CompletedTask;
+            }
             if (method != ReportMethod || parameters.ValueKind != JsonValueKind.Object) return ValueTask.CompletedTask;
             if (parameters.GetRawText().Length > MaxReportBytes)
             {
@@ -838,6 +861,17 @@ public sealed partial class NodeHub : IAsyncDisposable
     {
         var ended = await Server.RenegotiateAsync();
         if (ended > 0) _log($"[NodeHub] node storage changed: {ended} link(s) renegotiate");
+        return ended;
+    }
+
+    /// <summary>
+    /// One node's offered features changed (a transfer armed or disarmed): only that node's session ends with
+    /// <see cref="LinkCloseCodes.Renegotiate"/>, so it redials at once and negotiates what is offered now.
+    /// </summary>
+    public async Task<int> RenegotiateNodeAsync(string nodeId)
+    {
+        var ended = await Server.RenegotiateAsync(id => string.Equals(id, nodeId, StringComparison.Ordinal));
+        if (ended > 0) _log($"[NodeHub] {nodeId}: transfer arming changed, its link renegotiates");
         return ended;
     }
 
