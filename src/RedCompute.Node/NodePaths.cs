@@ -39,6 +39,19 @@ public sealed record NodePaths
     /// <summary>The single-instance lock and the control socket (Linux); a per-folder suffix for the pipe and mutex (Windows).</summary>
     public required string Runtime { get; init; }
 
+    /// <summary>
+    /// Transfer ownership: the data root (<c>XDG_DATA_HOME</c>) the receiver RedLeaf is installed into, beside leaf-node and
+    /// outside every folder leaf-node owns, so uninstalling leaf-node never removes a receiver that became node zero.
+    /// Linux: <c>$XDG_DATA_HOME/leaf-node-receiver</c>. Null on Windows (no receiver there yet).
+    /// </summary>
+    public string? ReceiverDataHome { get; init; }
+
+    /// <summary>The <c>HOME</c> the receiver's installer writes its user unit and server entry under. Null on Windows.</summary>
+    public string? ReceiverUserHome { get; init; }
+
+    /// <summary>The owner's local transfer permission (<c>leaf-node install --allow-leaf-transfer</c>).</summary>
+    public string TransferPermissionFile => Path.Combine(Data, "leaf-transfer.json");
+
     /// <summary>Set when <see cref="HomeVariable"/> placed everything; the pipe and mutex names then carry its hash.</summary>
     public string? IsolatedHome { get; init; }
 
@@ -106,6 +119,8 @@ public sealed record NodePaths
                 Bin = windows ? null : Path.Combine(home, "bin"),
                 SystemdUnits = windows ? null : Path.Combine(home, "systemd"),
                 Runtime = Path.Combine(home, "run"),
+                ReceiverDataHome = windows ? null : Path.Combine(home, "receiver"),
+                ReceiverUserHome = windows ? null : Path.Combine(home, "receiver-home"),
                 IsolatedHome = home,
             };
         }
@@ -152,6 +167,8 @@ public sealed record NodePaths
             SystemdUnits = Path.Combine(configHome, "systemd", "user"),
             // Without a runtime folder (no login session), the state folder holds the lock and socket.
             Runtime = !string.IsNullOrWhiteSpace(runtime) && Path.IsPathFullyQualified(runtime) ? runtime : stateHome,
+            ReceiverDataHome = Path.Combine(dataHome, "leaf-node-receiver"),
+            ReceiverUserHome = userHome,
         };
     }
 }

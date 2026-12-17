@@ -1,0 +1,594 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using RedCompute.Node.Transfer;
+using RedCompute.NodeLink;
+using RedCompute.NodeLink.Forward;
+using RedCompute.NodeLink.Noise;
+using RedCompute.NodeLink.Transfer;
+using RedCompute.Tests;
+using Xunit;
+
+namespace RedCompute.Node.Tests;
+
+/// <summary>
+/// Transfer ownership, slice 1a, on the node: <c>leaf.transfer.v1</c> is negotiated only with the owner's local permission,
+/// a server that armed it and a pinned, encrypted link; <see cref="TransferHost"/>'s prepare-receiver refusals and progress;
+/// the setup code; and the <c>transfer.http</c> proxy (bodies byte for byte, only allowed headers and operations, no
+/// credential in any log). The machine side (download, installer, probe) and the receiver are fakes.
+/// </summary>
+public sealed class LeafTransferHostTests : AssetStoreRig
+{
+    private const string Version = "1.4.2";
+    private const string InstallerUrl = LeafTransferProtocol.OfficialInstallerPrefix + "redleaf-abc123/install.sh";
+    private const string SetupCode = "7K2M-QX4R-9TBW-H3NP";
+    private const string R2Secret = "r2-secret-0f9e8d7c6b5a4f3e2d1c";
+    private static readonly byte[] Installer = Encoding.UTF8.GetBytes("#!/bin/sh\necho fake installer\n");
+    private static readonly string InstallerSha = Convert.ToHexStringLower(SHA256.HashData(Installer));
+
+    private readonly FakeRunner _runner = new();
+    private readonly FakeReceiver _receiver = new();
+    private string _os = "linux";
+
+    private ReceiverLayout Layout => new(Path.Combine(_home.Root, "receiver"), Path.Combine(_home.Root, "receiver-home"));
+
+    private TransferHostOptions Options => new()
+    {
+        Os = _os,
+        Arch = "x64",
+        Runner = _runner,
+        ReceiverHandler = _receiver,
+        Disk = _ => (123_456_789L, 987_654_321L),
+    };
+
+    // ================================================================= gating
+
+    [Fact]
+    public async Task Without_the_owners_permission_the_hello_lists_no_transfer_feature()
+    {
+        var session = await StartTransferAsync(serverOffers: true);
+        Assert.False(session.HasFeature(LinkFeatures.LeafTransferV1));
+        var refused = await Assert.ThrowsAsync<LinkRpcException>(() => session.CallAsync(LeafTransferProtocol.DescribeMethod, new JsonObject()));
+        Assert.Equal(LinkErrorCodes.MethodNotAllowed, refused.Code);
+        var forward = await Assert.ThrowsAsync<ForwardException>(() => Restore(session, """{"operation":"status"}"""));
+        Assert.Equal(ForwardErrorCodes.Unsupported, forward.Code);
+
+        // The owner allows it locally; the next hello lists it.
+        Allow();
+        session = await ReloadAsync();
+        Assert.True(session.HasFeature(LinkFeatures.LeafTransferV1));
+        var described = await session.CallAsync(LeafTransferProtocol.DescribeMethod, new JsonObject());
+        Assert.Equal("linux", described.GetProperty("os").GetString());
+    }
+
+    [Fact]
+    public async Task A_server_that_did_not_arm_a_transfer_negotiates_nothing()
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: false);
+        Assert.False(session.HasFeature(LinkFeatures.LeafTransferV1));
+        var refused = await Assert.ThrowsAsync<LinkRpcException>(() => session.CallAsync(LeafTransferProtocol.PrepareReceiverMethod, PrepareParams()));
+        Assert.Equal(LinkErrorCodes.MethodNotAllowed, refused.Code);
+        // A transfer.http OPEN on that link is refused like any class the link did not negotiate.
+        var open = await Assert.ThrowsAsync<LinkChannelResetException>(() => session.OpenChannelAsync(
+            new ChannelOpenRequest(ChannelClasses.TransferHttp.Name, Meta: ForwardOpen.Http(LeafTransferProtocol.ReceiverRuntime, "POST",
+                LeafTransferProtocol.RestorePath, "", [], 2).ToMeta()), new IgnoringHandler()));
+        Assert.Equal(LinkErrorCodes.ClassNotSupported, open.Code);
+        Assert.Equal(0, _runner.Downloads);
+    }
+
+    [Fact]
+    public async Task An_unpinned_plaintext_link_never_lists_it()
+    {
+        Allow();
+        var env = _home.Environment();
+        var state = env.StateStore.Load();
+        env.StateStore.Save(state with { Pairing = state.Pairing! with { LinkPin = null } });
+        var session = await StartTransferAsync(serverOffers: true, secure: false);
+        Assert.Null(session.PeerStaticKey);
+        Assert.False(session.HasFeature(LinkFeatures.LeafTransferV1));
+    }
+
+    [Fact]
+    public async Task Withdrawing_the_permission_refuses_at_once_on_a_live_link()
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        Assert.True(session.HasFeature(LinkFeatures.LeafTransferV1));
+        LeafTransferPermission.Set(_home.Host, _home.Paths, false, DateTimeOffset.UtcNow);
+        var refused = await Assert.ThrowsAsync<LinkRpcException>(() => session.CallAsync(LeafTransferProtocol.DescribeMethod, new JsonObject()));
+        Assert.Equal(LeafTransferErrors.NotAllowed, refused.Code);
+    }
+
+    [Fact]
+    public void The_install_flags_record_keep_and_withdraw_the_permission()
+    {
+        var commands = new NodeCommands(_home.Environment(), new StringWriter());
+        Assert.False(commands.ApplyLeafTransferPermission(new Dictionary<string, string?>()));
+        Assert.True(commands.ApplyLeafTransferPermission(new Dictionary<string, string?> { ["allow-leaf-transfer"] = null }));
+        // An install (an upgrade) with neither flag keeps the owner's answer.
+        Assert.True(commands.ApplyLeafTransferPermission(new Dictionary<string, string?> { ["keep-running-when-logged-out"] = null }));
+        Assert.True(LeafTransferPermission.IsAllowed(_home.Paths));
+        Assert.False(commands.ApplyLeafTransferPermission(new Dictionary<string, string?> { ["disallow-leaf-transfer"] = null }));
+        Assert.False(LeafTransferPermission.IsAllowed(_home.Paths));
+        var both = Assert.Throws<NodeCommandException>(() => commands.ApplyLeafTransferPermission(
+            new Dictionary<string, string?> { ["allow-leaf-transfer"] = null, ["disallow-leaf-transfer"] = null }));
+        Assert.Equal(NodeExitCodes.Usage, both.ExitCode);
+    }
+
+    [Fact]
+    public async Task Install_with_both_flags_is_a_usage_error_before_anything_changes()
+    {
+        var output = new StringWriter();
+        var code = await new NodeCommands(_home.Environment(), output, () => new RedCompute.Node.Install.IsolatedInstallPlatform(_home.Paths, _home.Host))
+            .RunAsync(["install", "--allow-leaf-transfer", "--disallow-leaf-transfer"], CancellationToken.None);
+        Assert.Equal(NodeExitCodes.Usage, code);
+        Assert.False(File.Exists(_home.Paths.TransferPermissionFile));
+    }
+
+    // ================================================================= describe and prepare-receiver
+
+    [Fact]
+    public async Task Describe_reports_the_machine_its_disk_and_no_receiver()
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        var described = JsonNode.Parse((await session.CallAsync(LeafTransferProtocol.DescribeMethod, new JsonObject())).GetRawText())!;
+        Assert.Equal("linux", described["os"]!.GetValue<string>());
+        Assert.Equal("x64", described["arch"]!.GetValue<string>());
+        var receiver = described["receiver"]!;
+        Assert.True(receiver["supported"]!.GetValue<bool>());
+        Assert.Equal(123_456_789L, receiver["freeBytes"]!.GetValue<long>());
+        Assert.False(receiver["installed"]!.GetValue<bool>());
+        Assert.Null(receiver["version"]);
+        Assert.Equal(18804, receiver["port"]!.GetValue<int>());
+        Assert.DoesNotContain(_home.Root, described.ToJsonString()); // no local path goes to the server
+    }
+
+    [Fact]
+    public async Task Prepare_refuses_an_unsupported_os_before_downloading()
+    {
+        _os = "windows";
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        var refused = await Assert.ThrowsAsync<LinkRpcException>(() => session.CallAsync(LeafTransferProtocol.PrepareReceiverMethod, PrepareParams()));
+        Assert.Equal(LeafTransferErrors.UnsupportedOs, refused.Code);
+        Assert.Equal(0, _runner.Downloads);
+    }
+
+    [Theory]
+    [InlineData("https://example.com/redleaf-abc/install.sh", LeafTransferErrors.InstallerNotOfficial)]
+    [InlineData(LeafTransferProtocol.OfficialInstallerPrefix + "redleaf-abc/install.sh?x=1", LeafTransferErrors.InstallerNotOfficial)]
+    [InlineData(LeafTransferProtocol.OfficialInstallerPrefix + "../evil/install.sh", LeafTransferErrors.InstallerNotOfficial)]
+    [InlineData(LeafTransferProtocol.OfficialInstallerPrefix + "redleaf-abc/other.sh", LeafTransferErrors.InstallerNotOfficial)]
+    public async Task Prepare_refuses_an_installer_that_is_not_the_official_one(string url, string code)
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        var refused = await Assert.ThrowsAsync<LinkRpcException>(() => session.CallAsync(LeafTransferProtocol.PrepareReceiverMethod, PrepareParams(url: url)));
+        Assert.Equal(code, refused.Code);
+        Assert.Equal(0, _runner.Downloads);
+    }
+
+    [Fact]
+    public async Task Prepare_with_the_wrong_sha256_runs_nothing_and_reports_the_failure()
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        var started = await session.CallAsync(LeafTransferProtocol.PrepareReceiverMethod, PrepareParams(sha: new string('a', 64)));
+        Assert.Equal(TransferStates.Running, started.GetProperty("state").GetString());
+        var done = await FinishedAsync(session);
+        Assert.Equal(TransferStates.Failed, done.State);
+        Assert.Equal(LeafTransferErrors.InstallerSha256Mismatch, done.Error);
+        Assert.Equal(TransferPhases.Verifying, done.Phase);
+        Assert.Equal(1, _runner.Downloads);
+        Assert.Equal(0, _runner.Installs);
+        Assert.False(File.Exists(Layout.MarkerFile));
+        // The progress events came over the link, in order.
+        await Wait.UntilAsync(() => _side!.TransferProgress.Any(p => p["state"]!.GetValue<string>() == TransferStates.Failed), "the failure event");
+        var phases = _side!.TransferProgress.Select(p => p["phase"]!.GetValue<string>()).ToArray();
+        Assert.Equal([TransferPhases.Checking, TransferPhases.Downloading, TransferPhases.Verifying, TransferPhases.Verifying], phases);
+        var sequences = _side.TransferProgress.Select(p => p["sequence"]!.GetValue<long>()).ToArray();
+        Assert.Equal(sequences.Order().ToArray(), sequences);
+    }
+
+    [Fact]
+    public async Task Prepare_never_downgrades_a_newer_receiver()
+    {
+        Allow();
+        _runner.Install(Layout, "1.5.0");
+        var session = await StartTransferAsync(serverOffers: true);
+        var refused = await Assert.ThrowsAsync<LinkRpcException>(() => session.CallAsync(LeafTransferProtocol.PrepareReceiverMethod, PrepareParams()));
+        Assert.Equal(LeafTransferErrors.ReceiverNewer, refused.Code);
+        Assert.Contains("1.5.0", refused.Message);
+        Assert.Equal(0, _runner.Downloads);
+    }
+
+    [Fact]
+    public async Task Prepare_never_takes_over_another_RedLeaf_of_this_user()
+    {
+        Allow();
+        _runner.Install(new ReceiverLayout(Path.Combine(_home.Root, "elsewhere"), Layout.UserHome), "1.0.0");
+        var session = await StartTransferAsync(serverOffers: true);
+        var refused = await Assert.ThrowsAsync<LinkRpcException>(() => session.CallAsync(LeafTransferProtocol.PrepareReceiverMethod, PrepareParams()));
+        Assert.Equal(LeafTransferErrors.ReceiverConflict, refused.Code);
+        Assert.Equal(0, _runner.Downloads);
+    }
+
+    [Fact]
+    public async Task Prepare_refuses_a_port_another_service_answers_on()
+    {
+        Allow();
+        _runner.Probe = new ReceiverProbe(true, false, null);
+        var session = await StartTransferAsync(serverOffers: true);
+        await session.CallAsync(LeafTransferProtocol.PrepareReceiverMethod, PrepareParams());
+        var done = await FinishedAsync(session);
+        Assert.Equal(LeafTransferErrors.ReceiverConflict, done.Error);
+        Assert.Equal(0, _runner.Downloads);
+    }
+
+    [Fact]
+    public async Task Prepare_fails_when_the_channel_installed_another_version()
+    {
+        Allow();
+        _runner.InstalledVersion = "1.4.3";
+        var session = await StartTransferAsync(serverOffers: true);
+        await session.CallAsync(LeafTransferProtocol.PrepareReceiverMethod, PrepareParams());
+        var done = await FinishedAsync(session);
+        Assert.Equal(LeafTransferErrors.ReceiverVersionMismatch, done.Error);
+        Assert.Equal("1.4.3", done.InstalledVersion);
+        Assert.False(File.Exists(Layout.MarkerFile));
+    }
+
+    [Fact]
+    public async Task Prepare_installs_the_exact_version_marks_it_and_answers_the_same_ask_idempotently()
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        var started = await session.CallAsync(LeafTransferProtocol.PrepareReceiverMethod, PrepareParams());
+        var done = await FinishedAsync(session);
+        Assert.Equal(TransferStates.Succeeded, done.State);
+        Assert.Equal(TransferPhases.Ready, done.Phase);
+        Assert.Equal(started.GetProperty("operationId").GetString(), done.OperationId);
+        Assert.Equal(Version, Layout.Marker()!.Version);
+        Assert.Equal("stable", _runner.Channels.Single());
+        Assert.Equal(Layout.DataHome, _runner.Layouts.Single().DataHome);
+        // The installer ran from a private folder that is gone now.
+        Assert.False(Directory.Exists(Path.GetDirectoryName(_runner.Scripts.Single())));
+
+        // The same version again: already prepared, nothing downloaded or run.
+        var again = await session.CallAsync(LeafTransferProtocol.PrepareReceiverMethod, PrepareParams());
+        Assert.Equal(TransferStates.Succeeded, again.GetProperty("state").GetString());
+        Assert.Equal(1, _runner.Installs);
+        Assert.Equal(1, _runner.Downloads);
+
+        var described = JsonNode.Parse((await session.CallAsync(LeafTransferProtocol.DescribeMethod, new JsonObject())).GetRawText())!;
+        Assert.True(described["receiver"]!["installed"]!.GetValue<bool>());
+        Assert.True(described["receiver"]!["preparedByNode"]!.GetValue<bool>());
+        Assert.Equal(Version, described["receiver"]!["version"]!.GetValue<string>());
+        Assert.Equal("needs_admin", described["receiver"]!["setupState"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task The_setup_code_is_answered_but_never_logged_or_audited()
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        var refused = await Assert.ThrowsAsync<LinkRpcException>(() => session.CallAsync(LeafTransferProtocol.SetupCodeMethod, new JsonObject()));
+        Assert.Equal(LeafTransferErrors.ReceiverNotPrepared, refused.Code);
+        await PrepareAsync(session);
+
+        var answer = await session.CallAsync(LeafTransferProtocol.SetupCodeMethod, new JsonObject());
+        Assert.Equal(SetupCode, answer.GetProperty("setupCode").GetString());
+        Assert.True(answer.GetProperty("expiresAt").GetDateTimeOffset() > DateTimeOffset.UtcNow.AddHours(23));
+        AssertNowhereOnDisk(SetupCode);
+    }
+
+    // ================================================================= the receiver proxy
+
+    [Fact]
+    public async Task The_proxy_refuses_until_a_receiver_was_prepared()
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        var refused = await Assert.ThrowsAsync<ForwardException>(() => Restore(session, """{"operation":"status"}"""));
+        Assert.Equal(LeafTransferErrors.ReceiverNotPrepared, refused.Code);
+        Assert.Empty(_receiver.Requests);
+    }
+
+    [Fact]
+    public async Task The_proxy_forwards_a_stage_body_byte_for_byte_and_no_credential_reaches_a_log()
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        await PrepareAsync(session);
+        // Odd whitespace and member order on purpose: the bytes must arrive as sent, not re-serialized.
+        var body = "{ \"setupCode\" : \"" + SetupCode + "\",\n  \"operation\":\"stage\", \"cutover\": true,\n"
+                   + "  \"source\": {\"manifest\": {\"payload\":\"e30=\"}, \"repositoryCredentials\": {\"accessKeyId\":\"AKIAEXAMPLE\",\"secretAccessKey\":\""
+                   + R2Secret + "\"}}}";
+        _receiver.Answer = (202, """{"state":"staging","transfer":"t-1"}""");
+
+        using var response = await Restore(session, body, extraHeaders: [("Origin", "https://evil.example"), ("Cookie", "sid=1"),
+            ("X-Forwarded-For", "203.0.113.9"), ("Authorization", "Bearer abc")]);
+
+        var request = Assert.Single(_receiver.Requests);
+        Assert.Equal(Encoding.UTF8.GetBytes(body), request.Body);
+        Assert.Equal("/api/setup/leaf-move/restore", request.Path);
+        Assert.Equal("POST", request.Method);
+        Assert.Equal("application/json", request.ContentType);
+        Assert.DoesNotContain(request.Headers, h => h is "origin" or "cookie" or "x-forwarded-for" or "authorization" or "sec-fetch-site");
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        Assert.Equal("""{"state":"staging","transfer":"t-1"}""", await response.Content.ReadAsStringAsync());
+        Assert.Equal("application/json", response.Content.Headers.ContentType?.MediaType);
+
+        AssertNowhereOnDisk(SetupCode);
+        AssertNowhereOnDisk(R2Secret);
+        AssertNowhereOnDisk("AKIAEXAMPLE");
+        Assert.Contains("receiver restore operation=stage", ReadShared(_home.Paths.LogFile) + _home.Log);
+    }
+
+    [Theory]
+    [InlineData("""{"operation":"promote","grant":{}}""")]
+    [InlineData("""{"operation":"stage-final"}""")]
+    [InlineData("""{"operation":"adoption-challenge"}""")]
+    [InlineData("""{"operation":"status","operation":"promote"}""")]
+    [InlineData("""{"nested":{"operation":"status"}}""")]
+    [InlineData("""not json""")]
+    public async Task The_proxy_forwards_only_stage_status_and_cancel(string body)
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        await PrepareAsync(session);
+        var refused = await Assert.ThrowsAsync<ForwardException>(() => Restore(session, body));
+        Assert.Equal(LeafTransferErrors.OperationNotAllowed, refused.Code);
+        Assert.Empty(_receiver.Requests);
+    }
+
+    [Fact]
+    public async Task The_proxy_streams_the_warm_catalogue_with_its_setup_header_and_nothing_else()
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        await PrepareAsync(session);
+        var catalogue = new byte[3 * 1024 * 1024 + 17];
+        new Random(5).NextBytes(catalogue);
+        _receiver.Answer = (204, "");
+        var client = new ForwardClient(() => session, null, ForwardChannel.LeafTransfer);
+        using var http = new HttpClient(client.CreateHandler(LeafTransferProtocol.ReceiverRuntime)) { BaseAddress = new Uri("http://leaf-receiver.invalid/") };
+        using var request = new HttpRequestMessage(HttpMethod.Post, LeafTransferProtocol.WarmCataloguePath) { Content = new ByteArrayContent(catalogue) };
+        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+        request.Headers.TryAddWithoutValidation("X-Leaf-Setup-Code", SetupCode);
+        request.Headers.TryAddWithoutValidation("Origin", "https://evil.example");
+        using var response = await http.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+        var received = Assert.Single(_receiver.Requests);
+        Assert.Equal(LeafTransferProtocol.WarmCataloguePath, received.Path);
+        Assert.Equal(catalogue, received.Body);
+        Assert.Equal(catalogue.Length, received.ContentLength);
+        Assert.Equal(SetupCode, received.HeaderValues["x-leaf-setup-code"]);
+        Assert.DoesNotContain("origin", received.Headers);
+        AssertNowhereOnDisk(SetupCode);
+    }
+
+    [Fact]
+    public async Task The_proxy_refuses_other_routes_methods_and_queries()
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        await PrepareAsync(session);
+        var client = new ForwardClient(() => session, null, ForwardChannel.LeafTransfer);
+        using var http = new HttpClient(client.CreateHandler(LeafTransferProtocol.ReceiverRuntime)) { BaseAddress = new Uri("http://leaf-receiver.invalid/") };
+        foreach (var (method, path) in new[] { ("POST", "/api/setup/leaf-move/preview"), ("GET", LeafTransferProtocol.RestorePath),
+                     ("POST", LeafTransferProtocol.RestorePath + "?operation=promote"), ("POST", "/api/auth/login") })
+        {
+            var refused = await Assert.ThrowsAsync<ForwardException>(() => http.SendAsync(new HttpRequestMessage(new HttpMethod(method), path)
+            {
+                Content = method == "GET" ? null : new StringContent("""{"operation":"status"}"""),
+            }));
+            Assert.Equal(ForwardErrorCodes.RouteNotAllowed, refused.Code);
+        }
+        var other = new ForwardClient(() => session, null, ForwardChannel.LeafTransfer).CreateHandler("comfyui");
+        using var otherHttp = new HttpClient(other) { BaseAddress = new Uri("http://x.invalid/") };
+        var unknown = await Assert.ThrowsAsync<ForwardException>(() => otherHttp.PostAsync(LeafTransferProtocol.RestorePath, new StringContent("{}")));
+        Assert.Equal(ForwardErrorCodes.RuntimeUnknown, unknown.Code);
+        Assert.Empty(_receiver.Requests);
+    }
+
+    // ================================================================= the rig
+
+    private void Allow() => LeafTransferPermission.Set(_home.Host, _home.Paths, true, DateTimeOffset.UtcNow);
+
+    private static JsonObject PrepareParams(string? url = null, string? sha = null) => new()
+    {
+        ["version"] = Version,
+        ["installerUrl"] = url ?? InstallerUrl,
+        ["installerSha256"] = sha ?? InstallerSha,
+        ["channel"] = "stable",
+    };
+
+    private async Task PrepareAsync(LinkSession session)
+    {
+        await session.CallAsync(LeafTransferProtocol.PrepareReceiverMethod, PrepareParams());
+        Assert.Equal(TransferStates.Succeeded, (await FinishedAsync(session)).State);
+    }
+
+    private static async Task<TransferProgress> FinishedAsync(LinkSession session)
+    {
+        TransferProgress? progress = null;
+        await Wait.UntilAsync(() =>
+        {
+            var answer = session.CallAsync(LeafTransferProtocol.StatusMethod, new JsonObject()).GetAwaiter().GetResult();
+            progress = TransferProgress.Parse(answer.GetProperty("operation"));
+            return progress?.Terminal == true;
+        }, "the preparation to end");
+        return progress!;
+    }
+
+    private static async Task<HttpResponseMessage> Restore(LinkSession session, string body, IEnumerable<(string Name, string Value)>? extraHeaders = null)
+    {
+        var client = new ForwardClient(() => session, null, ForwardChannel.LeafTransfer);
+        var http = new HttpClient(client.CreateHandler(LeafTransferProtocol.ReceiverRuntime)) { BaseAddress = new Uri("http://leaf-receiver.invalid/") };
+        var request = new HttpRequestMessage(HttpMethod.Post, LeafTransferProtocol.RestorePath)
+        {
+            Content = new ByteArrayContent(Encoding.UTF8.GetBytes(body)),
+        };
+        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+        foreach (var (name, value) in extraHeaders ?? []) request.Headers.TryAddWithoutValidation(name, value);
+        return await http.SendAsync(request);
+    }
+
+    /// <summary>No log, audit or state file under the node's home (the receiver excepted) holds <paramref name="secret"/>.</summary>
+    private void AssertNowhereOnDisk(string secret)
+    {
+        Assert.DoesNotContain(secret, _home.Log.ToString());
+        foreach (var file in Directory.EnumerateFiles(_home.Root, "*", SearchOption.AllDirectories))
+        {
+            if (file.StartsWith(Layout.DataHome, StringComparison.Ordinal)) continue; // the receiver's own setup-code file
+            // Read even what the agent holds open (its log): a file skipped would prove nothing.
+            Assert.False(ReadShared(file).Contains(secret, StringComparison.Ordinal), $"{secret[..4]}… found in {file}");
+        }
+    }
+
+    private static string ReadShared(string file)
+    {
+        using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+
+    private async Task<LinkSession> StartTransferAsync(bool serverOffers, bool secure = true)
+    {
+        _server = new LinkServer(new LinkServerOptions
+        {
+            ServerEpoch = "epoch-1",
+            HandlerFactory = _ => _side = new ServerSide(),
+            Features = serverOffers ? [.. LinkedAgent.Phase4Features, LinkFeatures.LeafTransferV1] : LinkedAgent.Phase4Features,
+            Secure = !secure ? null : async (transport, nodeId, ct) => (await NoiseLink.AcceptAsync(transport, new NoiseResponderOptions
+            {
+                NodeId = nodeId,
+                LocalStatics = [_controller],
+                Verify = (binding, payload, _) => ValueTask.FromResult(NoiseBinding.Verify(NodeSpki(), binding, payload)),
+                AllowPlaintext = _ => ValueTask.FromResult(false),
+            }, ct)).Transport,
+        });
+        var server = _server;
+        var env = _home.Environment(dial: (pairing, key) => token =>
+        {
+            var (node, hub) = LinkPipe.Create();
+            _ = server.RunAsync(hub, pairing.NodeId, CancellationToken.None);
+            return Task.FromResult(node);
+        }, transfer: Options with { Layout = Layout });
+        var agent = new NodeAgent(env);
+        var stop = new CancellationTokenSource();
+        _running = (agent, agent.RunAsync(stop.Token), stop);
+        await Wait.UntilAsync(() => server.IsOnline(NodeId) && agent.Client?.Status == LinkClientStatus.Online, "the link");
+        return server.FindSession(NodeId)!;
+    }
+
+    private async Task<LinkSession> ReloadAsync()
+    {
+        var before = _server!.FindSession(NodeId)!.LinkSessionId;
+        Agent.Reload();
+        await Wait.UntilAsync(() => _server.FindSession(NodeId) is { IsAttached: true } s && s.LinkSessionId != before
+                                    && Agent.Client?.Status == LinkClientStatus.Online, "the new link");
+        return _server.FindSession(NodeId)!;
+    }
+
+    private sealed class IgnoringHandler : IChannelHandler
+    {
+        public ValueTask OnDataAsync(LinkChannelHandle channel, ChannelData data, CancellationToken ct) => ValueTask.CompletedTask;
+        public ValueTask OnRemoteCloseAsync(LinkChannelHandle channel, CancellationToken ct) => ValueTask.CompletedTask;
+        public void OnReset(LinkChannelHandle channel, string code, string message) { }
+    }
+
+    /// <summary>The machine side: serves the installer bytes, "installs" by writing what the real installer leaves.</summary>
+    private sealed class FakeRunner : IReceiverInstallerRunner
+    {
+        public int Downloads;
+        public int Installs;
+        public string InstalledVersion { get; set; } = Version;
+        public ReceiverProbe? Probe { get; set; }
+        public ConcurrentQueue<string> Channels { get; } = new();
+        public ConcurrentQueue<ReceiverLayout> Layouts { get; } = new();
+        public ConcurrentQueue<string> Scripts { get; } = new();
+        private volatile bool _installed;
+
+        public Task<byte[]> DownloadAsync(Uri url, int maxBytes, CancellationToken ct)
+        {
+            Interlocked.Increment(ref Downloads);
+            Assert.Equal(InstallerUrl, url.ToString());
+            return Task.FromResult(Installer);
+        }
+
+        public Task<ReceiverInstallerResult> RunInstallerAsync(string script, ReceiverLayout layout, string channel, CancellationToken ct)
+        {
+            Interlocked.Increment(ref Installs);
+            Assert.Equal(Installer, File.ReadAllBytes(script));
+            Scripts.Enqueue(script);
+            Channels.Enqueue(channel);
+            Layouts.Enqueue(layout);
+            Install(layout, InstalledVersion);
+            return Task.FromResult(new ReceiverInstallerResult(0, "RedLeaf installer: RedLeaf is ready."));
+        }
+
+        /// <summary>What install.sh --server leaves: the selection, the user unit and the entry naming its data home.</summary>
+        public void Install(ReceiverLayout layout, string version)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(layout.SelectionFile)!);
+            File.WriteAllText(layout.SelectionFile, new JsonObject
+            {
+                ["components"] = new JsonArray(
+                    new JsonObject { ["componentId"] = "redleaf-launcher", ["active"] = new JsonObject { ["version"] = "9.9.9" } },
+                    new JsonObject { ["componentId"] = "redleaf", ["active"] = new JsonObject { ["version"] = version, ["installPath"] = "kernel/redleaf/x" } }),
+            }.ToJsonString());
+            Directory.CreateDirectory(Path.GetDirectoryName(layout.UnitFile)!);
+            File.WriteAllText(layout.UnitFile, "# Managed by the RedLeaf Linux installer.\n");
+            Directory.CreateDirectory(Path.GetDirectoryName(layout.ServerEntry)!);
+            File.WriteAllText(layout.ServerEntry, "#!/usr/bin/env python3\n" + layout.EmbeddedDataHomeLine + "\n");
+            _installed = true;
+        }
+
+        public Task<bool> IssueSetupCodeAsync(ReceiverLayout layout, CancellationToken ct)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(layout.SetupCodeFile)!);
+            File.WriteAllText(layout.SetupCodeFile, SetupCode + "\n");
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(layout.SetupCodeFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            return Task.FromResult(true);
+        }
+
+        public Task<ReceiverProbe> ProbeAsync(Uri baseAddress, CancellationToken ct)
+            => Task.FromResult(Probe ?? (_installed ? new ReceiverProbe(true, true, "needs_admin") : new ReceiverProbe(false, false, null)));
+    }
+
+    /// <summary>The receiver RedLeaf's loopback port: records every request exactly and answers <see cref="Answer"/>.</summary>
+    private sealed class FakeReceiver : HttpMessageHandler
+    {
+        public sealed record Seen(string Method, string Path, byte[] Body, long? ContentLength, string? ContentType,
+            IReadOnlyList<string> Headers, IReadOnlyDictionary<string, string> HeaderValues);
+
+        public ConcurrentQueue<Seen> Requests { get; } = new();
+        public (int Status, string Body) Answer { get; set; } = (200, "{}");
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Assert.Equal("127.0.0.1", request.RequestUri!.Host);
+            Assert.Equal(18804, request.RequestUri.Port);
+            var body = request.Content is null ? [] : await request.Content.ReadAsByteArrayAsync(ct);
+            var headers = request.Headers.Select(h => h.Key.ToLowerInvariant()).ToList();
+            var values = request.Headers.ToDictionary(h => h.Key.ToLowerInvariant(), h => string.Join(",", h.Value));
+            Requests.Enqueue(new Seen(request.Method.Method, request.RequestUri.AbsolutePath, body, request.Content?.Headers.ContentLength,
+                request.Content?.Headers.ContentType?.MediaType, headers, values));
+            var response = new HttpResponseMessage((HttpStatusCode)Answer.Status)
+            {
+                Content = new StringContent(Answer.Body, Encoding.UTF8, "application/json"),
+            };
+            response.Headers.TryAddWithoutValidation("Set-Cookie", "receiver=1");
+            return response;
+        }
+    }
+}

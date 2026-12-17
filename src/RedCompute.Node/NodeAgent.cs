@@ -54,6 +54,9 @@ public sealed class NodeEnvironment
     /// <summary>Tests: the runtimes' health probe, instead of GET /system_stats.</summary>
     public Func<RuntimeRegistration, CancellationToken, Task<bool>>? RuntimeProbe { get; init; }
 
+    /// <summary>Tests: the transfer host's OS, installer runner and receiver, instead of this machine's.</summary>
+    public Transfer.TransferHostOptions? Transfer { get; init; }
+
     public NodeStateStore StateStore => _state ??= new NodeStateStore(Host, Paths);
     private NodeStateStore? _state;
 
@@ -81,6 +84,7 @@ public sealed class NodeAgent : IAsyncDisposable
     private readonly RuntimeManager _runtimes;
     private readonly ForwardHost _forward;
     private readonly AssetStoreHost _assets;
+    private readonly Transfer.TransferHost _transfer;
 #if LEAF_NODE_WINFSP
     private WorkspaceNodeProjection? _workspaceProjection;
 #endif
@@ -107,7 +111,12 @@ public sealed class NodeAgent : IAsyncDisposable
         _runtimes.Changed += OnRuntimeChanged;
         AssetStore = new AssetStore(env.Paths, env.Time);
         _assets = new AssetStoreHost(AssetStore, ActiveSessionPairing, env.Audit, env.Log, env.Time) { StoreChanged = ReportStoreSoon };
+        _transfer = new Transfer.TransferHost(env.Paths, env.Log, env.Audit, env.Time, env.Transfer);
+        _transfer.Attach(() => Client?.Session);
     }
+
+    /// <summary>Transfer ownership, slice 1a: the receiver RedLeaf and its forward, over <c>leaf.transfer.v1</c>.</summary>
+    public Transfer.TransferHost Transfer => _transfer;
 
     /// <summary>The pairing's store of Leaf files (S8): the owner's local CLI turns it on or off; the link writes under grants.</summary>
     public AssetStore AssetStore { get; }
@@ -340,6 +349,7 @@ public sealed class NodeAgent : IAsyncDisposable
             new LeafNodeScratch(_env.Paths.Data, _env.Paths.Anchor))
         {
             Snapshot = snapshot,
+            Transfer = _transfer,
             StorageLocations = (after, ct) => NodeStorageLocationReport.ReadPage(_env.Paths, pairing, _env.Time, after, ct),
         };
         IReadOnlyList<string> FeaturesForLink()
@@ -348,6 +358,9 @@ public sealed class NodeAgent : IAsyncDisposable
             IReadOnlyList<string> features = AgentIdentity.FeaturesFor(assetsEnabled);
             if (assetsEnabled && secure is not null && snapshotWorker.Available)
                 features = [.. features, AssetSnapshotLink.Feature];
+            // Transfer ownership: only with the owner's local permission, and only on a link encrypted to the pinned key.
+            if (secure is not null && _transfer.Allowed)
+                features = [.. features, LinkFeatures.LeafTransferV1];
 #if LEAF_NODE_WINFSP
             if (secure is not null && OperatingSystem.IsWindows() && WorkspaceNodeProjection.NativeAvailable())
                 features = [.. features, WorkspaceProjectionProtocol.Feature];
@@ -611,7 +624,8 @@ public sealed class NodeAgent : IAsyncDisposable
         }
     }
 
-    public int KillAll() => Handler?.KillAll() ?? _forward.ResetAll("killed_by_owner", "The node's owner ran kill-all.");
+    public int KillAll() => Handler?.KillAll()
+        ?? _forward.ResetAll("killed_by_owner", "The node's owner ran kill-all.") + _transfer.ResetAll("killed_by_owner", "The node's owner ran kill-all.");
 
     /// <summary>The kill switch: every channel and forward ends, and every runtime the agent started stops.</summary>
     public async Task<(int Channels, int Runtimes)> KillAllAsync()
@@ -642,6 +656,7 @@ public sealed class NodeAgent : IAsyncDisposable
         answer["running"] = true;
         answer["pid"] = Environment.ProcessId;
         answer["runtimes"] = new JsonArray(_runtimes.List().Select(r => (JsonNode)RuntimeManager.Json(r)).ToArray());
+        answer["leafTransfer"] = new JsonObject { ["allowed"] = _transfer.Allowed, ["operation"] = _transfer.Current?.ToJson() };
         answer["link"] = new JsonObject
         {
             ["status"] = status,
@@ -661,6 +676,7 @@ public sealed class NodeAgent : IAsyncDisposable
         lock (_gate) _linkRun?.Cancel();
         if (Client is { } client) await client.DisposeAsync();
         await _runtimes.DisposeAsync();
+        await _transfer.DisposeAsync();
         _reporter.Dispose();
     }
 }

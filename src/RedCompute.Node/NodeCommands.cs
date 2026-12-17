@@ -27,6 +27,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
           leaf-node repin --code ABCD-EFGH   (the re-pin code the node's owner made in Leaf)
           leaf-node unpair
           leaf-node install [--data-root <empty absolute folder>] [--keep-running-when-logged-out]
+                [--allow-leaf-transfer | --disallow-leaf-transfer]   (let your Leaf move its server to this machine; Linux)
           leaf-node uninstall
           leaf-node run              (Leaf Node in the background; started by install)
           leaf-node stop | kill-all | logs [--lines N] | version
@@ -308,6 +309,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
         {
             answer = NodeLifecycle.StateJson(env.StateStore.Load());
             answer["running"] = false;
+            answer["leafTransfer"] = new JsonObject { ["allowed"] = Transfer.LeafTransferPermission.IsAllowed(env.Paths) };
         }
         if (options.ContainsKey("json"))
         {
@@ -354,6 +356,8 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
             if (link["status"]?.GetValue<string>() == "needs-repin") lines.Add(NodeAgent.RepinAdvice(link["reason"]?.GetValue<string>()));
             if (link["status"]?.GetValue<string>() == "revoked-unverified") lines.Add(NodeAgent.UnverifiedAdvice(link["reason"]?.GetValue<string>()));
         }
+        if (status["leafTransfer"]?["allowed"]?.GetValue<bool>() == true)
+            lines.Add("Leaf transfers: allowed (your Leaf may install a receiver RedLeaf here during a transfer). Turn off: leaf-node install --disallow-leaf-transfer");
         lines.Add($"leaf-node {status["agent"]?["version"]}");
         return string.Join(Environment.NewLine, lines);
     }
@@ -600,6 +604,9 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
 
     private async Task<int> InstallAsync(IReadOnlyDictionary<string, string?> options, CancellationToken ct)
     {
+        var allowTransfer = options.ContainsKey("allow-leaf-transfer");
+        if (allowTransfer && options.ContainsKey("disallow-leaf-transfer"))
+            throw new NodeCommandException("usage", "Choose --allow-leaf-transfer or --disallow-leaf-transfer, not both.", NodeExitCodes.Usage);
         // An upgrade (or a reinstall): the running agent stops first, so the new one can take the lock
         // and the version folder it runs from can be replaced.
         if (await ControlClient.SendAsync(env.Paths, new JsonObject { ["verb"] = "stop" }, ct: ct) is not null)
@@ -608,12 +615,36 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
             await WaitForStopAsync(ct);
         }
         var installer = new NodeInstaller(env.Paths, env.Host, Platform(), env.Log);
+        ApplyLeafTransferPermission(options);
         var executable = installer.Install(AppContext.BaseDirectory, AgentIdentity.Version, options.ContainsKey("keep-running-when-logged-out"));
         output.WriteLine($"Installed leaf-node {AgentIdentity.Version} ({executable}); it starts at logon and is running now.");
         output.WriteLine($"Node data folder: {env.Paths.Data}");
+        if (Transfer.LeafTransferPermission.IsAllowed(env.Paths))
+            output.WriteLine(OperatingSystem.IsLinux()
+                ? "Leaf transfers: allowed. During a transfer your Leaf may install a receiver RedLeaf beside leaf-node."
+                : "Leaf transfers: allowed, but only Linux machines can receive a Leaf for now.");
         if (env.StateStore.Load().Pairing is null)
             output.WriteLine("Next: leaf-node pair --server https://<leaf address> --code <code from Leaf>");
         return NodeExitCodes.Ok;
+    }
+
+    /// <summary>
+    /// <c>--allow-leaf-transfer</c> or <c>--disallow-leaf-transfer</c>: the owner's answer, recorded before the agent starts
+    /// again so its first hello lists <c>leaf.transfer.v1</c> exactly as allowed. Neither flag keeps the last answer: an
+    /// upgrade neither grants nor withdraws it. Returns the permission now in force.
+    /// </summary>
+    internal bool ApplyLeafTransferPermission(IReadOnlyDictionary<string, string?> options)
+    {
+        var allow = options.ContainsKey("allow-leaf-transfer");
+        var disallow = options.ContainsKey("disallow-leaf-transfer");
+        if (allow && disallow)
+            throw new NodeCommandException("usage", "Choose --allow-leaf-transfer or --disallow-leaf-transfer, not both.", NodeExitCodes.Usage);
+        if (allow || disallow)
+        {
+            Transfer.LeafTransferPermission.Set(env.Host, env.Paths, allow, env.Time.GetUtcNow());
+            env.Audit.Record("local", allow ? "leaf-transfer-allow" : "leaf-transfer-disallow", "done");
+        }
+        return Transfer.LeafTransferPermission.IsAllowed(env.Paths);
     }
 
     private async Task<int> UninstallAsync(CancellationToken ct)

@@ -40,6 +40,9 @@ public sealed class NodeLinkHandler(string nodeId, NodeReporter reporter, AuditL
     public int OpenEchoChannels => _echoes.Count;
 
     internal NodeAssetSnapshotHost? Snapshot { get; init; }
+
+    /// <summary>Transfer ownership (<c>leaf.transfer.v1</c>): the <c>transfer.*</c> methods and the <c>transfer.http</c> forward.</summary>
+    internal Transfer.TransferHost? Transfer { get; init; }
     internal Func<string?, CancellationToken, JsonNode>? StorageLocations { get; init; }
 
     public override ChannelAcceptance? AcceptChannel(LinkSession session, ChannelOpenInfo info)
@@ -78,6 +81,22 @@ public sealed class NodeLinkHandler(string nodeId, NodeReporter reporter, AuditL
                 throw;
             }
         }
+        if (Transfer is not null && Transfer.Forward.Channel.Carries(info.Class) && session.HasFeature(LinkFeatures.LeafTransferV1))
+        {
+            try
+            {
+                if (session.PeerStaticKey is null)
+                    throw new LinkChannelResetException(NodeLink.Transfer.LeafTransferErrors.LinkNotEncrypted, "A transfer needs the link encrypted end to end.");
+                var accepted = Transfer.Forward.Accept(session, info);
+                audit.Record("channel", info.Class, "accepted", $"channel {info.Id}", session.LinkSessionId);
+                return accepted;
+            }
+            catch (LinkChannelResetException refused)
+            {
+                audit.Record("channel", info.Class, "refused", $"channel {info.Id}: {refused.Code}", session.LinkSessionId);
+                throw;
+            }
+        }
         audit.Record("channel", info.Class, "refused", $"channel {info.Id}: class not supported", session.LinkSessionId);
         return null;
     }
@@ -101,6 +120,8 @@ public sealed class NodeLinkHandler(string nodeId, NodeReporter reporter, AuditL
                 NodeScratchProtocol.Read or NodeScratchProtocol.Set when scratch is not null
                     && session.HasFeature(NodeScratchProtocol.Feature) && session.PeerStaticKey is not null
                     => ScratchLocation(scratch, method, parameters),
+                _ when Transfer is not null && Node.Transfer.TransferHost.Handles(method) && session.HasFeature(LinkFeatures.LeafTransferV1)
+                    => await Transfer.AnswerAsync(session, method, parameters, ct),
                 NodeStorageLocationsProtocol.Read when StorageLocations is { } read
                     && session.HasFeature(NodeStorageLocationsProtocol.Feature) && session.PeerStaticKey is not null
                     => read(StorageLocationCursor(parameters), ct),
@@ -141,6 +162,7 @@ public sealed class NodeLinkHandler(string nodeId, NodeReporter reporter, AuditL
     {
         var killed = forward?.ResetAll("killed_by_owner", "The node's owner ran kill-all.") ?? 0;
         killed += assets?.ResetAll("killed_by_owner", "The node's owner ran kill-all.") ?? 0;
+        killed += Transfer?.ResetAll("killed_by_owner", "The node's owner ran kill-all.") ?? 0;
         foreach (var channel in _echoes.Keys)
         {
             if (!_echoes.TryRemove(channel, out _)) continue;

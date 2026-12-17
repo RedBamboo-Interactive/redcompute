@@ -44,7 +44,8 @@ internal sealed class NodeHome : IDisposable
     public NodeEnvironment Environment(Func<NodeServerClient>? server = null, IProbeRunner? probes = null,
         Func<NodePairing, Func<ECDsa>, Func<CancellationToken, Task<ILinkTransport>>>? dial = null, LinkOptions? link = null,
         TimeSpan? hardwareReport = null, Func<RuntimeRegistration, HostSpawnSpec>? runtimeSpec = null,
-        Func<RuntimeRegistration, CancellationToken, Task<bool>>? runtimeProbe = null, TimeSpan? runtimeProbeInterval = null)
+        Func<RuntimeRegistration, CancellationToken, Task<bool>>? runtimeProbe = null, TimeSpan? runtimeProbeInterval = null,
+        Transfer.TransferHostOptions? transfer = null)
         => new()
         {
             Paths = Paths,
@@ -61,6 +62,7 @@ internal sealed class NodeHome : IDisposable
             RuntimeSpec = runtimeSpec,
             RuntimeProbe = runtimeProbe,
             RuntimeProbeInterval = runtimeProbeInterval ?? TimeSpan.FromMilliseconds(100),
+            Transfer = transfer,
         };
 
     public void Dispose()

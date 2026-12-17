@@ -273,6 +273,9 @@ internal sealed class ServerSide : LinkHandler
     /// <summary>Every <c>runtime.changed</c> the node pushed (Phase 4 design 2.4).</summary>
     public ConcurrentQueue<JsonObject> RuntimeChanges { get; } = new();
 
+    /// <summary>Every <c>transfer.progress</c> the node pushed (transfer ownership, slice 1a).</summary>
+    public ConcurrentQueue<JsonObject> TransferProgress { get; } = new();
+
     public override ValueTask<JsonNode?> OnRequestAsync(LinkSession session, string method, JsonElement parameters, CancellationToken ct)
     {
         Notifications.Enqueue(method);
@@ -291,6 +294,7 @@ internal sealed class ServerSide : LinkHandler
             Reports.Enqueue(report);
         }
         if (method == "runtime.changed") RuntimeChanges.Enqueue(JsonNode.Parse(parameters.GetRawText())!.AsObject());
+        if (method == "transfer.progress") TransferProgress.Enqueue(JsonNode.Parse(parameters.GetRawText())!.AsObject());
         return ValueTask.CompletedTask;
     }
 }
