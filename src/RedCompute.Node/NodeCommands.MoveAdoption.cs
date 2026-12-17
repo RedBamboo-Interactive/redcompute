@@ -90,18 +90,25 @@ public sealed partial class NodeCommands
             return Print(Convert.ToBase64String(existing.ExportSubjectPublicKeyInfo()));
         }
 
-        var store = env.KeyStores.ForNewKey(allowFileKey: false);
-        if (store.Kind != "cng")
-            throw new NodeCommandException("adoption_requires_windows", "This move's source PC must support a non-exportable Windows node key.",
-                NodeExitCodes.Refused);
-
+        // The node key's own stores: Windows' non-exportable CNG key, Linux's Secret Service, or on a headless Linux
+        // server (the old zero of a VPS move) the owner-only file, only with --allow-file-key as for pairing.
+        var store = env.KeyStores.ForNewKey(options.ContainsKey("allow-file-key"));
         using var key = store.Create(origin);
-        try { env.StateStore.Save(state with { PendingAdoption = new(origin, key.KeyRef) }); }
+        try
+        {
+            store.Keep(key);
+            env.StateStore.Save(state with { PendingAdoption = new(origin, key.KeyRef) });
+        }
         catch
         {
-            store.Delete(key.KeyRef, origin);
+            try { store.Delete(key.KeyRef, origin); }
+            catch
+            {
+                // the original failure is what the person needs to see
+            }
             throw;
         }
+        if (store.Kind == "file") env.Log.Info($"The adoption key is kept in {env.Paths.KeyFile} (readable only by you).");
         return Print(Convert.ToBase64String(key.SubjectPublicKeyInfo));
     }
 
@@ -119,7 +126,8 @@ public sealed partial class NodeCommands
             var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Require(options, "folder")));
             var warming = challenge.Contract == "leaf-move-adoption-warm/1";
             if (challenge.PcKeyFingerprint != MoveAdoptionProof.Fingerprint(key) || challenge.ReceiverOrigin != pending.ReceiverOrigin
-                || !string.Equals(folder, challenge.SourceAssetsDirectory, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(folder, challenge.SourceAssetsDirectory,
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
                 || pending.NodeId is not null && (pending.NodeId != challenge.NodeId || pending.ReceiverInstallId != challenge.ReceiverInstallId)
                 || warming && (pending.ChallengeSha256 is not null || pending.WarmChallengeSha256 is { } prior && prior != digest)
                 || !warming && (pending.ChallengeSha256 is { } previous && previous != digest

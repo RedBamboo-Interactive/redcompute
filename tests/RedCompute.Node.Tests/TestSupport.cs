@@ -45,12 +45,12 @@ internal sealed class NodeHome : IDisposable
         Func<NodePairing, Func<ECDsa>, Func<CancellationToken, Task<ILinkTransport>>>? dial = null, LinkOptions? link = null,
         TimeSpan? hardwareReport = null, Func<RuntimeRegistration, HostSpawnSpec>? runtimeSpec = null,
         Func<RuntimeRegistration, CancellationToken, Task<bool>>? runtimeProbe = null, TimeSpan? runtimeProbeInterval = null,
-        Transfer.TransferHostOptions? transfer = null)
+        Transfer.TransferHostOptions? transfer = null, INodeKeyStores? keyStores = null)
         => new()
         {
             Paths = Paths,
             Host = Host,
-            KeyStores = new FileKeyStores(Paths),
+            KeyStores = keyStores ?? new FileKeyStores(Paths),
             Log = new NodeLog(Paths.LogFile, Log),
             ServerClient = server ?? (() => new NodeServerClient(new StubHttp((_, _) => throw new HttpRequestException("no server")))),
             ProbeRunner = probes ?? new ScriptedProbes(),

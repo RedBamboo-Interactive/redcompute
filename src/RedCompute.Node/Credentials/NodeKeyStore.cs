@@ -33,6 +33,14 @@ public interface INodeKeyStore
     /// <summary>Records the key (and the node id beside it) after the server accepted it.</summary>
     void Commit(NodeKey key, string nodeId);
 
+    /// <summary>
+    /// Keeps a key before any server paired it, with the same protection <see cref="Commit"/> gives: a moved Leaf's
+    /// source-PC adoption key, which the receiving Leaf pins by fingerprint and which must outlive the command that made
+    /// it (<c>leaf-node storage adoption-key</c>) until <c>pair --adopt-source-pc</c> commits it. CNG already did at
+    /// <see cref="Create"/>; the Secret Service and the file keep it now. <see cref="Delete"/> removes it.
+    /// </summary>
+    void Keep(NodeKey key);
+
     /// <summary>The key for a reference, or null when it is gone.</summary>
     ECDsa? Open(string keyRef, string origin);
 

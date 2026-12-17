@@ -9,7 +9,8 @@ namespace RedCompute.Node.Credentials;
 /// on Plasma 6, GNOME Keyring elsewhere), through <c>libsecret-1.so.0</c>'s non-variadic
 /// <c>secret_password_*v_sync</c> calls with a GLib hash table of attributes
 /// <c>{app: leaf-node, origin, nodeId, keyId}</c>. No package. The key stays in memory until the server
-/// paired it (<see cref="Commit"/>), so a refused pairing leaves nothing in the keyring.
+/// paired it (<see cref="Commit"/>), so a refused pairing leaves nothing in the keyring; only a moved Leaf's
+/// source-PC adoption key is kept before (<see cref="Keep"/>, with an empty <c>nodeId</c>).
 /// </summary>
 public sealed class SecretServiceKeyStore : INodeKeyStore
 {
@@ -46,12 +47,26 @@ public sealed class SecretServiceKeyStore : INodeKeyStore
     public void Commit(NodeKey key, string nodeId)
     {
         var library = Require();
+        Store(library, key, nodeId, $"Leaf Node key ({key.Origin})");
+        // A kept adoption key's item (no node id yet) gives way to the paired one; both hold the same key, and
+        // Open and Delete match on the key id alone, so a failure here leaves a duplicate, never a missing key.
+        Call(() => library.Clear(new() { ["app"] = App, ["nodeId"] = PendingNodeId, ["keyId"] = KeyId(key.KeyRef) }));
+    }
+
+    /// <summary>A moved Leaf's source-PC key, kept before pairing: the same keyring item, with no node id yet.</summary>
+    public void Keep(NodeKey key) => Store(Require(), key, PendingNodeId, $"Leaf Node adoption key ({key.Origin})");
+
+    /// <summary>The <c>nodeId</c> attribute of a key no server has paired yet.</summary>
+    internal const string PendingNodeId = "";
+
+    private static void Store(Libsecret library, NodeKey key, string nodeId, string label)
+    {
         var pkcs8 = key.Key.ExportPkcs8PrivateKey();
         var secret = Convert.ToBase64String(pkcs8);
         CryptographicOperations.ZeroMemory(pkcs8);
         var result = Call(() => library.Store(
             new() { ["app"] = App, ["origin"] = key.Origin, ["nodeId"] = nodeId, ["keyId"] = KeyId(key.KeyRef) },
-            $"Leaf Node key ({key.Origin})", secret));
+            label, secret));
         if (result.Error is not null)
             throw new NodeCommandException("secret_store_failed", $"The Secret Service did not store the node key: {result.Error}");
     }

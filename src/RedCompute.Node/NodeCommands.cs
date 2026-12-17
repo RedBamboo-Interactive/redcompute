@@ -46,7 +46,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
         Files the paired Leaf may keep here (only you turn it on, on this machine; turning it off deletes nothing):
           leaf-node storage enable [--quota 50GB]   (default: a quarter of the disk's free space)
           leaf-node storage adopt --folder <existing directory> --inventory <signed move inventory> --sha256 <inventory SHA-256> [--quota 150GB]
-          leaf-node storage adoption-key --server https://<receiving Leaf>
+          leaf-node storage adoption-key --server https://<receiving Leaf> [--allow-file-key]
           leaf-node storage prepare-adoption --challenge <signed challenge> --receiver-fingerprint <fingerprint>
                 --folder <original folder> --inventory <adoption catalogue> [--quota 150GB]
           leaf-node storage disable | status

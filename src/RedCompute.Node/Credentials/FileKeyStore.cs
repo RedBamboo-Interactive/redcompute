@@ -18,6 +18,8 @@ public sealed class FileKeyStore(NodePaths paths) : INodeKeyStore
 
     public NodeKey Create(string origin) => new(Prefix + FileName, origin, ECDsa.Create(ECCurve.NamedCurves.nistP256));
 
+    public void Keep(NodeKey key) => Commit(key, nodeId: "");
+
     public void Commit(NodeKey key, string nodeId)
     {
         Directory.CreateDirectory(paths.Data);

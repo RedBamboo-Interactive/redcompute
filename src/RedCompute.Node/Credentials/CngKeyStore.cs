@@ -35,6 +35,11 @@ public sealed class CngKeyStore : INodeKeyStore
         return new NodeKey(Prefix + name, origin, new ECDsaCng(key));
     }
 
+    public void Keep(NodeKey key)
+    {
+        // Persisted at Create: the CNG key outlives the process already.
+    }
+
     public void Commit(NodeKey key, string nodeId)
     {
         var blob = new JsonObject { ["keyName"] = key.KeyRef[Prefix.Length..], ["nodeId"] = nodeId }.ToJsonString();
