@@ -20,6 +20,11 @@ public class ClaudeSessionRecord
     public double? CostUsd { get; set; }
     public int? InputTokens { get; set; }
     public PromptCacheUsage? PromptCache { get; set; }
+    /// <summary>
+    /// Successful context compactions (compact_boundary). Null for a row written before the count
+    /// whose CLI transcript has not been read yet (see ClaudeSessionService.EnsureCompactionCount).
+    /// </summary>
+    public int? CompactionCount { get; set; }
     public int? OutputTokens { get; set; }
     public int? CacheReadInputTokens { get; set; }
     public int? CacheCreationInputTokens { get; set; }

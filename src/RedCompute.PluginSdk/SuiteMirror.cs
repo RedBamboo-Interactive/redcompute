@@ -32,6 +32,8 @@ public sealed class AiSessionSnapshot
     public int? CacheReadInputTokens { get; init; }
     public int? CacheCreationInputTokens { get; init; }
     public PromptCacheUsage? PromptCache { get; init; }
+    /// <summary>Successful context compactions; null when the provider cannot observe them (UnifiedSessionInfo.CompactionCount).</summary>
+    public int? CompactionCount { get; init; }
     public int? ContextTokens { get; init; }
     public int? ContextWindow { get; init; }
     public string? Effort { get; init; }

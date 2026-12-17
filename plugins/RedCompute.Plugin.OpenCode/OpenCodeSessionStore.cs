@@ -37,6 +37,7 @@ public class OpenCodeSessionStore : IOpenCodeSessionStore
         CostUsd = r.CostUsd,
         InputTokens = r.InputTokens,
         PromptCache = r.PromptCache,
+        CompactionCount = r.CompactionCount,
         OutputTokens = r.OutputTokens,
         // ACP usage_update.used is current context usage. The record keeps it in InputTokens.
         ContextTokens = r.InputTokens,
@@ -122,6 +123,7 @@ public class OpenCodeSessionStore : IOpenCodeSessionStore
             existing.CostUsd = record.CostUsd;
             existing.InputTokens = record.InputTokens;
             existing.PromptCache = record.PromptCache;
+            existing.CompactionCount = record.CompactionCount;
             existing.OutputTokens = record.OutputTokens;
             existing.ContextWindow = record.ContextWindow;
             existing.JobId = record.JobId;

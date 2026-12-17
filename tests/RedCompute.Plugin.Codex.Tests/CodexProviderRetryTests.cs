@@ -161,7 +161,7 @@ public sealed class CodexProviderRetryTests
         Assert.Null(harness.Read().ProviderRetry);
     }
 
-    private sealed class Harness
+    internal sealed class Harness
     {
         private readonly CodexInteractiveService _service;
         private readonly object _session;
@@ -196,6 +196,8 @@ public sealed class CodexProviderRetryTests
 
         public void Start(string id) => Notify("turn/started", new { turn = new { id } });
 
+        public bool SetInference(string? model, string? effort) => _service.TrySetInferenceSettings("session-1", model, effort);
+
         // The interrupt route's own bookkeeping, without sending turn/interrupt to an app-server.
         public void Interrupt()
         {
@@ -212,7 +214,7 @@ public sealed class CodexProviderRetryTests
                 .Invoke(null, [info])!;
     }
 
-    private sealed class CodexTestStore : ICodexSessionStore
+    internal sealed class CodexTestStore : ICodexSessionStore
     {
         public List<CodexMessageRecord> Messages { get; } = [];
         private CodexSessionRecord? _record;

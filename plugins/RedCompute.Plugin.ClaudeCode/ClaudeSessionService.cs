@@ -1152,6 +1152,8 @@ public partial class ClaudeSessionService
             QualityTier = qualityTier,
             ProviderEntity = providerEntity,
             ClaudeSessionId = nativeId,
+            // A new session has had no compaction; every boundary from here on is counted.
+            CompactionCount = 0,
             DeveloperInstructions = developerInstructions,
             DeliveredAsOneMessage = deliveredAsOneMessage,
             Placement = placement,
@@ -1290,6 +1292,8 @@ public partial class ClaudeSessionService
         }
 
         sessionRecord.Dismissed = false;
+        // Loaded before its CLI starts, so no boundary of this process is in the count yet.
+        EnsureCompactionCount(sessionRecord);
         _sessionStore.SaveSession(sessionRecord);
 
         var claudePath = ResolveClaudePath();
@@ -1340,6 +1344,7 @@ public partial class ClaudeSessionService
                 ?? (sessionRecord.MessageCount > 0 || sessionRecord.InputTokens.HasValue || sessionRecord.CostUsd > 0
                     ? new(null, Partial: true)
                     : null),
+            CompactionCount = sessionRecord.CompactionCount,
             OutputTokens = sessionRecord.OutputTokens,
             CacheReadInputTokens = sessionRecord.CacheReadInputTokens,
             CacheCreationInputTokens = sessionRecord.CacheCreationInputTokens,
@@ -2113,6 +2118,9 @@ public partial class ClaudeSessionService
 
         if (!_sessions.TryRemove(new KeyValuePair<string, ManagedSession>(sessionId, session)))
             return IdleNativeMcpCheck.ExitUnconfirmed;
+        // The relaunch will not offer a tool this process had: the cached prefix (tools first) is gone.
+        if (ClaudeNativeMcp.LosesTools(installed, plan))
+            session.Info.PromptCache = PromptCacheInvalidations.Mark(session.Info.PromptCache, PromptCacheInvalidations.ToolsChanged);
         CompleteIdlePark(session, SessionStopReasons.NativeMcpPolicyChanged);
         return IdleNativeMcpCheck.Parked;
     }
@@ -2290,6 +2298,7 @@ public partial class ClaudeSessionService
         CostUsd = r.CostUsd,
         InputTokens = r.InputTokens,
         PromptCache = r.PromptCache,
+        CompactionCount = r.CompactionCount,
         OutputTokens = r.OutputTokens,
         CacheReadInputTokens = r.CacheReadInputTokens,
         CacheCreationInputTokens = r.CacheCreationInputTokens,
@@ -3279,6 +3288,72 @@ public partial class ClaudeSessionService
         // shows as one settled pair.
         OpenCompaction(session);
         SettleCompaction(session, DescribeCompactBoundary(root));
+        CountCompaction(root, session);
+    }
+
+    /// <summary>
+    /// One compact_boundary is one successful compaction of the main context (a failed one ends in
+    /// compact_result "failed" and no boundary). Session metadata only: the transcript pair above is
+    /// unchanged. A resumed CLI does not re-deliver earlier boundaries (2026-12-17: across 88 sessions
+    /// with transcripts, RedCompute's recorded compaction pairs never outnumbered the transcript's
+    /// boundaries but for one failed compaction); a boundary uuid this process already counted is
+    /// still never counted twice.
+    /// </summary>
+    private void CountCompaction(JsonElement root, ManagedSession session)
+    {
+        // A subagent compacts its own context, not this session's.
+        if (ParentToolUseId(root) is not null) return;
+        if (ReadOptionalString(root, "uuid") is { } uuid && !session.CountedCompactions.Add(uuid)) return;
+        var info = session.Info;
+        // Null: an older session whose transcript could not be counted. Its total stays unknown.
+        if (info.CompactionCount is { } count)
+            info.CompactionCount = count + 1;
+        info.PromptCache = PromptCacheInvalidations.Mark(info.PromptCache, PromptCacheInvalidations.Compacted);
+        PersistSessionRecord(info);
+    }
+
+    /// <summary>
+    /// Fills the count of a session stored before it existed from the CLI's own transcript: one
+    /// streaming line scan, no JSON parse. Left null when the transcript cannot be found or read.
+    /// </summary>
+    internal void EnsureCompactionCount(ClaudeSessionRecord record)
+    {
+        if (record.CompactionCount is not null) return;
+        if (record.MessageCount == 0)
+        {
+            record.CompactionCount = 0;
+            return;
+        }
+        if (string.IsNullOrEmpty(record.ClaudeSessionId) || string.IsNullOrEmpty(record.ProjectPath)) return;
+        try
+        {
+            var transcript = ClaudeTranscriptPaths.FindTranscript(_host, record.ProjectPath, record.ClaudeSessionId,
+                ProjectsRootOverride);
+            if (transcript is null) return;
+            record.CompactionCount = CountCompactBoundaries(_host.Files.ReadLines(_host.Path(transcript)));
+            _log($"[Claude] Session {record.Id}: {record.CompactionCount} compaction(s) counted from its transcript", null);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _log($"[Claude] Session {record.Id}: compactions could not be counted from its transcript: {ex.Message}", null);
+        }
+    }
+
+    /// <summary>
+    /// The main-chain compact_boundary lines of a CLI transcript. The CLI writes
+    /// <c>"type":"system","subtype":"compact_boundary"</c> together; inside a string value the quotes
+    /// would be escaped, so only a real record matches. Subagent (sidechain) compactions are not the session's.
+    /// </summary>
+    internal static int CountCompactBoundaries(IEnumerable<string> lines)
+    {
+        var count = 0;
+        foreach (var line in lines)
+        {
+            if (line.Contains("\"type\":\"system\",\"subtype\":\"compact_boundary\"", StringComparison.Ordinal)
+                && !line.Contains("\"isSidechain\":true", StringComparison.Ordinal))
+                count++;
+        }
+        return count;
     }
 
     internal static string DescribeCompactBoundary(JsonElement root)
@@ -4653,6 +4728,9 @@ public partial class ClaudeSessionService
         if (!evt.TryGetProperty("message", out var msg)) return;
         msg.TryGetProperty("usage", out var usage);
         session.LatestPromptCacheRequest = ReadPromptCacheCounts(usage);
+        // A subagent's request (parent_tool_use_id) has its own prefix and says nothing of this one's cache.
+        if (ParentToolUseId(root) is null)
+            session.Info.PromptCache = ObservePromptCacheRequest(session.Info.PromptCache, usage, DateTimeOffset.UtcNow);
         if (usage.ValueKind != JsonValueKind.Object) return;
 
         var input = usage.TryGetProperty("input_tokens", out var it) ? it.GetInt32() : 0;
@@ -4681,6 +4759,38 @@ public partial class ClaudeSessionService
             || Count(usage, "cache_creation_input_tokens") is not { } written)
             return null;
         return new((long)fresh + read + written, read);
+    }
+
+    /// <summary>
+    /// A main-loop request seen at its message_start: when it started if it read or wrote the cache,
+    /// and the TTL of what it wrote (<see cref="ReadCacheWriteTtl"/>). Any pending invalidation is over.
+    /// </summary>
+    internal static PromptCacheUsage ObservePromptCacheRequest(PromptCacheUsage? prior, JsonElement usage, DateTimeOffset startedAt)
+    {
+        static long Count(JsonElement usage, string name) =>
+            usage.ValueKind == JsonValueKind.Object && usage.TryGetProperty(name, out var field)
+            && field.ValueKind == JsonValueKind.Number && field.TryGetInt64(out var count) ? count : 0;
+
+        var touched = Count(usage, "cache_read_input_tokens") > 0 || Count(usage, "cache_creation_input_tokens") > 0;
+        return (prior ?? new(null)).ObserveRequest(startedAt, touched, ReadCacheWriteTtl(usage));
+    }
+
+    /// <summary>
+    /// The TTL of the entry a request wrote, from <c>usage.cache_creation</c>: anything written to the
+    /// 1h bucket is 3600 (a 5m write beside it can only be a shorter tail), else a 5m write is 300.
+    /// Null when the request wrote nothing or did not break the write down: the previous TTL stands.
+    /// </summary>
+    internal static int? ReadCacheWriteTtl(JsonElement usage)
+    {
+        if (usage.ValueKind != JsonValueKind.Object || !usage.TryGetProperty("cache_creation", out var creation)
+            || creation.ValueKind != JsonValueKind.Object)
+            return null;
+        static bool Wrote(JsonElement creation, string name) =>
+            creation.TryGetProperty(name, out var field) && field.ValueKind == JsonValueKind.Number
+            && field.TryGetInt64(out var tokens) && tokens > 0;
+        if (Wrote(creation, "ephemeral_1h_input_tokens")) return 3600;
+        if (Wrote(creation, "ephemeral_5m_input_tokens")) return 300;
+        return null;
     }
 
     internal static PromptCacheUsage AccumulatePromptCache(PromptCacheUsage? prior, JsonElement usage)
@@ -4976,6 +5086,7 @@ public partial class ClaudeSessionService
                 CostUsd = info.CostUsd,
                 InputTokens = info.InputTokens,
                 PromptCache = info.PromptCache,
+                CompactionCount = info.CompactionCount,
                 OutputTokens = info.OutputTokens,
                 CacheReadInputTokens = info.CacheReadInputTokens,
                 CacheCreationInputTokens = info.CacheCreationInputTokens,
@@ -5177,6 +5288,8 @@ public partial class ClaudeSessionService
         public ConcurrentDictionary<string, byte> LoggedSystemSubtypes { get; } = new(StringComparer.Ordinal);
         // The ContextCompaction tool_use awaiting its result, with the turn it belongs to.
         public (string ToolUseId, string? TurnUid)? OpenCompaction { get; set; }
+        // compact_boundary uuids already counted in CompactionCount by this process. Read thread only.
+        public HashSet<string> CountedCompactions { get; } = new(StringComparer.Ordinal);
         public object BackgroundPublishGate { get; } = new();
         public DateTimeOffset LastBackgroundPublish { get; set; }
         public bool BackgroundPublishScheduled { get; set; }

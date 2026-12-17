@@ -363,6 +363,7 @@ public class OpenCodeProvider : IPluginProvider, IPluginEventSource, IJobExtende
         CostUsd = s.CostUsd,
         InputTokens = s.InputTokens,
         PromptCache = s.PromptCache,
+        CompactionCount = s.CompactionCount,
         OutputTokens = s.OutputTokens,
         ContextTokens = s.InputTokens,
         ContextWindow = s.ContextWindow,

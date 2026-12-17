@@ -990,6 +990,7 @@ public class CodexSessionService
         CostUsd = r.CostUsd,
         InputTokens = r.InputTokens,
         PromptCache = r.PromptCache,
+        CompactionCount = r.CompactionCount,
         OutputTokens = r.OutputTokens,
         CachedInputTokens = r.CachedInputTokens,
         ContextTokens = r.ContextTokens,

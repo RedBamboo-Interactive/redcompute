@@ -458,6 +458,7 @@ public class ClaudeCodeProvider : IPluginProvider, IPluginEventSource, IJobExten
         CostUsd = s.CostUsd,
         InputTokens = s.InputTokens,
         PromptCache = s.PromptCache,
+        CompactionCount = s.CompactionCount,
         OutputTokens = s.OutputTokens,
         CachedInputTokens = (s.CacheReadInputTokens ?? 0) + (s.CacheCreationInputTokens ?? 0) > 0
             ? (s.CacheReadInputTokens ?? 0) + (s.CacheCreationInputTokens ?? 0) : null,

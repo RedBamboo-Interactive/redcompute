@@ -29,6 +29,8 @@ public class CodexSessionInfo
     public double? CostUsd { get; set; }
     public int? InputTokens { get; set; }
     public PromptCacheUsage? PromptCache { get; set; }
+    // Completed contextCompaction items; null for a session from before the count.
+    public int? CompactionCount { get; set; }
     public int? OutputTokens { get; set; }
     public int? CachedInputTokens { get; set; }
     public int? ContextTokens { get; set; }

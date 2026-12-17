@@ -64,6 +64,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         /// renders every message twice.
         /// </summary>
         public HashSet<string> StreamedItems { get; } = [];
+        // contextCompaction item ids already counted in CompactionCount by this process.
+        public HashSet<string> CountedCompactions { get; } = new(StringComparer.Ordinal);
 
         public CodexTerminalActivity TerminalActivity { get; } = new();
 
@@ -366,6 +368,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             UserName = userName,
             UserAvatarUrl = userAvatarUrl,
             LastActivity = DateTimeOffset.UtcNow,
+            // A new thread has had no compaction; every completed one from here on is counted.
+            CompactionCount = 0,
             // Not started through RedCompute's access rules: ask, the fail-closed level.
             Access = access is { AccessLevel: not null } ? access : new Core.Sessions.SessionAccessState(Core.Sessions.SessionAccessLevels.Ask),
         };
@@ -1594,6 +1598,9 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         }
 
         var itemMethod = method.Replace('.', '/');
+        // Before any turn filter: a completed compaction happened to the thread whichever turn ran it.
+        if (itemMethod == "item/completed" && CountCompaction(session, @params))
+            Persist(session.Info);
         var itemTurnId = itemMethod.StartsWith("item/", StringComparison.Ordinal)
             ? Str(@params, "turnId") : null;
         if (itemTurnId is not null && session.InterruptedTurnIds.Contains(itemTurnId))
@@ -1676,6 +1683,33 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
                 ? uid : null;
             Emit(session, evt, broadcast, voiceTurn);
         }
+    }
+
+    /// <summary>
+    /// One completed <c>contextCompaction</c> item is one successful compaction of this thread.
+    /// Session metadata only: the ContextCompaction pair the mapper emits is unchanged. Counted once
+    /// per item id; an item of another thread (a sub-agent's) is not this session's.
+    /// </summary>
+    private static bool CountCompaction(ManagedSession session, JsonElement parameters)
+    {
+        if (parameters.ValueKind != JsonValueKind.Object
+            || !parameters.TryGetProperty("item", out var item) || item.ValueKind != JsonValueKind.Object
+            || CodexEventMapper.NormaliseItemType(Str(item, "type")) != "contextCompaction")
+            return false;
+        if (Str(parameters, "threadId") is { } threadId && session.Info.ThreadId is { } own && threadId != own)
+            return false;
+        if (Str(item, "id") is { } id && !session.CountedCompactions.Add(id))
+            return false;
+        var info = session.Info;
+        lock (info.PersistenceGate)
+        {
+            // Null: a session from before the count. Its total stays unknown.
+            if (info.CompactionCount is { } count)
+                info.CompactionCount = count + 1;
+            // The next request misses; ApplyUsage replaces the usage, and with it this mark, when it is observed.
+            info.PromptCache = PromptCacheInvalidations.Mark(info.PromptCache, PromptCacheInvalidations.Compacted);
+        }
+        return true;
     }
 
     /// <summary>
@@ -2331,9 +2365,11 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             var info = session.Info;
             lock (info.PersistenceGate)
             {
-                var previous = (info.Model, info.Effort, info.QualityTier, info.ContextWindow, info.ContextTokens);
+                var previous = (info.Model, info.Effort, info.QualityTier, info.ContextWindow, info.ContextTokens, info.PromptCache);
                 if (model != info.Model)
                 {
+                    if (RunsDifferentModel(info.Model, model))
+                        info.PromptCache = PromptCacheInvalidations.Mark(info.PromptCache, PromptCacheInvalidations.ModelChanged);
                     info.Model = model;
                     info.QualityTier = null;
                     info.ContextWindow = null;
@@ -2346,7 +2382,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
                 }
                 catch
                 {
-                    (info.Model, info.Effort, info.QualityTier, info.ContextWindow, info.ContextTokens) = previous;
+                    (info.Model, info.Effort, info.QualityTier, info.ContextWindow, info.ContextTokens, info.PromptCache) = previous;
                     throw;
                 }
             }
@@ -2358,6 +2394,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         if (record is null || string.IsNullOrWhiteSpace(record.ThreadId)) return false;
         if (model != record.Model)
         {
+            if (RunsDifferentModel(record.Model, model))
+                record.PromptCache = PromptCacheInvalidations.Mark(record.PromptCache, PromptCacheInvalidations.ModelChanged);
             record.Model = model;
             record.QualityTier = null;
             record.ContextWindow = null;
@@ -2367,6 +2405,14 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         _store.SaveSession(record);
         return true;
     }
+
+    /// <summary>
+    /// Two named models: the prompt cache is per model, so the next turn writes its whole context again.
+    /// A change to or from the unnamed default is not counted, since the default may be the same model.
+    /// </summary>
+    internal static bool RunsDifferentModel(string? previous, string? next)
+        => !string.IsNullOrWhiteSpace(previous) && !string.IsNullOrWhiteSpace(next)
+            && !string.Equals(previous.Trim(), next.Trim(), StringComparison.Ordinal);
 
     private void HandleUserInputRequest(ManagedSession session, JsonElement id, JsonElement @params)
     {
@@ -2828,6 +2874,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
                 CostUsd = info.CostUsd,
                 InputTokens = info.InputTokens,
                 PromptCache = info.PromptCache,
+                CompactionCount = info.CompactionCount,
                 OutputTokens = info.OutputTokens,
                 CachedInputTokens = info.CachedInputTokens,
                 ContextTokens = info.ContextTokens,
@@ -2878,6 +2925,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         CostUsd = r.CostUsd,
         InputTokens = r.InputTokens,
         PromptCache = r.PromptCache,
+        CompactionCount = r.CompactionCount,
         OutputTokens = r.OutputTokens,
         CachedInputTokens = r.CachedInputTokens,
         ContextTokens = r.ContextTokens,

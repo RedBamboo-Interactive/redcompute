@@ -95,6 +95,7 @@ public class ClaudeSessionStore : IClaudeSessionStore
         CostUsd = r.CostUsd,
         InputTokens = r.InputTokens,
         PromptCache = r.PromptCache,
+        CompactionCount = r.CompactionCount,
         OutputTokens = r.OutputTokens,
         CacheReadInputTokens = r.CacheReadInputTokens,
         CacheCreationInputTokens = r.CacheCreationInputTokens,
@@ -216,6 +217,7 @@ public class ClaudeSessionStore : IClaudeSessionStore
             existing.CostUsd = record.CostUsd;
             existing.InputTokens = record.InputTokens;
             existing.PromptCache = record.PromptCache;
+            existing.CompactionCount = record.CompactionCount;
             existing.OutputTokens = record.OutputTokens;
             existing.CacheReadInputTokens = record.CacheReadInputTokens;
             existing.CacheCreationInputTokens = record.CacheCreationInputTokens;

@@ -56,7 +56,7 @@ public class CodexDbContext : DbContext
                      {
                          "ThreadId TEXT", "Effort TEXT", "QualityTier TEXT", "ProviderEntity TEXT", "RepositoryId TEXT", "Source TEXT",
                          "ProcessId INTEGER", "LastActivity TEXT", "ContextTokens INTEGER",
-                         "ContextWindow INTEGER", "PromptCache TEXT",
+                         "ContextWindow INTEGER", "PromptCache TEXT", "CompactionCount INTEGER",
                          "UserId TEXT", "UserName TEXT", "UserAvatarUrl TEXT",
                          "DeveloperInstructions TEXT", "ScratchDirectory TEXT",
                          "ExecutionProfile TEXT NOT NULL DEFAULT 'default'",

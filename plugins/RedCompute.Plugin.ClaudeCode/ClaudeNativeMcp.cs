@@ -64,6 +64,18 @@ internal static class ClaudeNativeMcp
         => generation.Servers.All(installed => current.Servers.Any(server =>
             server.Id == installed.Id && server.Declaration.Revision == installed.Declaration.Revision));
 
+    /// <summary>
+    /// Whether a relaunch under <paramref name="current"/> loses a tool <paramref name="generation"/>
+    /// gave the CLI: a launch projects only the plan's servers and their declared tools, so a tool the
+    /// plan no longer declares for its server cannot come back. A revision that keeps every tool name
+    /// is not counted: its definitions may or may not have changed.
+    /// </summary>
+    internal static bool LosesTools(Generation generation, Plan current)
+        => generation.Servers.Any(installed =>
+            current.Servers.FirstOrDefault(server => server.Id == installed.Id) is not { } kept
+                ? installed.Declaration.Tools.Length > 0
+                : installed.Declaration.Tools.Except(kept.Declaration.Tools, StringComparer.Ordinal).Any());
+
     internal static async Task<Configuration> ApplyAsync(IExecutionHost host, string cli, string sessionId,
         JobProvenance? provenance, IReadOnlyDictionary<string, string>? environment, List<string> arguments,
         CancellationToken ct)

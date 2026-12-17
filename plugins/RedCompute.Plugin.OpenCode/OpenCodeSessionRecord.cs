@@ -19,6 +19,8 @@ public class OpenCodeSessionRecord
     public double? CostUsd { get; set; }
     public int? InputTokens { get; set; }
     public PromptCacheUsage? PromptCache { get; set; }
+    /// <summary>Successful compactions as OpenCode's store last reported them; null until read.</summary>
+    public int? CompactionCount { get; set; }
     public int? OutputTokens { get; set; }
     public int? ContextWindow { get; set; }
     public Guid? JobId { get; set; }

@@ -28,6 +28,8 @@ public class OpenCodeSessionInfo
     public double? CostUsd { get; set; }
     public int? InputTokens { get; set; }
     public PromptCacheUsage? PromptCache { get; set; }
+    // Read from OpenCode's own store with the prompt cache; null until it has been read.
+    public int? CompactionCount { get; set; }
     public int? OutputTokens { get; set; }
     public int? ContextWindow { get; set; }
     public Guid? JobId { get; set; }

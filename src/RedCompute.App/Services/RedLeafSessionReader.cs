@@ -1080,6 +1080,7 @@ public sealed partial class RedLeafSessionReader : ISessionRollbackTranscript
             OutputTokens = outputTokens,
             CachedInputTokens = cachedInputTokens,
             PromptCache = promptCache,
+            CompactionCount = Int(d, "compaction_count"),
             // Older OpenCode snapshots stored ACP current context usage only in input_tokens.
             ContextTokens = Int(d, "context_tokens")
                 ?? (provider.Equals("opencode", StringComparison.OrdinalIgnoreCase) ? inputTokens : null),

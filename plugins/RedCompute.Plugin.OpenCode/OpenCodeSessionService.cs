@@ -304,6 +304,7 @@ public partial class OpenCodeSessionService
             CostUsd = record.CostUsd,
             InputTokens = record.InputTokens,
             PromptCache = record.PromptCache,
+            CompactionCount = record.CompactionCount,
             OutputTokens = record.OutputTokens,
             ContextWindow = record.ContextWindow,
             Effort = record.Effort,
@@ -522,6 +523,8 @@ public partial class OpenCodeSessionService
                 {
                     session.AcpSessionId = sid.GetString();
                     info.OpenCodeSessionId = session.AcpSessionId;
+                    // A new native session has had no compaction; each turn's end reads the store again.
+                    info.CompactionCount = 0;
                 }
 
                 if (!string.IsNullOrEmpty(resolvedModel) && session.AcpSessionId != null)
@@ -1898,6 +1901,16 @@ public partial class OpenCodeSessionService
                 session.Info.PromptCache = previous with { Partial = true, LatestRequest = null };
             _log($"[OpenCode] Prompt cache unavailable for {session.Info.Id}: {ex.GetType().Name}", null);
         }
+        try
+        {
+            // An unreadable store keeps the last count it gave.
+            if (_nativeSessionReader.ReadCompactionCount(nativeSessionId) is { } compactions)
+                session.Info.CompactionCount = compactions;
+        }
+        catch (Exception ex)
+        {
+            _log($"[OpenCode] Compaction count unavailable for {session.Info.Id}: {ex.GetType().Name}", null);
+        }
     }
 
     private void PersistSessionRecord(OpenCodeSessionInfo info)
@@ -1920,6 +1933,7 @@ public partial class OpenCodeSessionService
             CostUsd = info.CostUsd,
             InputTokens = info.InputTokens,
             PromptCache = info.PromptCache,
+            CompactionCount = info.CompactionCount,
             OutputTokens = info.OutputTokens,
             ContextWindow = info.ContextWindow,
             JobId = info.JobId,
@@ -2543,6 +2557,7 @@ public partial class OpenCodeSessionService
         CostUsd = r.CostUsd,
         InputTokens = r.InputTokens,
         PromptCache = r.PromptCache,
+        CompactionCount = r.CompactionCount,
         OutputTokens = r.OutputTokens,
         JobId = r.JobId,
         OpenCodeSessionId = r.OpenCodeSessionId,

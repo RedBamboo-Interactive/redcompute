@@ -160,6 +160,14 @@ public class ClaudeDbContext : DbContext
             PlacementColumnAddedIn = timer.Elapsed;
         }
 
+        // Nullable: a row from before the count reads NULL until its CLI transcript is counted.
+        if (!columns.Contains("CompactionCount"))
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE Sessions ADD COLUMN CompactionCount INTEGER";
+            alter.ExecuteNonQuery();
+        }
+
         if (!columns.Contains("Unattended"))
         {
             using var alter = conn.CreateCommand();

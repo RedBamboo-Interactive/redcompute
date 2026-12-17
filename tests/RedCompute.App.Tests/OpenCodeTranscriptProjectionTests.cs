@@ -227,6 +227,43 @@ public sealed class OpenCodeTranscriptProjectionTests
         }
     }
 
+    [Fact]
+    public void NativeCompactionCountIsEveryCompletedCompactionWithoutAnError()
+    {
+        var dbPath = Path.Combine(Path.GetTempPath(), $"opencode-compactions-{Guid.NewGuid():N}.db");
+        try
+        {
+            Assert.Null(new OpenCodeNativeSessionReader(dbPath).ReadCompactionCount("session-1"));
+            CreateNativeDb(dbPath);
+            var reader = new OpenCodeNativeSessionReader(dbPath);
+            // The fixture's one completed compaction message.
+            Assert.Equal(1, reader.ReadCompactionCount("session-1"));
+            Assert.Equal(0, reader.ReadCompactionCount("unrelated"));
+
+            using var connection = new SqliteConnection($"Data Source={dbPath};Pooling=False");
+            connection.Open();
+            Insert(connection, "message", "compaction-2", "session-1", "compaction-2", 20,
+                """{"role":"assistant","mode":"compaction","summary":true,"finish":"stop","time":{"created":20,"completed":21}}""");
+            // Failed (carries an error), still running, a user message whose summary is an object, another session's.
+            Insert(connection, "message", "compaction-failed", "session-1", "compaction-failed", 22,
+                """{"role":"assistant","mode":"compaction","summary":true,"error":{"name":"APIError"},"time":{"created":22,"completed":23}}""");
+            Insert(connection, "message", "compaction-running", "session-1", "compaction-running", 24,
+                """{"role":"assistant","mode":"compaction","summary":true,"time":{"created":24}}""");
+            Insert(connection, "message", "user-summary", "session-1", "user-summary", 25,
+                """{"role":"user","summary":{"diffs":[]},"time":{"created":25}}""");
+            Insert(connection, "message", "other-compaction", "unrelated", "other-compaction", 26,
+                """{"role":"assistant","mode":"compaction","summary":true,"time":{"created":26,"completed":27}}""");
+
+            Assert.Equal(2, reader.ReadCompactionCount("session-1"));
+            Assert.Equal(1, reader.ReadCompactionCount("unrelated"));
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            File.Delete(dbPath);
+        }
+    }
+
     private static void CreateNativeDb(string dbPath)
     {
         using var connection = new SqliteConnection($"Data Source={dbPath}");

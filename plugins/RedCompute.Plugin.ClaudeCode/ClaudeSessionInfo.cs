@@ -32,6 +32,8 @@ public class ClaudeSessionInfo
     public double? CostUsd { get; set; }
     public int? InputTokens { get; set; }
     public PromptCacheUsage? PromptCache { get; set; }
+    // Successful compactions; null only for an older session whose transcript could not be counted.
+    public int? CompactionCount { get; set; }
     public int? OutputTokens { get; set; }
     public int? CacheReadInputTokens { get; set; }
     public int? CacheCreationInputTokens { get; set; }

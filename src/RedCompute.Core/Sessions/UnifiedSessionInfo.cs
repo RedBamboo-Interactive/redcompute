@@ -91,6 +91,13 @@ public class UnifiedSessionInfo
     public int? OutputTokens { get; set; }
     public int? CachedInputTokens { get; set; }
     public PromptCacheUsage? PromptCache { get; set; }
+    /// <summary>
+    /// Successful context compactions in the session's lifetime (a failed one does not count). Null
+    /// only when the provider cannot observe compactions, or a session from before the count whose
+    /// history could not be read. Written even when null: the contract is <c>number | null</c>.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.Never)]
+    public int? CompactionCount { get; set; }
     public int? ContextTokens { get; set; }
     public int? ContextWindow { get; set; }
     public string? Effort { get; set; }

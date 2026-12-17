@@ -634,6 +634,7 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
         InputTokens = s.InputTokens,
         PromptCache = s.PromptCache ?? (PromptCacheCounts.From(s.InputTokens, s.CachedInputTokens) is { } historical
             ? new(historical, Partial: true) : null),
+        CompactionCount = s.CompactionCount,
         OutputTokens = s.OutputTokens,
         CachedInputTokens = s.CachedInputTokens,
         ContextTokens = s.ContextTokens,

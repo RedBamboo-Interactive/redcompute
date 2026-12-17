@@ -51,6 +51,10 @@ public class OpenCodeDbContext : DbContext
                 try { cmd.ExecuteNonQuery(); }
                 catch { }
             }
+            // Nullable: a row from before the count reads NULL until OpenCode's store is read again.
+            cmd.CommandText = "ALTER TABLE Sessions ADD COLUMN CompactionCount INTEGER";
+            try { cmd.ExecuteNonQuery(); }
+            catch { }
             cmd.CommandText = "ALTER TABLE Messages ADD COLUMN AttachmentsJson TEXT";
             try { cmd.ExecuteNonQuery(); }
             catch { }

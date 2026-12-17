@@ -33,6 +33,8 @@ internal interface IOpenCodeNativeSessionReader
     OpenCodeNativeMessageVisibility GetMessageVisibility(string sessionId, string messageId);
     IReadOnlyList<OpenCodeNativePart> GetCompletedAssistantParts(string sessionId);
     PromptCacheUsage? ReadPromptCache(string sessionId);
+    /// <summary>Successful compactions of the native session; null when they cannot be read.</summary>
+    int? ReadCompactionCount(string sessionId) => null;
 }
 
 /// <summary>
@@ -149,6 +151,27 @@ internal sealed class OpenCodeNativeSessionReader : IOpenCodeNativeSessionReader
 
         // Native records cannot prove coverage for unreported counts or unrecorded requests.
         return input == 0 ? null : new(new(input, cached), Partial: true, LatestRequest: Measured(rows[0]));
+    }
+
+    /// <summary>
+    /// OpenCode records each compaction as an assistant message with <c>mode: "compaction"</c> and
+    /// <c>summary: true</c> (<see cref="IsCompaction"/>). One that completed without an error is one
+    /// successful compaction; a failed one carries <c>error</c>. The store holds the whole history, so
+    /// the count covers sessions from before RedCompute counted. Null when the database is missing.
+    /// </summary>
+    public int? ReadCompactionCount(string sessionId)
+    {
+        if (!_host.Files.FileExists(_host.Path(_dbPath))) return null;
+        var rows = Query("""
+            SELECT COUNT(*) AS compactions
+            FROM message
+            WHERE session_id = $session
+              AND json_extract(data, '$.role') = 'assistant'
+              AND (json_extract(data, '$.mode') = 'compaction' OR json_extract(data, '$.summary') IS 1)
+              AND json_extract(data, '$.time.completed') IS NOT NULL
+              AND json_extract(data, '$.error') IS NULL
+            """, new Dictionary<string, object?> { ["$session"] = sessionId });
+        return rows.Count > 0 && rows[0]["compactions"] is long count ? (int)count : null;
     }
 
     private IReadOnlyList<IReadOnlyDictionary<string, object?>> Query(string sql, IReadOnlyDictionary<string, object?> parameters)

@@ -19,6 +19,8 @@ public class CodexSessionRecord
     public double? CostUsd { get; set; }
     public int? InputTokens { get; set; }
     public PromptCacheUsage? PromptCache { get; set; }
+    /// <summary>Completed contextCompaction items; null for a row written before the count.</summary>
+    public int? CompactionCount { get; set; }
     public int? OutputTokens { get; set; }
     public int? CachedInputTokens { get; set; }
     public int? ContextTokens { get; set; }

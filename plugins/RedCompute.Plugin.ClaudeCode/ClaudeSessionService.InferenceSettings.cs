@@ -46,6 +46,23 @@ public partial class ClaudeSessionService
         finally { session.InferenceCatalogGate.Release(); }
     }
 
+    /// <summary>
+    /// Whether two model choices run different models. An alias and the id it resolves to (as the
+    /// CLI's catalogue lists them) are one model and share a cache; without a catalogue the choices
+    /// are compared as written. The CLI's unnamed default, which no catalogue resolved, may be either
+    /// model, so a change to or from it is not counted.
+    /// </summary>
+    internal bool RunsDifferentModel(string? previous, string? next)
+    {
+        string? Resolve(string? choice)
+        {
+            var resolved = BindingModelId(LaunchModel(choice, _config.Model) ?? "default");
+            return resolved == "default" ? null : resolved;
+        }
+        return Resolve(previous) is { } before && Resolve(next) is { } after
+            && !string.Equals(before, after, StringComparison.Ordinal);
+    }
+
     internal string BindingModelId(string requested)
         => _inferenceModels?.FirstOrDefault(candidate => candidate.Alias == requested)?.Option.Id ?? requested;
 
@@ -80,7 +97,8 @@ public partial class ClaudeSessionService
                 return false;
             }
 
-            var previous = (info.Model, info.Effort, info.QualityTier, info.ContextTokens, info.ContextWindow);
+            var previous = (info.Model, info.Effort, info.QualityTier, info.ContextTokens, info.ContextWindow, info.PromptCache);
+            var otherModel = changedModel && RunsDifferentModel(info.Model, model);
             info.Model = model;
             info.Effort = effort;
             if (changedModel)
@@ -89,10 +107,13 @@ public partial class ClaudeSessionService
                 info.ContextTokens = null;
                 info.ContextWindow = null;
             }
+            // The prompt cache belongs to one model: the next request writes the whole context again.
+            if (otherModel)
+                info.PromptCache = PromptCacheInvalidations.Mark(info.PromptCache, PromptCacheInvalidations.ModelChanged);
             try { PersistSessionRecord(info); }
             catch
             {
-                (info.Model, info.Effort, info.QualityTier, info.ContextTokens, info.ContextWindow) = previous;
+                (info.Model, info.Effort, info.QualityTier, info.ContextTokens, info.ContextWindow, info.PromptCache) = previous;
                 session.InferenceStateUnknown = true;
                 throw;
             }
@@ -109,6 +130,8 @@ public partial class ClaudeSessionService
         if (record is null || _restarting.ContainsKey(sessionId)) return false;
         if (record.Model != model)
         {
+            if (RunsDifferentModel(record.Model, model))
+                record.PromptCache = PromptCacheInvalidations.Mark(record.PromptCache, PromptCacheInvalidations.ModelChanged);
             record.Model = model;
             record.QualityTier = null;
             record.ContextWindow = null;

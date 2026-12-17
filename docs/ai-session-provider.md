@@ -65,6 +65,16 @@ Some harnesses keep working after a turn ends: subagents, background shells. Ses
 - A turn the provider starts by itself because a task finished carries `TurnOrigin {kind: "background-task", taskId}` on its first record and on its closing status event.
 - Claim `SupportsBackgroundTaskStop` only if `TryStopBackgroundTaskAsync` reaches the harness. Acceptance means the request was delivered; the terminal state comes from the harness's own events (`POST /ai-session/sessions/{id}/background-tasks/{taskId}/stop`).
 
+## Session health: compactions and prompt cache freshness
+
+Clients warn when a session has been compacted many times and when its prompt cache is cold. Fill what the harness lets you observe; never estimate:
+
+- `UnifiedSessionInfo.CompactionCount`: successful context compactions in the session's lifetime. A failed compaction does not count, nor does a subagent's own. Start a new session at 0 and persist the count with the session. Null only when the provider cannot observe compactions (or an older session whose history could not be counted). Written as `null` on the wire, never omitted.
+- `PromptCacheUsage.LastRequestAt`: when the latest main-loop request that read or wrote the cache *started* (not when its turn ended). `TtlSeconds`: the lifetime the provider reported for the entry that request wrote; a request that only read keeps the previous value. Both null when the provider does not report them.
+- `PromptCacheUsage.InvalidatedBy` (`PromptCacheInvalidations`: `model-changed`, `tools-changed`, `system-prompt-changed`, `compacted`): an observed event since `LastRequestAt` that guarantees the next request misses; cleared when the next request is observed.
+
+Clients derive warm, expiring and cold from `LastRequestAt + TtlSeconds`; the server reports no time-based state. Today: Claude Code fills all of them (count from `compact_boundary`, a session from before the count is counted once from its CLI transcript when it is resumed; TTL from `usage.cache_creation`'s 1h/5m buckets at `message_start`); Codex counts completed `contextCompaction` items and marks `compacted`/`model-changed` (no TTL or request start is reported); OpenCode reads its count from its own store.
+
 ## Database registration
 
 A dedicated plugin instance is opt-in. Upsert a Provider entity by exact slug:

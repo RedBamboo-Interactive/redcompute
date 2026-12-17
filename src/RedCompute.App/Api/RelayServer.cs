@@ -63,6 +63,16 @@ public class RelayServer
     private VoiceSessionCoordinator? _voiceSessions;
     private readonly Action<string, Guid?> _log;
     private RedLeafStreamClient? _streamClient;
+
+    /// <summary>
+    /// The HTTP API's JSON: enums as names, null members left out (a member marked
+    /// <c>JsonIgnoreCondition.Never</c> is still written, e.g. the session's <c>compactionCount</c>).
+    /// </summary>
+    internal static void ConfigureApiJson(JsonSerializerOptions options)
+    {
+        options.Converters.Add(new JsonStringEnumConverter());
+        options.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull;
+    }
     private Action<RedBamboo.AppHost.Logging.LogEntry>? _logForwarder;
     private Action<TelemetryEntry>? _telemetryForwarder;
     private CancellationTokenSource? _jobAuditCts;
@@ -117,10 +127,7 @@ public class RelayServer
         builder.WebHost.UseUrls($"http://127.0.0.1:{_config.ApiPort}");
         SessionScratch.ConfigureSuiteUrls(_config.RedLeafUrl, $"http://127.0.0.1:{_config.ApiPort}");
         builder.Services.Configure<Microsoft.AspNetCore.Http.Json.JsonOptions>(options =>
-        {
-            options.SerializerOptions.Converters.Add(new JsonStringEnumConverter());
-            options.SerializerOptions.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull;
-        });
+            ConfigureApiJson(options.SerializerOptions));
 
         builder.Services.AddCors(options =>
         {
@@ -344,6 +351,7 @@ public class RelayServer
                 cache_read_input_tokens = snap.CacheReadInputTokens,
                 cache_creation_input_tokens = snap.CacheCreationInputTokens,
                 prompt_cache = snap.PromptCache,
+                compaction_count = snap.CompactionCount,
                 context_tokens = snap.ContextTokens,
                 context_window = snap.ContextWindow,
                 effort = snap.Effort,

@@ -1,6 +1,21 @@
 using System.Diagnostics;
+using System.Net;
 using System.Reflection;
+using System.Security.Claims;
+using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using RedBamboo.AppHost.Discovery;
+using RedCompute.App.Api;
+using RedCompute.App.Api.Endpoints;
+using RedCompute.App.Services;
+using RedCompute.Core.Capabilities;
+using RedCompute.Core.Configuration;
+using RedCompute.Core.Providers;
 using RedCompute.Core.Jobs;
 using RedCompute.Core.Sessions;
 using RedCompute.Plugin.ClaudeCode;
@@ -162,6 +177,163 @@ public sealed class SessionInfoLookupTests : IDisposable
         Assert.Equal(2, legacy.Reads);
     }
 
+    // --- session health: compaction count and prompt cache freshness ------------------------
+
+    [Fact]
+    public void Claude_compaction_count_and_cache_freshness_survive_the_store_and_reach_the_session_info()
+    {
+        var store = new ClaudeSessionStore();
+        var cache = new PromptCacheUsage(new(240_000, 217_000), Partial: false, LatestRequest: new(12_000, 11_000),
+            LastRequestAt: DateTimeOffset.Parse("2026-12-17T09:58:12.345Z"), TtlSeconds: 3600,
+            InvalidatedBy: PromptCacheInvalidations.ModelChanged);
+        store.SaveSession(new ClaudeSessionRecord
+        {
+            Id = "health", ProjectName = "P", ProjectPath = _root, Status = "Stopped", StartedAt = DateTimeOffset.UtcNow,
+            ClaudeSessionId = "c-health", MessageCount = 8, CompactionCount = 3, PromptCache = cache,
+        });
+        store.SaveSession(new ClaudeSessionRecord
+        {
+            Id = "older", ProjectName = "P", ProjectPath = _root, Status = "Stopped", StartedAt = DateTimeOffset.UtcNow,
+            ClaudeSessionId = "c-older", MessageCount = 8,
+        });
+
+        var saved = store.FindSession("health")!;
+        Assert.Equal(3, saved.CompactionCount);
+        Assert.Equal(cache, saved.PromptCache);
+        Assert.Null(store.FindSession("older")!.CompactionCount);
+        // A save that changes something else keeps the count.
+        saved.Title = "renamed";
+        store.SaveSession(saved);
+        Assert.Equal(3, store.FindSession("health")!.CompactionCount);
+        // The mirrored snapshot carries both.
+        var snapshot = ClaudeSessionStore.ToSnapshot(store.FindSession("health")!);
+        Assert.Equal(3, snapshot.CompactionCount);
+        Assert.Equal(cache, snapshot.PromptCache);
+
+        var service = new ClaudeSessionService(new ClaudeConfig { ClaudePath = FakeCli() }, new MemoryJobTracker(),
+            store, new NullQualityModes(), () => null, (_, _) => { });
+        ISessionProvider provider = new ClaudeCodeProvider("ai-session", service, store, new MemoryJobTracker(), (_, _) => { });
+        var info = provider.GetSessionInfo("health")!;
+        Assert.Equal(3, info.CompactionCount);
+        Assert.Equal(cache, info.PromptCache);
+        Assert.Null(provider.GetSessionInfo("older")!.CompactionCount);
+    }
+
+    [Fact]
+    public void An_older_claude_database_gains_the_count_column_and_reads_null()
+    {
+        using (var db = new ClaudeDbContext())
+        {
+            var conn = db.Database.GetDbConnection();
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "INSERT INTO Sessions (Id, ProjectName, ProjectPath, Status, StartedAt, MessageCount, Dismissed, Unattended, DeliveredAsOneMessage) "
+                + "VALUES ('pre', 'P', '.', 'Stopped', '2026-12-01T00:00:00.0000000+00:00', 3, 0, 0, 0)";
+            cmd.ExecuteNonQuery();
+            cmd.CommandText = "ALTER TABLE Sessions DROP COLUMN CompactionCount";
+            cmd.ExecuteNonQuery();
+        }
+        using (var db = new ClaudeDbContext()) db.Initialize();
+
+        Assert.Null(new ClaudeSessionStore().FindSession("pre")!.CompactionCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_session_read_exposes_the_contracts_names_with_explicit_nulls(bool camelCaseMirror)
+    {
+        // As RelayServer mirrors a snapshot: prompt_cache is the record itself, compaction_count beside it.
+        var cache = new PromptCacheUsage(new(240_000, 217_000), LatestRequest: new(12_000, 11_000),
+            LastRequestAt: DateTimeOffset.Parse("2026-12-17T09:58:12.345Z"), TtlSeconds: 3600,
+            InvalidatedBy: PromptCacheInvalidations.Compacted);
+        var options = camelCaseMirror ? new JsonSerializerOptions(JsonSerializerDefaults.Web) : new JsonSerializerOptions();
+        var counted = await ReadSessionJson(new Dictionary<string, object?>
+        {
+            ["compaction_count"] = 4,
+            ["prompt_cache"] = JsonSerializer.SerializeToElement(cache, options),
+        });
+        Assert.Equal(4, counted.GetProperty("compactionCount").GetInt32());
+        var promptCache = counted.GetProperty("promptCache");
+        Assert.Equal("2026-12-17T09:58:12.345+00:00", promptCache.GetProperty("lastRequestAt").GetString());
+        Assert.Equal(DateTimeOffset.Parse("2026-12-17T09:58:12.345Z"), promptCache.GetProperty("lastRequestAt").GetDateTimeOffset());
+        Assert.Equal(3600, promptCache.GetProperty("ttlSeconds").GetInt32());
+        Assert.Equal("compacted", promptCache.GetProperty("invalidatedBy").GetString());
+        // The existing members keep their names and meaning.
+        Assert.Equal(217_000, promptCache.GetProperty("session").GetProperty("cachedInputTokens").GetInt64());
+        Assert.Equal(12_000, promptCache.GetProperty("latestRequest").GetProperty("inputTokens").GetInt64());
+        Assert.False(promptCache.GetProperty("partial").GetBoolean());
+
+        // Unknown values are null on the wire, not missing, though the API leaves other nulls out.
+        var unknown = await ReadSessionJson(new Dictionary<string, object?>
+        {
+            ["prompt_cache"] = JsonSerializer.SerializeToElement(new PromptCacheUsage(new(100, 0)), options),
+        });
+        Assert.Equal(JsonValueKind.Null, unknown.GetProperty("compactionCount").ValueKind);
+        var unknownCache = unknown.GetProperty("promptCache");
+        Assert.Equal(JsonValueKind.Null, unknownCache.GetProperty("lastRequestAt").ValueKind);
+        Assert.Equal(JsonValueKind.Null, unknownCache.GetProperty("ttlSeconds").ValueKind);
+        Assert.Equal(JsonValueKind.Null, unknownCache.GetProperty("invalidatedBy").ValueKind);
+        Assert.False(unknownCache.TryGetProperty("latestRequest", out _));
+        Assert.False(unknown.TryGetProperty("stopReason", out _));
+    }
+
+    /// <summary>GET /ai-session/sessions/{id}?tail=0 over a RedLeaf entity holding <paramref name="extra"/>, with the API's JSON options.</summary>
+    private static async Task<JsonElement> ReadSessionJson(Dictionary<string, object?> extra)
+    {
+        var data = new Dictionary<string, object?>
+        {
+            ["session_id"] = "session-1", ["provider"] = "test", ["status"] = "Idle", ["user_id"] = "owner",
+            ["started_at"] = "2026-12-17T09:00:00Z", ["message_count"] = 6,
+        };
+        foreach (var (key, value) in extra) data[key] = value;
+        var mirror = new ResumeReadYourWritesTests.Mirror();
+        var provider = DispatchProxy.Create<SessionWorkStateTests.ITestProvider, ResumeReadYourWritesTests.ResumableProvider>();
+        ((ResumeReadYourWritesTests.ResumableProvider)(object)provider).Mirror = mirror;
+        using var f = new SessionRecoveryTests.Fixture("maintenance_restart");
+        var registry = new CapabilityRegistry();
+        registry.Register("ai-session", new CapabilityDefinition { Slug = "ai-session", DisplayName = "AI Session" },
+            new CapabilityConfig(), new Dictionary<string, IBackendProvider> { ["test"] = provider }, "test");
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Services.Configure<Microsoft.AspNetCore.Http.Json.JsonOptions>(o => RelayServer.ConfigureApiJson(o.SerializerOptions));
+        await using var app = builder.Build();
+        var config = new RedComputeConfig { RedLeafUrl = "http://redleaf" };
+        var log = new Action<string, Guid?>((_, _) => { });
+        var reader = new RedLeafSessionReader(new HttpClient(new EntityHandler(JsonSerializer.Serialize(data))) { BaseAddress = new Uri("http://redleaf/") },
+            new QualityModeService(config, log, new ProviderConfigService(config, log)));
+        UnifiedSessionEndpoints.Map(new EndpointRegistry(app), registry, new MemoryJobTracker(), (_, _) => { }, f.Config,
+            redLeafReader: reader, attachmentStore: f.Attachments, inputQueue: f.Service());
+
+        var endpoint = ((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints).OfType<RouteEndpoint>()
+            .Single(item => item.RoutePattern.RawText == "/ai-session/sessions/{id}"
+                && item.Metadata.GetMetadata<HttpMethodMetadata>()!.HttpMethods.Contains("GET"));
+        var context = new DefaultHttpContext
+        {
+            RequestServices = app.Services,
+            User = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "owner")], "signed")),
+        };
+        context.SetEndpoint(endpoint);
+        context.Request.Method = "GET";
+        context.Request.QueryString = new QueryString("?tail=0");
+        context.Request.RouteValues["id"] = "session-1";
+        context.Response.Body = new MemoryStream();
+        await endpoint.RequestDelegate!(context);
+        context.Response.Body.Position = 0;
+        var body = await new StreamReader(context.Response.Body).ReadToEndAsync();
+        Assert.True(context.Response.StatusCode == 200, body);
+        return JsonDocument.Parse(body).RootElement.GetProperty("session").Clone();
+    }
+
+    private sealed class EntityHandler(string data) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { items = new[] { new { id = "entity-1", name = "Worker", data } } }),
+                    Encoding.UTF8, "application/json"),
+            });
+    }
+
     // --- assertions ---------------------------------------------------------------------------
 
     private static void AssertEquivalent<TStore>(ISessionProvider provider, Counting<TStore> reads, string[] ids)
@@ -207,6 +379,9 @@ public sealed class SessionInfoLookupTests : IDisposable
             Model = "opus", ClaudeSessionId = "claude-" + id, Title = "Title " + id, MessageCount = messages,
             CostUsd = messages * 0.001, InputTokens = messages * 10, OutputTokens = messages * 3,
             CacheReadInputTokens = messages, CacheCreationInputTokens = 2, ContextTokens = 1000, ContextWindow = 200_000,
+            CompactionCount = messages % 4,
+            PromptCache = new(new(messages * 10L + 1, messages), LastRequestAt: DateTimeOffset.Parse("2026-12-17T09:58:00Z"),
+                TtlSeconds: 3600, InvalidatedBy: messages == 12 ? PromptCacheInvalidations.Compacted : null),
             Effort = "high", QualityTier = "deep", ProviderEntity = "anthropic", JobId = Guid.NewGuid(), Source = "nova",
             UserId = "owner", AccessLevel = SessionAccessLevels.Auto, MaxAccessLevel = SessionAccessLevels.Full,
             Unattended = true, AccessLevelSource = SessionAccessLevelSources.Explicit, Dismissed = dismissed,

@@ -35,6 +35,7 @@ public class CodexSessionStore : ICodexSessionStore
         CostUsd = r.CostUsd,
         InputTokens = r.InputTokens,
         PromptCache = r.PromptCache,
+        CompactionCount = r.CompactionCount,
         OutputTokens = r.OutputTokens,
         CacheReadInputTokens = r.CachedInputTokens,
         ContextTokens = r.ContextTokens,
@@ -138,6 +139,7 @@ public class CodexSessionStore : ICodexSessionStore
             existing.CostUsd = record.CostUsd;
             existing.InputTokens = record.InputTokens;
             existing.PromptCache = record.PromptCache;
+            existing.CompactionCount = record.CompactionCount;
             existing.OutputTokens = record.OutputTokens;
             existing.CachedInputTokens = record.CachedInputTokens;
             existing.ContextTokens = record.ContextTokens;
