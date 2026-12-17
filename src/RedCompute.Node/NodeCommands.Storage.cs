@@ -69,6 +69,13 @@ public sealed partial class NodeCommands
         }
         if (sub == "adoption-key") return PrepareAdoptionIdentity(options);
         if (sub == "prepare-adoption") return await PrepareAdoptionCustodyAsync(options, ct);
+        if (sub == "discard-adoption")
+        {
+            output.WriteLine(DiscardAdoption(Require(options, "server"))
+                ? "Forgot the prepared adoption: its key is deleted. The original folder is untouched."
+                : "No adoption is prepared for that Leaf.");
+            return NodeExitCodes.Ok;
+        }
 
         var pairing = env.StateStore.Load().Pairing
                       ?? throw new NodeCommandException("not_paired", "This node is not paired: the store belongs to a pairing.", NodeExitCodes.Refused);

@@ -63,6 +63,7 @@ internal sealed class NodeHome : IDisposable
             RuntimeProbe = runtimeProbe,
             RuntimeProbeInterval = runtimeProbeInterval ?? TimeSpan.FromMilliseconds(100),
             Transfer = transfer,
+            AdoptionRetry = (TimeSpan.FromMilliseconds(30), TimeSpan.FromMilliseconds(120)),
         };
 
     public void Dispose()

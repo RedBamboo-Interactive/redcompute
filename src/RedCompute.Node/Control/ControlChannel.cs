@@ -18,20 +18,14 @@ public static class ControlChannel
     public const int MaxMessageBytes = 64 * 1024;
 
     /// <summary>The pipe name (Windows), with a suffix when <c>LEAF_NODE_HOME</c> isolates an agent.</summary>
-    public static string PipeName(NodePaths paths) => "leaf-node-" + UserSuffix(paths);
+    public static string PipeName(NodePaths paths) => RedCompute.NodeLink.Local.LocalNodeControl.PipeName(paths.IsolatedHome);
 
     /// <summary>The single-instance mutex name (Windows).</summary>
-    public static string MutexName(NodePaths paths) => @"Local\LeafNode-" + UserSuffix(paths);
+    public static string MutexName(NodePaths paths) => @"Local\LeafNode-" + PipeName(paths)["leaf-node-".Length..];
 
-    private static string UserSuffix(NodePaths paths)
-    {
-        var user = OperatingSystem.IsWindows()
-            ? System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value ?? Environment.UserName
-            : Environment.UserName;
-        return paths.IsolatedHome is null
-            ? user
-            : user + "-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(paths.IsolatedHome)))[..12].ToLowerInvariant();
-    }
+    /// <summary>Where RedCompute on this machine reaches this agent (<see cref="RedCompute.NodeLink.Local.LocalNodeControl"/>).</summary>
+    public static RedCompute.NodeLink.Local.LocalNodeEndpoint Endpoint(NodePaths paths)
+        => OperatingSystem.IsWindows() ? new(PipeName(paths), null) : new(null, paths.ControlSocket);
 
     internal static async Task<JsonObject?> ReadMessageAsync(Stream stream, CancellationToken ct)
     {

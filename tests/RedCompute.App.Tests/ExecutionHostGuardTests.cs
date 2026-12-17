@@ -92,6 +92,9 @@ public sealed class ExecutionHostGuardTests
             "RedCompute.Node.Transfer.ReceiverLayout",
             "RedCompute.Node.Transfer.TransferHost",
         ]),
+        ("server and node: the leaf-node control channel client (transfer ownership, slice 1b). RedCompute and the CLI reach this OS user's own leaf-node agent over its same-user pipe or socket; it resolves the user's runtime folder and checks the socket file exists, as the agent's own paths do", [
+            "RedCompute.NodeLink.Local.LocalNodeControl",
+        ]),
         // ---- RedCompute's own state under its data root (%LOCALAPPDATA%/RedCompute by default) ----------
         ("server state: the data root resolver (asks the OS for the default folder)", [
             "RedCompute.Core.Storage.ComputeStorage",

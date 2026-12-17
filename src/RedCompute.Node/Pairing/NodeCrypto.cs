@@ -38,6 +38,32 @@ public static class NodeCrypto
             HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation));
 
     /// <summary>
+    /// What the source PC's key signs to adopt its reserved node by key proof, without a person-only code (transfer
+    /// ownership, slice 1b; <c>docs/leaf-transfer-node-link.md</c> section 8): <c>leaf-node-adopt.v1</c>, the reserved node
+    /// id, the public key (SPKI, base64), the server origin, the receiving Leaf's install id and the SHA-256 of the signed
+    /// adoption challenge this PC sealed its custody for (64 lower-case hex), one per line (<c>\n</c>), in UTF-8.
+    /// </summary>
+    public static string AdoptMessage(string nodeId, string subjectPublicKeyInfoBase64, string origin, string receiverInstallId,
+        string challengeSha256)
+        => string.Join('\n', "leaf-node-adopt.v1", nodeId, subjectPublicKeyInfoBase64, origin, receiverInstallId, challengeSha256);
+
+    public static string AdoptProof(ECDsa key, string nodeId, ReadOnlySpan<byte> subjectPublicKeyInfo, string origin,
+        string receiverInstallId, string challengeSha256)
+        => Base64Url(key.SignData(Encoding.UTF8.GetBytes(AdoptMessage(nodeId, Convert.ToBase64String(subjectPublicKeyInfo), origin,
+                receiverInstallId, challengeSha256)), HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation));
+
+    /// <summary>
+    /// The pin proof of a node that adopted by key proof (no code to bind): <c>leaf-node-link-pin-adopt.v1 \n nodeId \n
+    /// challenge SHA-256 (64 lower-case hex) \n SHA-256 of the 65-byte server link key, 64 upper-case hex digits</c>.
+    /// </summary>
+    public static string AdoptPinMessage(string nodeId, string challengeSha256, byte[] serverLinkKey)
+        => string.Join('\n', "leaf-node-link-pin-adopt.v1", nodeId, challengeSha256, LinkKeyHash(serverLinkKey));
+
+    public static string AdoptPinProof(ECDsa key, string nodeId, string challengeSha256, byte[] serverLinkKey)
+        => Base64Url(key.SignData(Encoding.UTF8.GetBytes(AdoptPinMessage(nodeId, challengeSha256, serverLinkKey)),
+            HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation));
+
+    /// <summary>
     /// What the node key signs to confirm the server link key it pinned (Phase 4 P0.5, design 1b.5):
     /// <c>leaf-node-link-pin.v1</c>, the node id, the code without its hyphen and the pinned key's fingerprint, one per
     /// line (<c>\n</c>), in UTF-8. The kernel checks the fingerprint is RedCompute's current one: an active

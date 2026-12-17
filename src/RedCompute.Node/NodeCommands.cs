@@ -23,6 +23,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
 
           leaf-node pair --server https://<leaf address> --code ABCD-EFGH [--name <name>] [--allow-file-key]
           leaf-node pair --server https://<receiving Leaf> --code ABCD-EFGH --adopt-source-pc
+          leaf-node pair --server https://<receiving Leaf> --adopt-source-pc   (by key proof, once that Leaf took over; the agent also does it)
           leaf-node status
           leaf-node repin --code ABCD-EFGH   (the re-pin code the node's owner made in Leaf)
           leaf-node unpair
@@ -50,6 +51,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
           leaf-node storage adoption-key --server https://<receiving Leaf> [--allow-file-key]
           leaf-node storage prepare-adoption --challenge <signed challenge> --receiver-fingerprint <fingerprint>
                 --folder <original folder> --inventory <adoption catalogue> [--quota 150GB]
+          leaf-node storage discard-adoption --server https://<receiving Leaf>   (a transfer cancelled before its grant)
           leaf-node storage disable | status
           leaf-node storage recover-placement [--discard-invalid]
           leaf-node storage locations [--details]   (add byte counts and Scratch receipts)
@@ -130,12 +132,14 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
     }
 
     /// <summary>The running agent's side of the control channel.</summary>
-    internal static async Task<JsonObject> HandleControlAsync(NodeAgent agent, JsonObject request, Func<Task> stop,
+    public static async Task<JsonObject> HandleControlAsync(NodeAgent agent, JsonObject request, Func<Task> stop,
         CancellationToken ct)
     {
         var verb = request["verb"]?.GetValue<string>();
         if (WorkspaceMountControl.IsVerb(verb))
             return await agent.HandleWorkspaceControlAsync(request, ct);
+        if (Transfer.LocalTransferControl.Handles(verb))
+            return await agent.LocalTransfer.HandleAsync(verb!, request, ct);
         switch (verb)
         {
             case "status":
@@ -195,6 +199,9 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
     private async Task<int> PairAsync(IReadOnlyDictionary<string, string?> options, CancellationToken ct)
     {
         var origin = ServerOrigin.Normalize(Require(options, "server"));
+        // Transfer ownership, slice 1b: the source PC adopts its reserved node by key proof when no code is given.
+        if (options.ContainsKey("adopt-source-pc") && !options.ContainsKey("code"))
+            return await PairByKeyProofAsync(origin, options.TryGetValue("name", out var adoptName) ? adoptName : null, ct);
         var code = PairingCode.Normalize(Require(options, "code"));
         var state = env.StateStore.Load();
         if (state.Pairing is { } existing)
@@ -342,6 +349,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
             lines.Add(ended["reason"]?.GetValue<string>() switch
             {
                 "revoked" => $"Revoked by the server on {at}. Pair again to reconnect.",
+                NodeAgent.PromotedReason => $"This machine became your Leaf's server on {at}; its node pairing ended.",
                 "unknown" => $"The server no longer knows this node (since {at}). Pair again to reconnect.",
                 _ => $"Unpaired on {at}. Pair again to reconnect.",
             });

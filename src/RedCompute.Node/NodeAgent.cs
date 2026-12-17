@@ -54,6 +54,9 @@ public sealed class NodeEnvironment
     /// <summary>Tests: the runtimes' health probe, instead of GET /system_stats.</summary>
     public Func<RuntimeRegistration, CancellationToken, Task<bool>>? RuntimeProbe { get; init; }
 
+    /// <summary>The first and the longest wait between key-proof adoption attempts during their first hour.</summary>
+    public (TimeSpan First, TimeSpan Longest) AdoptionRetry { get; init; } = (TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(60));
+
     /// <summary>Tests: the transfer host's OS, installer runner and receiver, instead of this machine's.</summary>
     public Transfer.TransferHostOptions? Transfer { get; init; }
 
@@ -113,7 +116,11 @@ public sealed class NodeAgent : IAsyncDisposable
         _assets = new AssetStoreHost(AssetStore, ActiveSessionPairing, env.Audit, env.Log, env.Time) { StoreChanged = ReportStoreSoon };
         _transfer = new Transfer.TransferHost(env.Paths, env.Log, env.Audit, env.Time, env.Transfer);
         _transfer.Attach(() => Client?.Session);
+        LocalTransfer = new Transfer.LocalTransferControl(this, env);
     }
+
+    /// <summary>Transfer ownership, slice 1b: what RedCompute on this machine asks its own user's leaf-node.</summary>
+    internal Transfer.LocalTransferControl LocalTransfer { get; }
 
     /// <summary>Transfer ownership, slice 1a: the receiver RedLeaf and its forward, over <c>leaf.transfer.v1</c>.</summary>
     public Transfer.TransferHost Transfer => _transfer;
@@ -286,9 +293,19 @@ public sealed class NodeAgent : IAsyncDisposable
             await _lifecycle.WaitAsync(ct);
             _lifecycle.Release();
             var state = _env.StateStore.Load();
+            if (state.Pairing is null && NodeCommands.ReadyAdoption(_env, state) is { } adoption
+                && _adoptionRefused != adoption.ChallengeSha256)
+            {
+                // Transfer ownership, slice 1b: the custody is sealed, so pair with the moved Leaf by key proof as soon
+                // as it took over (it answers "not yet" until then). No person, no code.
+                var wait = await TryAdoptAsync(adoption, ct);
+                if (wait is { } delay) await Task.WhenAny(reload, Task.Delay(delay, _env.Time, ct).ContinueWith(_ => { }));
+                continue;
+            }
             if (state.Pairing is null)
             {
-                SetLinkStatus(state.Ended is null ? "not-paired" : state.Ended.Reason, null);
+                if (_adoptionRefused is null || _adoptionRefused != state.PendingAdoption?.ChallengeSha256)
+                    SetLinkStatus(state.Ended is null ? "not-paired" : state.Ended.Reason, null);
                 await Task.WhenAny(reload, Task.Delay(Timeout.Infinite, ct));
                 continue;
             }
@@ -309,10 +326,62 @@ public sealed class NodeAgent : IAsyncDisposable
         }
     }
 
+    private string? _adoptionRefused;
+    private string? _adoptingFor;
+    private int _adoptionAttempts;
+    private DateTimeOffset _adoptingSince;
+
+    /// <summary>How long the agent tries every minute at most before it slows to every ten minutes.</summary>
+    public static readonly TimeSpan AdoptionEagerWindow = TimeSpan.FromHours(1);
+
+    /// <summary>
+    /// One key-proof adoption attempt. Null on success (the pairing is recorded and the loop links); otherwise how long to
+    /// wait before the next one: 15 s doubling to a minute during the first hour, then ten minutes (<see cref="NodeEnvironment.AdoptionRetry"/>; a transfer that never
+    /// completes, or whose discard did not reach this PC, costs one small request per ten minutes). A final refusal stops
+    /// the attempts for that challenge until something reloads the agent (a CLI pair, a new custody).
+    /// </summary>
+    private async Task<TimeSpan?> TryAdoptAsync(PendingMoveAdoption adoption, CancellationToken ct)
+    {
+        if (_adoptingFor != adoption.ChallengeSha256)
+        {
+            (_adoptingFor, _adoptionAttempts, _adoptingSince) = (adoption.ChallengeSha256, 0, _env.Time.GetUtcNow());
+        }
+        SetLinkStatus("adopting", $"waiting for {adoption.ReceiverOrigin} to take over this Leaf");
+        try
+        {
+            var pairing = await NodeCommands.AdoptByKeyProofAsync(_env, null, ct);
+            _env.Log.Info($"Paired by key proof as {pairing.NodeId} with {pairing.ServerOrigin}.");
+            _adoptingFor = null;
+            return null;
+        }
+        catch (AdoptionPairingException error) when (error.Retryable)
+        {
+            _adoptionAttempts++;
+            var eager = _env.Time.GetUtcNow() - _adoptingSince < AdoptionEagerWindow;
+            var (first, longest) = _env.AdoptionRetry;
+            var delay = eager
+                ? TimeSpan.FromTicks(Math.Min(longest.Ticks, first.Ticks << Math.Min(_adoptionAttempts - 1, 8)))
+                : TimeSpan.FromMinutes(10);
+            if (error.RetryAfter is { } after && after > delay) delay = after;
+            if (_adoptionAttempts == 1 || _adoptionAttempts % 30 == 0)
+                _env.Log.Info($"Adoption by {adoption.ReceiverOrigin}: {error.Code}; trying again in {delay.TotalSeconds:0} s.");
+            return delay;
+        }
+        catch (NodeCommandException error)
+        {
+            _adoptionRefused = adoption.ChallengeSha256;
+            _env.Log.Warn($"Adoption by {adoption.ReceiverOrigin} refused ({error.Code}): {error.Message}");
+            _env.Audit.Record("local", "pair", "adoption-refused", error.Code);
+            SetLinkStatus("adoption-refused", error.Message);
+            return TimeSpan.Zero;
+        }
+    }
+
     /// <summary>Re-reads <c>node.json</c>: after a pairing, or after an unpair the CLI did.</summary>
     public void Reload()
     {
         TaskCompletionSource previous;
+        _adoptionRefused = null; // a new custody or a CLI pairing: key proof may be tried again
         lock (_gate)
         {
             previous = _reload;
@@ -607,6 +676,50 @@ public sealed class NodeAgent : IAsyncDisposable
         Reload();
         return new JsonObject { ["ok"] = true, ["nodeId"] = pairing.NodeId, ["serverConfirmed"] = confirmed };
     }
+
+    /// <summary>
+    /// The transfer target became node zero (transfer ownership, slice 1b): the receiver this node prepared was promoted,
+    /// and the moved Leaf, now served from this machine, retired this node's row. The pairing ends here without calling
+    /// the old server (it is fenced): the link stops, the runtimes the agent started stop, the keys and the spool go, and
+    /// <c>leaf-node status</c> says why. Only for exactly this node id and the Leaf install id its pairing recorded, and
+    /// only on a machine where this node prepared a receiver. Asking again after it ended answers the same.
+    /// </summary>
+    public async Task<JsonObject> RetireAsync(string nodeId, string leafInstallId, CancellationToken ct)
+    {
+        await _lifecycle.WaitAsync(ct);
+        NodePairing pairing;
+        try
+        {
+            var state = _env.StateStore.Load();
+            if (state.Pairing is null)
+            {
+                if (state.Ended is { Reason: PromotedReason } ended && ended.NodeId == nodeId)
+                    return new JsonObject { ["ok"] = true, ["nodeId"] = nodeId, ["retired"] = true, ["already"] = true };
+                throw new NodeCommandException("not_paired", "This node is not paired.", NodeExitCodes.Refused);
+            }
+            pairing = state.Pairing;
+            if (pairing.NodeId != nodeId)
+                throw new NodeCommandException("node_mismatch", "This machine's Leaf Node is paired as another node.", NodeExitCodes.Refused);
+            if (pairing.ServerInstallId != leafInstallId)
+                throw new NodeCommandException("install_id_mismatch", "This machine's Leaf Node belongs to another Leaf.", NodeExitCodes.Refused);
+            if (_transfer.Layout?.Marker() is null)
+                throw new NodeCommandException("receiver_not_prepared", "This node prepared no receiving RedLeaf on this machine.", NodeExitCodes.Refused);
+            lock (_gate) _linkRun?.Cancel();
+            _transfer.ResetAll("node_retired", "This machine became the Leaf's server.");
+            await _runtimes.StopAllManagedAsync(PromotedReason);
+            await NodeLifecycle.ForgetAsync(_env, pairing, PromotedReason, callServer: false, ct);
+            _env.Log.Info($"This machine became its Leaf's server: the node pairing {pairing.NodeId} ended.");
+        }
+        finally
+        {
+            _lifecycle.Release();
+        }
+        Reload();
+        return new JsonObject { ["ok"] = true, ["nodeId"] = pairing.NodeId, ["retired"] = true, ["already"] = false };
+    }
+
+    /// <summary>Why a pairing ended when its machine became the Leaf's server (<see cref="RetireAsync"/>).</summary>
+    public const string PromotedReason = "promoted";
 
     /// <summary>A graceful close tells the server why (<c>link.bye {reason}</c>, design 4.9).</summary>
     public async Task SayByeAsync(string reason)

@@ -30,6 +30,37 @@ public sealed partial class AssetStore
     }
 
     /// <summary>
+    /// Forgets a prepared adoption that never paired (a transfer aborted before its grant): the reserved node id's private
+    /// root goes (its manifest and block lists, which name the original folder), and only when it is exactly such a store:
+    /// never enabled, adopting a folder outside the root, nothing in its own <c>files</c>. The original folder is never
+    /// touched. True when something was removed.
+    /// </summary>
+    internal bool DiscardPreparedAdoption(string nodeId)
+    {
+        var root = Root(nodeId);
+        if (!Directory.Exists(root)) return false;
+        var state = Load(nodeId);
+        var files = PrivateFilesFolder(nodeId);
+        if (state is not { Enabled: false, AdoptedFiles: { } adopted } || IsWithin(adopted, root)
+            || Directory.Exists(files) && Directory.EnumerateFileSystemEntries(files).Any())
+            throw new InvalidDataException("This asset store is not an unpaired prepared adoption; nothing was removed.");
+        var entry = new DirectoryInfo(root);
+        if (entry.LinkTarget is not null || (entry.Attributes & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidDataException("The prepared adoption's root is a link; nothing was removed.");
+        lock (_indexGate) _adoptedIndex = null;
+        Directory.Delete(root, recursive: true);
+        return true;
+    }
+
+    private static bool IsWithin(string path, string folder)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        return full.Equals(root, comparison) || full.StartsWith(root + Path.DirectorySeparatorChar, comparison);
+    }
+
+    /// <summary>
     /// Locally authorized enrollment of existing bytes. The asset payload stays at its original path. Only metadata and block hashes
     /// are written into the pairing's private store. A failed scan does not expose the folder through the pairing.
     /// </summary>

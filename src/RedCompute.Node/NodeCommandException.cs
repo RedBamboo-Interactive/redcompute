@@ -1,7 +1,7 @@
 namespace RedCompute.Node;
 
 /// <summary>A verb failed for a reason the person can act on: <see cref="Exception.Message"/> is what the CLI prints.</summary>
-public sealed class NodeCommandException(string code, string message, int exitCode = NodeExitCodes.Failed, Exception? inner = null)
+public class NodeCommandException(string code, string message, int exitCode = NodeExitCodes.Failed, Exception? inner = null)
     : Exception(message, inner)
 {
     public string Code { get; } = code;

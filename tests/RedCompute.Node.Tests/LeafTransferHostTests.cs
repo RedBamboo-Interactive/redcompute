@@ -186,6 +186,41 @@ public sealed class LeafTransferHostTests : AssetStoreRig
             new Dictionary<string, string?> { ["domain"] = "leaf.example.com", ["no-domain"] = null })).ExitCode);
     }
 
+    // ================================================================= retirement once promoted (slice 1b)
+
+    [Fact]
+    public async Task A_promoted_target_retires_its_own_pairing_locally_and_cleanly()
+    {
+        Allow();
+        await StartTransferAsync(serverOffers: true);
+        var pairing = _home.Environment().StateStore.Load().Pairing!;
+        // Not this node, not this Leaf, or no receiver prepared here: refused, nothing changes.
+        var other = await Assert.ThrowsAsync<NodeCommandException>(() => Agent.RetireAsync("node_01JZZZZZZZZZZZZZZZZZZZZZZZ", LeafInstallId, default));
+        Assert.Equal("node_mismatch", other.Code);
+        var leaf = await Assert.ThrowsAsync<NodeCommandException>(() => Agent.RetireAsync(NodeId, new string('b', 32), default));
+        Assert.Equal("install_id_mismatch", leaf.Code);
+        var noReceiver = await Assert.ThrowsAsync<NodeCommandException>(() => Agent.RetireAsync(NodeId, LeafInstallId, default));
+        Assert.Equal("receiver_not_prepared", noReceiver.Code);
+        Assert.NotNull(_home.Environment().StateStore.Load().Pairing);
+
+        _runner.Install(Layout, Version);
+        Layout.WriteMarker(new ReceiverMarker(Version, InstallerSha, "nightly", DateTimeOffset.UtcNow));
+        var retired = await Agent.RetireAsync(NodeId, LeafInstallId, default);
+        Assert.True(retired["retired"]!.GetValue<bool>());
+        Assert.False(retired["already"]!.GetValue<bool>());
+        var state = _home.Environment().StateStore.Load();
+        Assert.Null(state.Pairing);
+        Assert.Equal((NodeId, NodeAgent.PromotedReason), (state.Ended!.NodeId, state.Ended.Reason));
+        // The keys are gone and the old server was never called (it is fenced).
+        Assert.Null(new Credentials.FileKeyStore(_home.Paths).Open(pairing.KeyRef, pairing.ServerOrigin));
+        Assert.Contains("became your Leaf's server", NodeCommands.DescribeStatus(NodeLifecycle.StateJson(state)));
+        // Asked again (a retried kernel step): the same answer.
+        Assert.True((await Agent.RetireAsync(NodeId, LeafInstallId, default))["already"]!.GetValue<bool>());
+        // The receiver itself is untouched: it is the Leaf's server now.
+        Assert.True(File.Exists(Layout.MarkerFile));
+        Assert.True(File.Exists(Layout.UnitFile));
+    }
+
     [Fact]
     public async Task Install_with_a_bad_domain_is_a_usage_error_before_anything_changes()
     {

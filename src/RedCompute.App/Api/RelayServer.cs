@@ -92,6 +92,9 @@ public class RelayServer
     /// </summary>
     public RemoteProviderFactory? RemoteProviders { get; init; }
 
+    /// <summary>Tests: this machine's leaf-node, instead of the agent on this user's control channel.</summary>
+    public ILocalLeafNode? LocalLeafNode { get; init; }
+
     /// <summary>The accelerator admission remote providers are scoped from (one gate per node GPU, design 3.2).</summary>
     public IAcceleratorAdmissionCoordinator? AcceleratorAdmission { get; init; }
 
@@ -705,6 +708,8 @@ public class RelayServer
             message => _log(message, null)));
         transferArming.Changed += nodeId => _ = hub.RenegotiateNodeAsync(nodeId);
         NodeTransferRoutes.Map(_app!, new NodeTransferRoutes(nodes, hub, transferArming, transferProgress, message => _log(message, null)));
+        // Transfer ownership, slice 1b: this machine's own leaf-node (the source PC's adoption, the promoted target's retirement).
+        LocalNodeRoutes.Map(_app!, new LocalNodeRoutes(LocalLeafNode ?? new LocalLeafNode(), message => _log(message, null)));
 
         broadcaster.RegisterEvent(new WsEventSchema(NodeEvents.StatusEvent,
             "A node's status changed (online, offline, revoked, needs-update, pending-confirmation); transitions only, never per heartbeat",
