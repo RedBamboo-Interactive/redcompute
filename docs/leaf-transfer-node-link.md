@@ -1,8 +1,11 @@
 # Transfer ownership: the node-link contract (`leaf.transfer.v1`)
 
-Slice 1a, RedCompute side. This document is the interface the RedLeaf transfer orchestrator (`Services/LeafTransfer/`)
+Slices 1a and 1b, RedCompute side. This document is the interface the RedLeaf transfer orchestrator (`Services/LeafTransfer/`)
 codes against: how the kernel arms a transfer, drives the target node's **TransferHost** through RedCompute, installs a
-receiver RedLeaf on the target, and reaches that receiver's Leaf Move setup API over the encrypted node link.
+receiver RedLeaf on the target, and reaches that receiver's Leaf Move setup API over the encrypted node link. Slice 1b
+(sections 7 to 10) adds the target's public HTTPS name, the kernel's handle on the source PC's own leaf-node, the source
+PC's pairing by key proof once the target is promoted, the target's retirement as a node, and what the old server serves
+the new one afterwards.
 
 Model (owner decision): pair the new machine as a Leaf Node, then *Transfer ownership* to it; it becomes node zero and the
 old server stays on as an ordinary node. The bulk data still travels through the off-site restic repository; the link
@@ -13,6 +16,10 @@ Code: `src/RedCompute.NodeLink/Transfer/LeafTransferProtocol.cs` (shared contrac
 `src/RedCompute.Node/Transfer/` (node), `src/RedCompute.App/Services/Nodes/NodeTransferRoutes.cs` and
 `NodeTransferArming.cs` (RedCompute). Tests: `tests/RedCompute.NodeLink.Tests/LeafTransferLinkTests.cs`,
 `tests/RedCompute.Node.Tests/LeafTransferHostTests.cs`, `tests/RedCompute.App.Tests/NodeTransferRouteTests.cs`.
+Slice 1b: `src/RedCompute.NodeLink/Local/LocalNodeControl.cs`, `src/RedCompute.Node/Transfer/LocalTransferControl.cs`,
+`NodePublicOrigin.cs`, `src/RedCompute.Node/Pairing/NodeServerClient.Adoption.cs`, `NodeCommands.MoveAdoption.cs`,
+`src/RedCompute.App/Services/Nodes/LocalNodeRoutes.cs` and `NodeRuntimeReportRoutes.cs`; tests
+`tests/RedCompute.Node.Tests/SourcePcAdoptionTests.cs` and `tests/RedCompute.App.Tests/LocalNodeRouteTests.cs`.
 
 ## 1. Gating
 
@@ -164,6 +171,7 @@ Each first checks the encrypted link (`link_not_encrypted`) and the owner's perm
   "receiver": { "supported": true, "port": 18804, "freeBytes": 123, "totalBytes": 456,
                 "installed": false, "version": null, "preparedByNode": false, "conflict": null,
                 "running": true, "setupState": "needs_admin" },
+  "publicOrigin": "https://leaf.example.com",
   "operation": null }
 ```
 
@@ -174,6 +182,9 @@ Each first checks the encrypted link (`link_not_encrypted`) and the owner's perm
 * `conflict`: a sentence when another RedLeaf owns this user's `redleaf.service`/`redleaf-server` (section 4), else null.
 * `running`/`setupState`: present when a receiver is installed or marked: whether RedLeaf answers `GET /api/setup/status`
   on loopback and its `state` (`setup`, `needs_admin`, `ready`…; `ready` means already claimed).
+* `publicOrigin` (slice 1b): the HTTPS origin the owner set up for this machine with `--domain` (section 4.1), or null.
+  The orchestrator prefills the new server's public address from it; it is the owner's local record, not a check that
+  the name still points here.
 * `operation`: the latest operation's progress (section 3.5) or null.
 
 ### 3.2 `transfer.prepare-receiver`
@@ -206,7 +217,7 @@ a marked receiver already claimed, `setupState: ready`, fails `receiver_conflict
 1 MiB) → `verifying` (SHA-256) → `installing` (`/bin/sh install.sh --server` from a private 0700 folder, with
 `HOME=<user home>`, `XDG_DATA_HOME=<receiver data root>`, `REDLEAF_QUIET_SETUP_CODE=1`, `REDLEAF_CHANNEL` for stable,
 and every feed/trust/proxy override variable removed; the launcher it downloads verifies the signed feed with its
-built-in trust) → `confirming` (the installed kernel version must equal `version`) → `ready` (marker written).
+built-in trust; with a recorded public origin, also `REDLEAF_PUBLIC_ORIGIN`, section 4.1) → `confirming` (the installed kernel version must equal `version`) → `ready` (marker written).
 
 Asynchronous failures (progress `state: failed`, `error`): `installer_unavailable`, `installer_sha256_mismatch`
 (nothing was run), `receiver_install_failed` (the message carries the installer's last lines, setup codes scrubbed),
@@ -263,6 +274,34 @@ Request headers carried: `content-type`, `accept`, `x-leaf-setup-code`. Response
 * The receiver listens on 127.0.0.1:18804 (the kernel's fixed port; the installer's setup-code helper also assumes it).
   Anything else answering there fails `checking` with `receiver_conflict`.
 
+### 4.1 The public HTTPS name (`--domain`, slice 1b)
+
+A target that will serve the Leaf on the internet gets its name when leaf-node is installed, with the same result as
+RedLeaf's `scripts/releases/linux/provision-server.sh`:
+
+```sh
+curl -fsSL <leaf-node-install.sh> | sh -s -- --allow-leaf-transfer --domain leaf.example.com
+```
+
+* `leaf-node-install.sh --domain <host>`: Ubuntu or Debian only; checks the name with provision-server's hostname rule,
+  that it resolves (`getent ahosts`) and only to this machine's addresses (`ip`), and that `sudo` exists, **before**
+  anything is installed. It implies `--keep-running-when-logged-out` (lingering: the receiver is a user service). After
+  leaf-node is installed, one `sudo sh -s` step installs Caddy (masked during the apt install so it never serves the
+  stock page), writes provision-server's managed `/etc/caddy/Caddyfile` (its marker line `# Managed by RedLeaf server
+  provisioning.`, then `<host> { reverse_proxy 127.0.0.1:18804 }` stripping `Cf-*`, `Forwarded`, `X-Original-For` and
+  `X-Original-Proto`, so that script's `--repair-public-origin` still recognizes it), refuses a Caddyfile without that
+  marker or naming another host, validates it, enables Caddy and reloads it when the file changed, opens 80 and 443 only
+  when ufw is already active (never enables ufw) and waits up to a minute until `https://<host>/` (resolved to
+  127.0.0.1) answers over a trusted certificate; any HTTP status counts, since nothing listens behind it yet. A failure there leaves leaf-node installed and
+  says what to fix; running it again is safe.
+* `leaf-node install --domain <host>` (the installer passes it on) records `<node data>/public-origin.json`
+  `{domain, origin: "https://<host>", recordedAt}`; `--no-domain` forgets it; neither keeps it. A malformed name is a
+  usage error before anything changes. The install prints the public address.
+* `transfer.prepare-receiver` then writes `~/.config/systemd/user/redleaf.service.d/20-redleaf-public-origin.conf`
+  (`[Service]` / `Environment=REDLEAF_PUBLIC_ORIGIN=https://<host>`, the drop-in provision-server writes) and passes the
+  same variable to the installer, so the receiver knows its public origin from its first start.
+* Windows and other Linux distributions: no `--domain`; `publicOrigin` stays null and the orchestrator asks the owner.
+
 ## 5. Logging and secrets
 
 Never logged or audited by the node or by RedCompute: request and response bodies, the setup code (answer of 3.4,
@@ -285,3 +324,155 @@ server only through a failure message, with setup-code-shaped tokens replaced by
    until staged; `POST …/receiver/warm-assets-catalogue` with `X-Leaf-Setup-Code` when warming assets.
 6. On abort before the grant: `POST …/receiver/restore {operation: "cancel", setupCode, sourceAbort: …}`.
 7. `PUT …/arm {armed: false}` when the link part ends (the offline window does not use the link).
+
+Slice 1b adds, on the **source** (its own leaf-node, section 7): `GET /nodes/internal/local-node/adoption` early, to know
+whether this PC can keep its files for the new server; once the receiver's adoption challenge exists,
+`POST …/adoption-key` with the receiver's origin, then `POST …/prepare-adoption` and `GET …/prepare-adoption` until the
+custody document is ready, which goes to the receiver. On abort before the grant: `POST …/discard-adoption`. After the
+promotion nothing is called: the source PC's agent pairs by key proof by itself (section 8). On the **target**, once its
+receiver is promoted, the new kernel calls its own `POST /nodes/internal/local-node/retire` (section 9). Then
+`GET /nodes/internal/node-runtimes/{nodeId}` says what the old server serves (section 10).
+
+## 7. The kernel's handle on this machine's leaf-node (slice 1b)
+
+The source PC is node zero, not a remote node: there is no node link to it. RedCompute reaches the leaf-node agent of its
+own OS user over the agent's **local control channel**, as the owner's `leaf-node` CLI does
+(`LocalNodeControl`): the same-user named pipe `leaf-node-<user SID>` on Windows, the socket
+`$XDG_RUNTIME_DIR/leaf-node.sock` (else `$XDG_STATE_HOME/leaf-node/leaf-node.sock`, else
+`~/.local/state/leaf-node/leaf-node.sock`) on Linux; with `LEAF_NODE_HOME` set, `<home>/run/leaf-node.sock` and a pipe name
+suffixed with a hash of the home. One JSON line each way. Going through the agent rather than spawning `leaf-node` keeps
+leaf-node's own paths: the receiver's `redleaf-server` sets `XDG_DATA_HOME` to the receiver root, which would send a child
+CLI to the wrong data folder.
+
+Routes, all under `/nodes/internal/local-node`, with the caller rule of section 2 (`service:redleaf`, direct loopback,
+no forwarding header), `Cache-Control: no-store`, hidden from `/discover`. Bodies: exactly the members named (a trailing
+`?` is optional), strings unless said, at most 16 KiB; anything else `400 invalid_request`.
+
+| Route | Body | Answer | Control verb |
+|---|---|---|---|
+| `GET /adoption` | | `{supported, code, message, keyStore, fileKeyOnly, paired, pending, agentVersion, os}` | `local-adoption-describe` |
+| `POST /adoption-key` | `{receiverOrigin, allowFileKey?: bool}` | `{publicKey, fingerprint, keyStore, receiverOrigin, created}` | `local-adoption-key` |
+| `POST /prepare-adoption` | `{challengePath, receiverFingerprint, folder, inventoryPath, quotaBytes?: int > 0}` | `202 {operation}` | `local-adoption-custody-start` |
+| `GET /prepare-adoption` | | `{operation}` | `local-adoption-custody-status` |
+| `POST /discard-adoption` | `{receiverOrigin}` | `{discarded}` | `local-adoption-discard` |
+| `POST /retire` | `{nodeId, leafInstallId}` | `{nodeId, retired, already}` | `local-retire` |
+
+* `adoption`: `supported` false with `code`/`message` when this PC cannot keep its files (no usable key store);
+  `keyStore` is where the adoption key would live (`cng`, `secret-service`, `file`); `fileKeyOnly` true when only a
+  0600 file is available (a headless Linux server without a Secret Service), in which case the kernel decides and passes
+  `allowFileKey: true` (the CLI's `--allow-file-key`); `paired` true refuses an adoption (this PC is already a node);
+  `pending` is null or `{receiverOrigin, nodeId, receiverInstallId, custodySealed, warmSealed}`.
+* `adoption-key` is `leaf-node storage adoption-key --server <receiverOrigin> [--allow-file-key]`: the key is created and
+  kept in the store at once (section 8 depends on it surviving). Calling it again for the same origin answers the same key
+  (`created: false`).
+* `prepare-adoption` is `leaf-node storage prepare-adoption`: the paths are files the kernel wrote on this machine (the
+  receiver's challenge, the inventory) and the original asset folder; `receiverFingerprint` is the receiver's key
+  fingerprint from the challenge. It hashes every original file (hours for a large Leaf), so it starts and answers
+  `202 {operation: {operationId, receiverOrigin, state: "running"}}`; `GET` follows it: `state` `running`, `succeeded`
+  with `document` (the custody document as the JSON object it is, for the receiver), or `failed` with `error` and
+  `message`. The same parameters while it runs join it; other parameters are `409 adoption_busy`. The operation lives in
+  the agent's memory: an agent restart forgets it (start again; the sealed state on disk is kept). On success the agent
+  reloads, which arms section 8.
+* `discard-adoption` forgets the pending adoption for that origin and deletes the prepared store only when it was never
+  enabled, its adopted folder is outside the store, and its own `files/` is empty: the original files are never touched.
+* `retire`: section 9.
+
+Refusals: `{error, message}`. `503 local_node_unavailable` (`Retry-After: 5`) when no leaf-node agent runs for this user;
+`504 local_node_timeout` when it does not answer (30 s, 90 s for `retire`); `501 local_node_outdated` when the agent does
+not know the verb; `400` `invalid_request`, `usage`, `bad_server`; `409` `already_paired`, `adoption_already_prepared`,
+`adoption_requires_https`, `no_secret_service`, `adoption_key_missing`, `key_missing`, `asset_adoption_refused`,
+`adoption_busy`, `adoption_discard_refused`, `not_paired`, `node_mismatch`, `install_id_mismatch`, `receiver_not_prepared`;
+anything else `502` with the agent's code. Only the verb and its outcome are logged, never a path or a document.
+
+## 8. The source PC pairs by key proof (slice 1b)
+
+Before 1b the source PC became a node of the moved Leaf only with a pairing code a person created on the new server
+(`leaf-node pair --adopt-source-pc --code …`). With the receiver holding the PC's key (its custody document) and the
+reserved node id, the PC proves itself with that key instead. RedLeaf's side: `LeafMoveAdoptionEnrollment` and
+`NodePairing` (workstream 3).
+
+**When.** The agent tries on its own as soon as it is unpaired and holds a sealed adoption (`node.json`
+`pendingAdoption` with node id, receiver install id, challenge digest and catalogue digest, and the prepared store's
+manifest matching it). It retries a "not yet" answer 15 s, doubling to 60 s, for an hour, then every 10 minutes (a
+`Retry-After` longer than that wins); status shows `adopting`. A final refusal stops it (`adoption-refused`, logged and
+audited) until the agent reloads (a new custody, a CLI pairing). `leaf-node pair --adopt-source-pc` without `--code` makes
+one attempt now.
+
+**Request.** `POST {receiverOrigin}/api/nodes/link/adopt`, `Authorization: LeafNode <assertion>` (the pairing's ES256
+assertion: `iss` the reserved node id, `aud` origin + path, 60 s, a fresh `jti`), signed by the **PC key** (the adoption
+key of section 7):
+
+```json
+{ "contract": "leaf-node-adopt.v1", "nodeId": "node_<26>", "receiverInstallId": "<32 hex>",
+  "challengeSha256": "<64 lower hex>", "publicKey": "<SPKI, base64>", "proof": "<base64url P1363>",
+  "name": null, "credentialStore": "cng|secret-service|file",
+  "machine": { "name", "machineIdHash", "os", "arch", "osDescription", "chassis" },
+  "agent": { "version": "1.2.3", "protocol": { "min": 1, "max": 1 } } }
+```
+
+`proof` signs, in UTF-8, one item per line joined with `\n` and no trailing newline:
+`leaf-node-adopt.v1`, node id, `publicKey` exactly as sent, receiver origin (normalized, no trailing slash), receiver
+install id, challenge digest. The server accepts only when the node id is reserved for exactly that key (its SPKI and
+fingerprint as the custody document named), the install id is its own, the challenge digest is the one it sealed, and the
+receiver has been promoted.
+
+**Answer** (200): the code pairing's answer, `{nodeId, serverOrigin, linkPath, fingerprint, serverInstallId, linkKey}`,
+`linkKey` required. The node checks the node id, the install id (it must equal `receiverInstallId`), `serverOrigin`, the
+fingerprint of its own key, and the link key; then commits the key under the node id, creates its link key and pins:
+
+**Pin.** `POST {receiverOrigin}/api/nodes/link/adopt/pin`, a fresh assertion, body
+`{challengeSha256, fingerprint, keyId, publicKeySha256, proof}`: the server link key's fingerprint and key id from
+`linkKey`, `publicKeySha256` the SHA-256 of its 65-byte point in upper-case hex, and `proof` over
+`leaf-node-link-pin-adopt.v1`, node id, challenge digest, `publicKeySha256` (same encoding). No code exists to bind, so the
+challenge does. The server must accept the same pin again (idempotent): a node that crashed between the two calls repeats
+both. Then the node turns on the prepared store for the reserved node, records the pairing (encrypted from the first dial)
+and connects.
+
+**Refusals.** `{error, message}` or the `X-Leaf-Node-Error` header. "Not yet", retried: `adoption_pairing_unavailable`
+(not promoted, or not ready to pair), `link_key_unavailable`, `kernel_unavailable`, `pairing_failed`, `rate_limited`,
+`server_unreachable`, `assertion_replayed`, and any 429, 502, 503 or 504. A `404` without a code is an older Leaf
+(`adoption_not_supported`). Everything else is final for this challenge (`adoption_pairing_mismatch`, `link_key_mismatch`,
+a mismatch the node found itself). The PC key is never deleted on a failure: it is the adoption's only key.
+
+## 9. The target leaves its node pairing when promoted (slice 1b)
+
+The target was paired as a node of the source's Leaf. Once its receiver is promoted it **is** that Leaf's server, its
+node row is retired on the server side, and its leaf-node must not keep dialing as a node. The new kernel calls its own
+`POST /nodes/internal/local-node/retire {nodeId, leafInstallId}` (section 7). The agent requires the pairing's node id and
+recorded install id to match (`node_mismatch`, `install_id_mismatch`; never a guess) and this node's receiver marker to
+exist (`receiver_not_prepared`); then it ends the link, resets every transfer operation (`node_retired`), stops the
+runtimes it manages and forgets the pairing locally (`Ended.Reason: "promoted"`; `leaf-node status` says this machine
+became its Leaf's server). It **never calls the server** (the row is already retired there, and the server is itself).
+Repeating it answers `{retired: true, already: true}`. The receiver, its data root and the asset store's files are untouched.
+
+## 10. What the old server serves the new one (slice 1b)
+
+After the switch the old machine's RedCompute is fenced with its kernel. Its leaf-node is now a node of the moved Leaf
+(section 8) and serves what its owner registered as runtimes. The kernel cannot see a remote node's runtimes in
+`/nodes` (it sees node zero only), so:
+
+`GET /nodes/internal/node-runtimes/{nodeId}` (caller rule of section 2; `404 node_not_found` for an unknown id or node
+zero):
+
+```json
+{ "nodeId": "...", "attached": true, "eligible": true, "reason": null,
+  "runtimes": [ { "id": "comfy", "kind": "comfyui", "label": "ComfyUI", "status": "running", "reason": null,
+                  "serving": true, "managed": "spawn", "capabilities": ["image-gen"] } ],
+  "missing": [ { "kind": "tts-local", "setupCommand": "leaf-node runtime add tts-local --attach http://127.0.0.1:<port>" } ] }
+```
+
+`serving`: the node is eligible for placement and the runtime enabled and running. `missing` lists the kinds a former
+node zero may have run that the node does not report, each with the command its owner runs on that machine (ports and
+folders are placeholders; only the owner registers runtimes). RedLeaf shows it after the switch
+(`src/RedLeaf.App/Services/LeafMove/LeafMoveAdoptedNode.cs`, workstream 5).
+
+Inventory, per kind:
+
+| Kind | Works through RemoteRuntimes | Owner's step | Gaps |
+|---|---|---|---|
+| `comfyui` | yes: spawned by leaf-node, image and video generation placed on the node | `runtime add comfyui --path … --port 8188 --gpu cuda:0 --accept-graphs-run-installed-nodes` | leaf-node's recipe uses ComfyUI's default output, input, temp and user folders and its default database, not those RedCompute's provider configured; earlier outputs stay where they were. |
+| `ai-session.v1` | yes for new sessions: `/ai-session/sessions` with a remote `placement.nodeId` starts on a managed session worker (`/ai-session/execute` stays 422) | `runtime provision ai-session.v1 --port … --api-port … --repositories <checkouts folder> --providers claude-code,codex`, then run the worker it prints (attach-only: nothing starts it) | 1b added `--providers` (it was Codex only). One `--repositories` root. The worker has its own data root: the old `claude.db`/`codex.db` sessions are not its sessions, so they are readable on the new server but not resumable there (open; RedLeaf workstream 5 shows them as such). `leaf-node uninstall` deletes the worker's databases. |
+| `tts-local`, `stt-local`, `kev-local-quality` | as attach-only runtimes, once something listens on the port | `runtime add <kind> --attach http://127.0.0.1:<port>` | Nothing runs the backend after the fence: RedCompute's providers stopped their WSL processes when RedCompute stopped, and leaf-node has no recipe for them; the owner starts them by hand (or a startup task). Kev needs the model revision from the new server's own config. TTS custom voices are not carried. |
+
+Not done (owner decisions, later slices): importing the old `config.json` into runtime registrations, spawn recipes for
+the WSL backends, and resuming old sessions on the node.
