@@ -630,6 +630,9 @@ public class RelayServer
         // disk snapshot before accepting requests. If neither exists, tier-based requests
         // fail closed while the background retry loop waits for RedLeaf.
         await _qualityModes.InitialSyncAsync(ct);
+        if (_config.RemoteSessionRuntime is null)
+            await LegacySessionOwnershipMigration.RunAsync(ComputeStorage.Current, _config.RedLeafUrl,
+                redLeafJwt, inputQueueStore, _log, ct);
 
         _log($"[Relay] Starting on port {_config.ApiPort}", null);
         await _app.StartAsync(ct);
