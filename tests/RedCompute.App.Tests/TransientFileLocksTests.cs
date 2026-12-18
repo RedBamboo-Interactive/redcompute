@@ -11,6 +11,13 @@ namespace RedCompute.App.Tests;
 /// </summary>
 public sealed class TransientFileLocksTests(ITestOutputHelper output) : IDisposable
 {
+    /// <summary>
+    /// The retry budget these tests give the helper. The helper's deadline counts from its first call, so on a machine under load the wait for
+    /// the holder (or the first attempt itself, starved of CPU) could use up <see cref="TransientFileLocks.SmallFile"/> before the file is
+    /// released. What is pinned here is the order (fail, release, succeed), not how long a scheduler takes, so the budget is far beyond any stall.
+    /// </summary>
+    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(60);
+
     private const int AccessDenied = unchecked((int)0x80070005);
     private const int SharingViolation = unchecked((int)0x80070020);
     private const int UnableToRemoveReplaced = unchecked((int)0x80070497);
@@ -41,19 +48,23 @@ public sealed class TransientFileLocksTests(ITestOutputHelper output) : IDisposa
         return holder;
     }
 
-    /// <summary>Holds <paramref name="path"/> for 300 ms from another thread while <paramref name="operation"/> runs through the helper.</summary>
-    private void RetriedWhileHeldFor300Ms(string path, FileShare share, Action operation)
+    /// <summary>
+    /// Holds <paramref name="path"/> until the first attempt of <paramref name="operation"/> has failed, then has the holder close its handle
+    /// before that failure reaches the retry helper, so the next attempt finds the file free. No timer or thread-pool continuation is in the
+    /// path: the release depends on the attempts alone, so a starved scheduler cannot push it past the helper's budget.
+    /// </summary>
+    private void RetriedWhileHeldUntilFirstFailure(string path, FileShare share, Action operation)
     {
         using var release = new ManualResetEventSlim();
+        using var closed = new ManualResetEventSlim();
         var clock = Stopwatch.StartNew();
         var attempts = new List<(TimeSpan At, int? HResult)>();
         TimeSpan releaseSignalledAt = default;
         TimeSpan handleClosedAt = default;
-        var holder = Hold(path, share, release, () => handleClosedAt = clock.Elapsed);
-        var releaser = Task.Delay(300).ContinueWith(_ =>
+        var holder = Hold(path, share, release, () =>
         {
-            releaseSignalledAt = clock.Elapsed;
-            release.Set();
+            handleClosedAt = clock.Elapsed;
+            closed.Set();
         });
         var retryStartedAt = clock.Elapsed;
         try
@@ -69,14 +80,21 @@ public sealed class TransientFileLocksTests(ITestOutputHelper output) : IDisposa
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                 {
                     attempts.Add((attemptedAt, error.HResult));
+                    if (attempts.Count == 1)
+                    {
+                        releaseSignalledAt = clock.Elapsed;
+                        release.Set();
+                        if (!closed.Wait(TimeSpan.FromSeconds(30)))
+                            Assert.Fail("The holder thread did not close its handle within 30 s of the release signal.");
+                    }
                     throw;
                 }
-            }, TransientFileLocks.SmallFile);
+            }, Budget);
         }
         finally
         {
             var retryEndedAt = clock.Elapsed;
-            releaser.GetAwaiter().GetResult();
+            release.Set(); // never leave the holder waiting if the retry ended without a failed attempt
             holder.Join();
 
             output.WriteLine($"Retry from {retryStartedAt.TotalMilliseconds:F1} to {retryEndedAt.TotalMilliseconds:F1} ms. Release signalled at {releaseSignalledAt.TotalMilliseconds:F1} ms, handle closed by {handleClosedAt.TotalMilliseconds:F1} ms.");
@@ -86,6 +104,9 @@ public sealed class TransientFileLocksTests(ITestOutputHelper output) : IDisposa
                 output.WriteLine($"Attempt at {attempt.At.TotalMilliseconds:F1} ms: {result}");
             }
         }
+        Assert.True(attempts.Count >= 2, $"{attempts.Count} attempts");
+        Assert.NotNull(attempts[0].HResult);
+        Assert.Null(attempts[^1].HResult);
     }
 
     private static int RawHResult(string path, FileShare share, Action operation)
@@ -128,7 +149,7 @@ public sealed class TransientFileLocksTests(ITestOutputHelper output) : IDisposa
         });
         Assert.Equal(AccessDenied, unauthorized.HResult);
 
-        RetriedWhileHeldFor300Ms(target, FileShare.Read, () => File.Move(temp, target, overwrite: true));
+        RetriedWhileHeldUntilFirstFailure(target, FileShare.Read, () => File.Move(temp, target, overwrite: true));
 
         Assert.Equal("new", File.ReadAllText(target));
         Assert.False(File.Exists(temp));
@@ -141,7 +162,7 @@ public sealed class TransientFileLocksTests(ITestOutputHelper output) : IDisposa
         var (temp, target, _) = Files();
         Assert.Equal(SharingViolation, RawHResult(temp, FileShare.Read, () => File.Move(temp, target, overwrite: true)));
 
-        RetriedWhileHeldFor300Ms(temp, FileShare.Read, () => File.Move(temp, target, overwrite: true));
+        RetriedWhileHeldUntilFirstFailure(temp, FileShare.Read, () => File.Move(temp, target, overwrite: true));
 
         Assert.Equal("new", File.ReadAllText(target));
         Assert.False(File.Exists(temp));
@@ -155,7 +176,7 @@ public sealed class TransientFileLocksTests(ITestOutputHelper output) : IDisposa
         Assert.Equal(SharingViolation, RawHResult(target, FileShare.Read, () => File.Replace(temp, target, backup, ignoreMetadataErrors: true)));
         Assert.Equal("old", File.ReadAllText(target)); // nothing moved
 
-        RetriedWhileHeldFor300Ms(target, FileShare.Read, () => File.Replace(temp, target, backup, ignoreMetadataErrors: true));
+        RetriedWhileHeldUntilFirstFailure(target, FileShare.Read, () => File.Replace(temp, target, backup, ignoreMetadataErrors: true));
 
         Assert.Equal("new", File.ReadAllText(target));
         Assert.Equal("old", File.ReadAllText(backup));
@@ -175,7 +196,7 @@ public sealed class TransientFileLocksTests(ITestOutputHelper output) : IDisposa
         Assert.Equal("new", File.ReadAllText(temp));
         Assert.Equal("older", File.ReadAllText(backup));
 
-        RetriedWhileHeldFor300Ms(backup, FileShare.Read, () => File.Replace(temp, target, backup, ignoreMetadataErrors: true));
+        RetriedWhileHeldUntilFirstFailure(backup, FileShare.Read, () => File.Replace(temp, target, backup, ignoreMetadataErrors: true));
 
         Assert.Equal("new", File.ReadAllText(target));
         Assert.Equal("old", File.ReadAllText(backup));
@@ -209,7 +230,7 @@ public sealed class TransientFileLocksTests(ITestOutputHelper output) : IDisposa
                     handleClosedAt = clock.Elapsed;
                     throw;
                 }
-            }, TransientFileLocks.SmallFile);
+            }, Budget);
         }
         finally
         {
