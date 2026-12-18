@@ -10,9 +10,11 @@ namespace RedCompute.Node.Transfer;
 /// <list type="bullet">
 /// <item><c>local-adoption-describe</c>: can this unpaired PC keep its files for the new server, with which key store.</item>
 /// <item><c>local-adoption-key {server, allowFileKey?}</c>: <c>storage adoption-key</c>.</item>
-/// <item><c>local-adoption-custody-start {challenge, receiverFingerprint, folder, inventory, quotaBytes?}</c> and
-/// <c>local-adoption-custody-status</c>: <c>storage prepare-adoption</c>, which hashes the whole original folder (minutes
-/// for a large one), so it runs as one operation the caller follows. The same parameters again join it.</item>
+/// <item><c>local-adoption-custody-start {challenge, receiverFingerprint, folder, inventory, quotaBytes?, runtimes?,
+/// sessions?}</c> and <c>local-adoption-custody-status</c>: <c>storage prepare-adoption</c>, which hashes the whole
+/// original folder (minutes for a large one), so it runs as one operation the caller follows. The same parameters again
+/// join it. With <c>runtimes</c> (and <c>sessions</c>) it records them first, as <c>local-adoption-runtimes</c> does: the
+/// kernel runs the custody inside the offline window and may talk to the agent itself.</item>
 /// <item><c>local-adoption-runtimes {server, runtimes, sessions?}</c>: the runtimes this PC ran as node zero, registered
 /// when the pending adoption pairs, and the session worker its Claude Code and Codex sessions need
 /// (<see cref="CarriedRuntimes"/>).</item>
@@ -65,8 +67,16 @@ internal sealed class LocalTransferControl(NodeAgent agent, NodeEnvironment env)
                 };
             }
             case CustodyStart:
-                return StartCustody(new CustodyRequest(Path(request, "challenge"), Text(request, "receiverFingerprint"),
-                    Path(request, "folder"), Path(request, "inventory"), Quota(request)));
+            {
+                var custody = new CustodyRequest(Path(request, "challenge"), Text(request, "receiverFingerprint"),
+                    Path(request, "folder"), Path(request, "inventory"), Quota(request));
+                // Carried with the custody: recorded (or refused) before anything is hashed. Without them, what an
+                // earlier local-adoption-runtimes recorded stays.
+                var carried = request["runtimes"] is null && request["sessions"] is null ? null : Carry(request);
+                var answer = StartCustody(custody);
+                if (carried is not null) answer["carried"] = carried;
+                return answer;
+            }
             case CustodyStatus:
                 lock (_gate) return Answer(_custody);
             case Discard:
@@ -82,27 +92,9 @@ internal sealed class LocalTransferControl(NodeAgent agent, NodeEnvironment env)
             }
             case Runtimes:
             {
-                if (request["runtimes"] is not JsonArray runtimes)
-                    throw new NodeCommandException("invalid_request", "'runtimes' must be an array.", NodeExitCodes.Usage);
-                var server = request["server"] is null ? null : Text(request, "server");
-                if (request["sessions"] is not (null or JsonObject))
-                    throw new NodeCommandException("invalid_request", "'sessions' must be an object.", NodeExitCodes.Usage);
-                var carried = CarriedRuntimes.Record(env, server, runtimes, request["sessions"] as JsonObject);
-                return new JsonObject
-                {
-                    ["ok"] = true,
-                    ["sessions"] = CarriedRuntimes.Load(env)?.Sessions is { } sessions
-                        ? new JsonObject { ["providers"] = new JsonArray(sessions.Providers.Select(p => (JsonNode)JsonValue.Create(p)!).ToArray()) }
-                        : null,
-                    ["runtimes"] = new JsonArray(carried.Select(r => (JsonNode)new JsonObject
-                    {
-                        ["id"] = r.Id,
-                        ["kind"] = r.Kind,
-                        ["managed"] = r.Managed == PluginSdk.Hosting.HostRuntimeManagement.Spawn ? "spawn" : "attach",
-                        ["keepRunning"] = r.KeepRunning,
-                        ["port"] = r.Port,
-                    }).ToArray()),
-                };
+                var answer = Carry(request);
+                answer["ok"] = true;
+                return answer;
             }
             case Retire:
             {
@@ -115,6 +107,34 @@ internal sealed class LocalTransferControl(NodeAgent agent, NodeEnvironment env)
             default:
                 throw new NodeCommandException("unknown_verb", $"Unknown control request '{verb}'.");
         }
+    }
+
+    /// <summary>
+    /// Records <c>{server?, runtimes, sessions?}</c> for the pending adoption (<see cref="CarriedRuntimes.Record"/>) and
+    /// answers <c>{runtimes, sessions}</c>: what will be registered at the pairing.
+    /// </summary>
+    private JsonObject Carry(JsonObject request)
+    {
+        if (request["runtimes"] is not JsonArray runtimes)
+            throw new NodeCommandException("invalid_request", "'runtimes' must be an array.", NodeExitCodes.Usage);
+        var server = request["server"] is null ? null : Text(request, "server");
+        if (request["sessions"] is not (null or JsonObject))
+            throw new NodeCommandException("invalid_request", "'sessions' must be an object.", NodeExitCodes.Usage);
+        var carried = CarriedRuntimes.Record(env, server, runtimes, request["sessions"] as JsonObject);
+        return new JsonObject
+        {
+            ["sessions"] = CarriedRuntimes.Load(env)?.Sessions is { } sessions
+                ? new JsonObject { ["providers"] = new JsonArray(sessions.Providers.Select(p => (JsonNode)JsonValue.Create(p)!).ToArray()) }
+                : null,
+            ["runtimes"] = new JsonArray(carried.Select(r => (JsonNode)new JsonObject
+            {
+                ["id"] = r.Id,
+                ["kind"] = r.Kind,
+                ["managed"] = r.Managed == PluginSdk.Hosting.HostRuntimeManagement.Spawn ? "spawn" : "attach",
+                ["keepRunning"] = r.KeepRunning,
+                ["port"] = r.Port,
+            }).ToArray()),
+        };
     }
 
     private JsonObject StartCustody(CustodyRequest request)

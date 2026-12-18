@@ -311,6 +311,37 @@ public sealed class SourcePcAdoptionTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Runtimes_handed_with_the_custody_itself_are_registered_at_the_adoption()
+    {
+        // The kernel runs prepare-adoption inside the offline window, straight to the agent: the plan may come with it.
+        await StartAgentAsync();
+        await AskAsync(new JsonObject { ["verb"] = "local-adoption-key", ["server"] = Receiver, ["allowFileKey"] = true });
+        var (challengeFile, folder, inventory, _) = WriteChallenge();
+        JsonObject Custody(JsonArray runtimes) => new()
+        {
+            ["verb"] = "local-adoption-custody-start", ["challenge"] = challengeFile, ["receiverFingerprint"] = ReceiverFingerprint,
+            ["folder"] = folder, ["inventory"] = inventory, ["runtimes"] = runtimes,
+        };
+        // A bad plan is refused before anything is hashed.
+        var refused = await AskAsync(Custody(new JsonArray(new JsonObject { ["id"] = "x", ["kind"] = "stt-local", ["managed"] = 0, ["port"] = 9 })));
+        Assert.Equal("invalid_request", refused["error"]!.GetValue<string>());
+        Assert.Null((await AskAsync(new JsonObject { ["verb"] = "local-adoption-custody-status" }))["operation"]);
+
+        var sttPort = RuntimeAgentTests.FreePort();
+        var started = await AskAsync(Custody(new JsonArray(new JsonObject
+        {
+            ["id"] = "stt-local", ["kind"] = "stt-local", ["managed"] = 1, ["port"] = sttPort,
+        })));
+        Assert.True(started["ok"]!.GetValue<bool>());
+        Assert.Equal("stt-local", started["carried"]!["runtimes"]![0]!["id"]!.GetValue<string>());
+        Assert.NotNull(started["operation"]);
+        await Wait.UntilAsync(() => _home.Environment().StateStore.Load().Pairing is not null
+            && !File.Exists(Transfer.CarriedRuntimes.File(_home.Paths)), "the key-proof pairing and its runtimes", 30_000);
+        var registered = Assert.Single(new Runtimes.RuntimeRegistry(_home.Host, _home.Paths).Load());
+        Assert.Equal(("stt-local", sttPort, Transfer.CarriedRuntimes.Origin), (registered.Id, registered.Port, registered.Origin));
+    }
+
+    [Fact]
     public async Task A_discarded_adoption_carries_no_runtime()
     {
         await StartAgentAsync();

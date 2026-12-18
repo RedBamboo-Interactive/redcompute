@@ -240,6 +240,53 @@ public sealed class LocalNodeRouteTests : IAsyncLifetime
         Assert.Contains("[LocalNode] local-adoption-runtimes: unknown_verb", _log);
     }
 
+    [Fact]
+    public async Task The_adoption_key_hands_this_machines_runtimes_to_its_leaf_node_before_the_fence()
+    {
+        // The kernel runs prepare-adoption inside the offline window, maybe straight to the agent: the plan goes with the key.
+        var plan = new JsonArray(new JsonObject { ["id"] = "tts-local", ["kind"] = "tts-local", ["managed"] = 0, ["port"] = 8765 });
+        var sessions = new JsonObject { ["dataRoot"] = "C:/data", ["providers"] = new JsonArray("claude-code", "codex") };
+        _fake.Answer = request => request["verb"]!.GetValue<string>() switch
+        {
+            "local-adoption-key" => new JsonObject
+            {
+                ["ok"] = true, ["publicKey"] = "AAAA", ["fingerprint"] = "ab", ["keyStore"] = "cng", ["receiverOrigin"] = "https://x.test",
+                ["created"] = true,
+            },
+            "local-adoption-runtimes" => new JsonObject
+            {
+                ["ok"] = true,
+                ["runtimes"] = new JsonArray(new JsonObject { ["id"] = "tts-local", ["kind"] = "tts-local", ["port"] = 8765 }),
+                ["sessions"] = new JsonObject { ["providers"] = new JsonArray("claude-code", "codex") },
+            },
+            _ => new JsonObject { ["ok"] = true },
+        };
+        var routes = new LocalNodeRoutes(_fake, line => _log.Enqueue(line), () => (JsonArray)plan.DeepClone(),
+            carriedSessions: () => (JsonObject)sessions.DeepClone());
+        var key = await SendAsync(routes, "POST", "/adoption-key", """{"receiverOrigin":"https://x.test"}""");
+        Assert.Equal(200, key.Status);
+        Assert.Equal("AAAA", key.Json["publicKey"]!.GetValue<string>());
+        var sent = _fake.Requests.ToArray();
+        Assert.Equal(["local-adoption-key", "local-adoption-runtimes"], sent.Select(r => r["verb"]!.GetValue<string>()));
+        Assert.Equal(plan.ToJsonString(), sent[1]["runtimes"]!.ToJsonString());
+        Assert.Equal(sessions.ToJsonString(), sent[1]["sessions"]!.ToJsonString());
+        Assert.Equal("""{"runtimes":["tts-local"],"sessions":["claude-code","codex"]}""", key.Json["carried"]!.ToJsonString());
+
+        // A refused key carries nothing; an agent that refuses the plan still gives its key, with carried null.
+        while (_fake.Requests.TryDequeue(out _)) { }
+        _fake.Answer = _ => new JsonObject { ["ok"] = false, ["error"] = "already_paired", ["message"] = "paired" };
+        Assert.Equal(409, (await SendAsync(routes, "POST", "/adoption-key", """{"receiverOrigin":"https://x.test"}""")).Status);
+        Assert.Single(_fake.Requests);
+        while (_fake.Requests.TryDequeue(out _)) { }
+        _fake.Answer = request => request["verb"]!.GetValue<string>() == "local-adoption-key"
+            ? new JsonObject { ["ok"] = true, ["publicKey"] = "AAAA", ["created"] = false }
+            : new JsonObject { ["ok"] = false, ["error"] = "unknown_verb" };
+        var older = await SendAsync(routes, "POST", "/adoption-key", """{"receiverOrigin":"https://x.test"}""");
+        Assert.Equal(200, older.Status);
+        Assert.True(older.Json.ContainsKey("carried"));
+        Assert.Null(older.Json["carried"]);
+    }
+
     private sealed record Answer(int Status, IHeaderDictionary Headers, JsonObject Json);
 
     private static (int, string?) Head(Answer answer) => (answer.Status, answer.Json["error"]?.GetValue<string>());

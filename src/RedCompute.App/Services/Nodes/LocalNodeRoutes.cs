@@ -77,7 +77,11 @@ public sealed class LocalNodeRoutes(ILocalLeafNode node, Action<string> log, Fun
             ["os"] = answer["os"]?.DeepClone(),
         });
 
-    /// <summary><c>{receiverOrigin, allowFileKey?}</c> → <c>{publicKey, fingerprint, keyStore, receiverOrigin, created}</c>.</summary>
+    /// <summary>
+    /// <c>{receiverOrigin, allowFileKey?}</c> → <c>{publicKey, fingerprint, keyStore, receiverOrigin, created, carried}</c>.
+    /// Once the key exists, what this machine runs as node zero goes to its leaf-node (section 10.1): this call comes before
+    /// the fence, while <c>prepare-adoption</c> runs inside the offline window, where the kernel may talk to the agent itself.
+    /// </summary>
     public Task HandleKeyAsync(HttpContext context)
         => RunAsync(context, ["receiverOrigin", "allowFileKey?"], body => new JsonObject
         {
@@ -147,6 +151,7 @@ public sealed class LocalNodeRoutes(ILocalLeafNode node, Action<string> log, Fun
         }
         var ask = request(body);
         var verb = ask["verb"]!.GetValue<string>();
+        // Again before the custody when it does come through here: the latest plan wins, and it costs one local call.
         if (verb == "local-adoption-custody-start" && carriedRuntimes is not null)
             await CarryRuntimesAsync(context.RequestAborted);
         JsonObject? answer;
@@ -181,16 +186,21 @@ public sealed class LocalNodeRoutes(ILocalLeafNode node, Action<string> log, Fun
             return;
         }
         log($"[LocalNode] {verb}: done");
+        var shaped = shape(answer);
+        if (verb == "local-adoption-key")
+            shaped["carried"] = carriedRuntimes is null ? null : await CarryRuntimesAsync(context.RequestAborted);
         context.Response.StatusCode = status;
-        await context.Response.WriteAsJsonAsync(shape(answer));
+        await context.Response.WriteAsJsonAsync(shaped);
     }
 
     /// <summary>
-    /// Before the custody (the step before the fence), what this machine serves as node zero goes to its leaf-node, which
-    /// registers it when it is adopted (section 10.1). Best effort: an older agent, or one that refuses, leaves the custody
-    /// as it was; the owner then registers the runtimes by hand (the node-runtimes report lists the commands).
+    /// What this machine serves as node zero goes to its leaf-node, which registers it when it is adopted (section 10.1):
+    /// once the adoption key exists (before the fence) and again before a custody started here. Best effort: an older
+    /// agent, or one that refuses, leaves the adoption as it was, and the owner registers the runtimes by hand (the
+    /// node-runtimes report lists the commands). Returns <c>{runtimes, sessions}</c> (the runtime ids the agent will
+    /// register and the session providers its worker takes over, or null), or null when nothing was carried.
     /// </summary>
-    private async Task CarryRuntimesAsync(CancellationToken ct)
+    private async Task<JsonObject?> CarryRuntimesAsync(CancellationToken ct)
     {
         try
         {
@@ -198,14 +208,25 @@ public sealed class LocalNodeRoutes(ILocalLeafNode node, Action<string> log, Fun
             var request = new JsonObject { ["verb"] = "local-adoption-runtimes", ["runtimes"] = runtimes };
             if (carriedSessions?.Invoke() is { } sessions) request["sessions"] = sessions;
             var answer = await node.SendAsync(request, CallTimeout, ct);
-            if (answer is null) return;
-            log(answer["ok"]?.GetValueKind() == JsonValueKind.True
-                ? $"[LocalNode] local-adoption-runtimes: {runtimes.Count} carried"
-                : $"[LocalNode] local-adoption-runtimes: {answer["error"]?.ToString() ?? "refused"}");
+            if (answer is null) return null;
+            if (answer["ok"]?.GetValueKind() != JsonValueKind.True)
+            {
+                log($"[LocalNode] local-adoption-runtimes: {(answer["error"]?.GetValueKind() == JsonValueKind.String ? answer["error"]!.GetValue<string>() : "refused")}");
+                return null;
+            }
+            log($"[LocalNode] local-adoption-runtimes: {runtimes.Count} carried");
+            return new JsonObject
+            {
+                ["runtimes"] = answer["runtimes"] is JsonArray carried
+                    ? new JsonArray(carried.Select(r => (JsonNode?)(r?["id"]?.DeepClone())).ToArray())
+                    : new JsonArray(),
+                ["sessions"] = answer["sessions"]?["providers"]?.DeepClone(),
+            };
         }
         catch (Exception error) when (error is IOException or InvalidDataException or JsonException or OperationCanceledException)
         {
             log($"[LocalNode] local-adoption-runtimes: no answer ({error.GetType().Name})");
+            return null;
         }
     }
 

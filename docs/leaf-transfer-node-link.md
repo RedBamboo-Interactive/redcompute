@@ -326,9 +326,12 @@ server only through a failure message, with setup-code-shaped tokens replaced by
 7. `PUT …/arm {armed: false}` when the link part ends (the offline window does not use the link).
 
 Slice 1b adds, on the **source** (its own leaf-node, section 7): `GET /nodes/internal/local-node/adoption` early, to know
-whether this PC can keep its files for the new server; once the receiver's adoption challenge exists,
-`POST …/adoption-key` with the receiver's origin, then `POST …/prepare-adoption` and `GET …/prepare-adoption` until the
-custody document is ready, which goes to the receiver. On abort before the grant: `POST …/discard-adoption`. After the
+whether this PC can keep its files for the new server; before the fence, `POST …/adoption-key` with the receiver's
+origin, which also hands the agent what this machine runs as node zero (section 10.1). The custody runs **inside the
+offline window**, after the final capture, because the challenge it seals only exists then: the kernel starts it on the
+agent's control channel (`local-adoption-custody-start`, RedCompute's `POST …/prepare-adoption` being the same call) and
+follows it until the custody document is ready, which goes to the receiver. On abort before the grant:
+`POST …/discard-adoption`. After the
 promotion nothing is called: the source PC's agent pairs by key proof by itself (section 8). On the **target**, once its
 receiver is promoted, the new kernel calls its own `POST /nodes/internal/local-node/retire` (section 9). Then
 `GET /nodes/internal/node-runtimes/{nodeId}` says what the old server serves (section 10).
@@ -351,7 +354,7 @@ no forwarding header), `Cache-Control: no-store`, hidden from `/discover`. Bodie
 | Route | Body | Answer | Control verb |
 |---|---|---|---|
 | `GET /adoption` | | `{supported, code, message, keyStore, fileKeyOnly, paired, pending, agentVersion, os}` | `local-adoption-describe` |
-| `POST /adoption-key` | `{receiverOrigin, allowFileKey?: bool}` | `{publicKey, fingerprint, keyStore, receiverOrigin, created}` | `local-adoption-key` |
+| `POST /adoption-key` | `{receiverOrigin, allowFileKey?: bool}` | `{publicKey, fingerprint, keyStore, receiverOrigin, created, carried}` | `local-adoption-key`, then `local-adoption-runtimes` |
 | `POST /prepare-adoption` | `{challengePath, receiverFingerprint, folder, inventoryPath, quotaBytes?: int > 0}` | `202 {operation}` | `local-adoption-custody-start` |
 | `GET /prepare-adoption` | | `{operation}` | `local-adoption-custody-status` |
 | `POST /discard-adoption` | `{receiverOrigin}` | `{discarded}` | `local-adoption-discard` |
@@ -365,7 +368,11 @@ no forwarding header), `Cache-Control: no-store`, hidden from `/discover`. Bodie
   (`carriedRuntimes`: the ids of the runtimes section 10.1 will register).
 * `adoption-key` is `leaf-node storage adoption-key --server <receiverOrigin> [--allow-file-key]`: the key is created and
   kept in the store at once (section 8 depends on it surviving). Calling it again for the same origin answers the same key
-  (`created: false`).
+  (`created: false`). Once the key exists, RedCompute hands the agent what this machine runs as node zero (section 10.1,
+  control verb `local-adoption-runtimes`); this is the call before the fence that carries it. `carried` is
+  `{runtimes: [ids], sessions: [providers] | null}`, what the agent will register at the pairing, or null when nothing
+  was carried (an agent that refuses or does not know the verb: the key is still given, and the owner registers the
+  runtimes by hand).
 * `prepare-adoption` is `leaf-node storage prepare-adoption`: the paths are files the kernel wrote on this machine (the
   receiver's challenge, the inventory) and the original asset folder; `receiverFingerprint` is the receiver's key
   fingerprint from the challenge. It hashes every original file (hours for a large Leaf), so it starts and answers
@@ -373,9 +380,11 @@ no forwarding header), `Cache-Control: no-store`, hidden from `/discover`. Bodie
   with `document` (the custody document as the JSON object it is, for the receiver), or `failed` with `error` and
   `message`. The same parameters while it runs join it; other parameters are `409 adoption_busy`. The operation lives in
   the agent's memory: an agent restart forgets it (start again; the sealed state on disk is kept). On success the agent
-  reloads, which arms section 8. Before it starts the custody, RedCompute hands the agent what this machine runs as node
-  zero (section 10.1, control verb `local-adoption-runtimes`); an agent that refuses or does not know the verb leaves the
-  custody unchanged.
+  reloads, which arms section 8. It runs inside the offline window (section 6), so the kernel may send
+  `local-adoption-custody-start` to the agent itself rather than through this route. Through this route RedCompute hands
+  the agent the node zero plan again first (the latest wins); straight to the agent, the plan recorded at `adoption-key`
+  stays, or the kernel adds `runtimes` (and `sessions`) to `local-adoption-custody-start`, which records them first as
+  `local-adoption-runtimes` would (a bad plan is refused before anything is hashed) and answers them as `carried`.
 * `discard-adoption` forgets the pending adoption for that origin and deletes the prepared store only when it was never
   enabled, its adopted folder is outside the store, and its own `files/` is empty: the original files are never touched.
 * `retire`: section 9.
@@ -501,9 +510,12 @@ STT calls on 127.0.0.1:8768 is not a node runtime kind: a diarizing STT on the n
 
 ### 10.1 What node zero ran, carried to its leaf-node and kept up
 
-Nobody re-registers the old zero's backends by hand. Before the custody (section 7, `prepare-adoption`), the source's
-RedCompute builds the plan from its effective config (`NodeZeroRuntimePlan`: config.json with the defaults and the
-kernel's provider entities applied) and sends it to its own leaf-node, `local-adoption-runtimes {runtimes}`. For each
+Nobody re-registers the old zero's backends by hand. Before the fence, when the kernel asks for the adoption key
+(section 7, `adoption-key`), the source's RedCompute builds the plan from its effective config (`NodeZeroRuntimePlan`:
+config.json with the defaults and the kernel's provider entities applied) and sends it to its own leaf-node,
+`local-adoption-runtimes {runtimes, sessions}`; the custody itself runs inside the offline window, when RedCompute may
+already be fenced, and either sends the plan again (through `prepare-adoption`) or carries it as `runtimes`/`sessions`
+of `local-adoption-custody-start`. For each
 capability's **active** provider (what RedCompute starts at each start) of type `TtsLocal`, `SttLocal` or
 `KevLocalQuality`:
 
