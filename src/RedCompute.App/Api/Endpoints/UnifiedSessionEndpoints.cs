@@ -230,6 +230,8 @@ public static partial class UnifiedSessionEndpoints
             session.WorkState = SessionWorkStates.Derive(session.Status, PendingQuestions(session).Count, session.BackgroundTasks);
             session.LastTurn = _inputQueue!.LastTurn(session.Id);
             SessionAccessService.Overlay(session, provider);
+            // A Claude session never reads below its token estimate (read-time only, never stored).
+            ClaudeCostFloor.Apply(session, _quality);
             return WithNode(session, _nodes);
         }
 
@@ -848,7 +850,7 @@ public static partial class UnifiedSessionEndpoints
                     _host.PathRules, ctx.User);
             if (resolvedPlacement is not null) session.PlacementResolved = ResolvedDocument(resolvedPlacement);
 
-            return Results.Json(WithNode(SessionAccessService.Overlay(session, provider), _nodes));
+            return Results.Json(WithNode(ClaudeCostFloor.Apply(SessionAccessService.Overlay(session, provider), _quality), _nodes));
         })
             .WithParam("projectPath", "string", description: "Path to the project directory. Omit for conversation-only sessions, which receive an isolated workspace.", location: ParamLocation.Body)
             .WithParam("repositoryId", "string", description: "Stable RedLeaf Repository entity UUID. When supplied, projectPath must be the Repository's active local_path (exact match) or the root of a git worktree of it (proved with git, usually <local_path>.worktrees/<branch>). Rejected with 422 when the Repository's branch_work is main-only, the worktree folder is missing, or the path is unrelated; the message names the failed rule.", location: ParamLocation.Body)
@@ -2519,7 +2521,7 @@ public static partial class UnifiedSessionEndpoints
             if (settleMirror is not null)
                 await settleMirror(session, ctx.RequestAborted);
 
-            return Results.Json(WithNode(SessionAccessService.Overlay(session, provider), _nodes));
+            return Results.Json(WithNode(ClaudeCostFloor.Apply(SessionAccessService.Overlay(session, provider), _quality), _nodes));
         });
 
         endpoints.MapPost("/ai-session/sessions/{id}/finalize-scratch",

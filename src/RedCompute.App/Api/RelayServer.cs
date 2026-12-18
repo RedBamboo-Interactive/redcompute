@@ -797,6 +797,8 @@ public class RelayServer
                     _titles?.Apply(session);
                     SessionEventProjection.ApplyNode(session, _nodes);
                     SessionEventProjection.ApplyWorkState(session, bindingCommands.Find(session.Id).Provider ?? sessionProvider, _log);
+                    // As every session read reports it: a Claude session never below its token estimate.
+                    ClaudeCostFloor.Apply(session, _qualityModes);
                     // How the last turn ended, interrupt included, so clients stop calling an
                     // interrupted turn completed. The queue's own handler has already closed it.
                     session.LastTurn = inputQueue.LastTurn(session.Id);

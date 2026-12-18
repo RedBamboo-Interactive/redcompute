@@ -1048,13 +1048,12 @@ public sealed partial class RedLeafSessionReader : ISessionRollbackTranscript
                 && reportedCost <= 0
                 && hasUsage);
         double? estimatedCost;
-        if (activeProvider.Equals("claude-code", StringComparison.OrdinalIgnoreCase))
+        if (activeProvider.Equals(ClaudeCostFloor.ProviderId, StringComparison.OrdinalIgnoreCase))
         {
-            // Claude sessions recorded before costs accumulated across CLI processes kept only the
-            // last process's total_cost_usd, often a small part of the session. Their token counters
-            // did accumulate, so their estimate is a floor for the reported cost.
-            var claudeEstimate = ClaudeTokenEstimate(model, inputTokens, cachedInputTokens, outputTokens);
-            estimatedCost = !reportedCost.HasValue || claudeEstimate > reportedCost ? claudeEstimate : null;
+            // The shared Claude rule, the same as on the live paths: never below the token estimate.
+            var (cost, estimated) = ClaudeCostFloor.Floor(_qualityModes, activeProvider, reportedCost,
+                model, inputTokens, cachedInputTokens, outputTokens);
+            estimatedCost = estimated ? cost : null;
         }
         else
         {
@@ -1116,24 +1115,6 @@ public sealed partial class RedLeafSessionReader : ISessionRollbackTranscript
         using var response = await _http.GetAsync(url, ct);
         response.EnsureSuccessStatusCode();
         return JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
-    }
-
-    /// <summary>
-    /// The API-equivalent cost of a Claude session's cumulative tokens. Claude's input_tokens leaves
-    /// out cache reads (cache_read_input_tokens), while the estimate counts cached input as part of
-    /// input, so the reads are added back before pricing them at the cached rate.
-    /// </summary>
-    /// <remarks>
-    /// A lower bound: cache writes (cache_creation_input_tokens, which the Claude provider records
-    /// apart and Anthropic bills above the input rate) are not in it, because the model pricing has
-    /// no rate for them.
-    /// </remarks>
-    private double? ClaudeTokenEstimate(string? model, int? inputTokens, int? cacheReadTokens, int? outputTokens)
-    {
-        if (!inputTokens.HasValue) return null;
-        var reads = Math.Max(0, cacheReadTokens ?? 0);
-        var input = (int)Math.Min(int.MaxValue, (long)Math.Max(0, inputTokens.Value) + reads);
-        return _qualityModes.EstimateCostUsd(model, input, reads, outputTokens);
     }
 
     private static TurnOrigin? MapTurnOrigin(JsonElement data) =>
