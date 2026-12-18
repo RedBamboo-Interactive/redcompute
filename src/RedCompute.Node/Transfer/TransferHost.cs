@@ -487,7 +487,23 @@ public sealed class TransferHost : IAsyncDisposable
             }
         }
         if (stopReceiver) ScheduleStop(code, run);
+        lock (_gate) _resets++;
         return reset;
+    }
+
+    private int _resets;
+
+    /// <summary>
+    /// How many <see cref="ResetAll"/> calls have finished (their stop, if any, already scheduled). The stop runs in the
+    /// background after the link's session starts, so a caller that must observe it waits for this to grow, then for
+    /// <see cref="Settled"/>.
+    /// </summary>
+    public int Resets
+    {
+        get
+        {
+            lock (_gate) return _resets;
+        }
     }
 
     /// <summary>

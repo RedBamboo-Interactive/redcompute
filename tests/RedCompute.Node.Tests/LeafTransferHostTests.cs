@@ -787,7 +787,10 @@ public sealed class LeafTransferHostTests : AssetStoreRig
     private async Task Disarm()
     {
         _armed = false;
+        var resets = Agent.Transfer.Resets;
         await RenegotiateAsync();
+        // The node resets (and schedules the stop) when its new session starts, which can follow the link reading Online.
+        await Wait.UntilAsync(() => Agent.Transfer.Resets > resets, "the node to see the disarm");
         await Wait.UntilAsync(() => Agent.Transfer.Settled.IsCompleted, "the stop to settle");
     }
 

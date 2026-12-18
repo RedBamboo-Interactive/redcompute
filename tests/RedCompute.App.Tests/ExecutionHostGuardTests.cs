@@ -85,11 +85,14 @@ public sealed class ExecutionHostGuardTests
         ("node-side: leaf-node kills the tree of a runtime it started and re-adopted with no containment tree (Linux), after checking its PID and creation time through the host (the host's KillIdentity reads creation times on Windows only)", [
             "RedCompute.Node.Runtimes.RuntimeManager",
         ]),
-        ("node-side: a Leaf transfer (leaf.transfer.v1) reads the owner's permission and server-domain files in Leaf Node's data folder, prepares the receiver RedLeaf in the node's own per-user receiver folder (downloads the official installer to a private folder, runs it, reads the release selection, unit and server entry it wrote, the receiver's setup-code file and the free space there) on the machine it runs as", [
+        ("node-side: a Leaf transfer (leaf.transfer.v1) reads the owner's permission and server-domain files in Leaf Node's data folder, prepares the receiver RedLeaf in the node's own per-user receiver folder (downloads the official installer to a private folder, runs it, reads the release selection, unit and server entry it wrote, the receiver's setup-code file and the free space there) on the machine it runs as; it also checks what the installer needs (the FUSE device, tools on PATH), removes what a failed attempt created in that receiver folder, and reads the receiver's own files to tell whether it was promoted", [
+            "RedCompute.Node.Transfer.FailedAttemptCleanup",
             "RedCompute.Node.Transfer.LeafTransferPermission",
             "RedCompute.Node.Transfer.LinuxReceiverInstallerRunner",
             "RedCompute.Node.Transfer.NodePublicOrigin",
             "RedCompute.Node.Transfer.ReceiverLayout",
+            "RedCompute.Node.Transfer.ReceiverPrerequisites",
+            "RedCompute.Node.Transfer.ReceiverPromotion",
             "RedCompute.Node.Transfer.TransferHost",
         ]),
         ("server and node: the leaf-node control channel client (transfer ownership, slice 1b). RedCompute and the CLI reach this OS user's own leaf-node agent over its same-user pipe or socket; it resolves the user's runtime folder and checks the socket file exists, as the agent's own paths do", [
