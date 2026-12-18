@@ -39,9 +39,12 @@ internal sealed record DigestPace(
 
 // ---- inputs -------------------------------------------------------------------------------------
 
-/// <summary>A configured inference provider as the digest sees it.</summary>
+/// <summary>
+/// A configured inference provider as the digest sees it. <see cref="Plan"/> is the plan its tokens
+/// are priced on (today <see cref="ModelDigestCatalog.AssumedPlanFor"/>), null for none.
+/// </summary>
 internal sealed record DigestProvider(
-    string Slug, bool Local, string? SubscriptionPlan, IReadOnlyDictionary<string, string> ModelNames);
+    string Slug, bool Local, PlanDefinition? Plan, IReadOnlyDictionary<string, string> ModelNames);
 
 /// <summary>The upstream results of one digest; each degrades on its own.</summary>
 internal sealed record DigestUpstreams(
@@ -151,17 +154,15 @@ internal static class ModelDigestBuilder
     internal static DigestPlan? Plan(DigestProvider provider, MappedModel? mapped, DigestPrice? price,
         DigestUpstreams upstreams, ProviderUsageSnapshot? usage, DateTimeOffset now)
     {
-        if (ModelDigestCatalog.FindPlan(provider.SubscriptionPlan) is not { } definition) return null;
+        if (provider.Plan is not { } definition) return null;
 
-        double monthly, weekly;
+        double weekly;
         DigestMeasured? measured;
         switch (definition.Measure)
         {
             case PlanMeasure.WokeyUsageLimits:
-                if (definition.MonthlyUsd is not { } fee
-                    || upstreams.Wokey.Value?.TryGetValue(definition.Slug, out var measure) != true)
+                if (upstreams.Wokey.Value?.TryGetValue(definition.Slug, out var measure) != true)
                     return null;
-                monthly = fee;
                 weekly = measure!.WeeklyApiValueUsd;
                 measured = new DigestMeasured(measure.PeriodStart, measure.PeriodEnd, measure.Accounts);
                 break;
@@ -171,8 +172,7 @@ internal static class ModelDigestBuilder
                 if (mapped?.GoogleQuota is not { } quota
                     || upstreams.Antigravity.Value?.TryGetValue(definition.Slug, out var google) != true)
                     return null;
-                monthly = google!.MonthlyUsd;
-                weekly = quota == GoogleQuotaClass.Carbon ? google.WeeklyCarbonUsd : google.WeeklyNeonHydrogenUsd;
+                weekly = quota == GoogleQuotaClass.Carbon ? google!.WeeklyCarbonUsd : google!.WeeklyNeonHydrogenUsd;
                 measured = null;
                 break;
 
@@ -180,6 +180,7 @@ internal static class ModelDigestBuilder
                 return null;
         }
 
+        var monthly = definition.MonthlyUsd;
         var ratio = Ratio(monthly, weekly);
         var effective = price is null ? null : Scale(price, ratio);
         return new DigestPlan(definition.Slug, definition.Label, monthly, Math.Round(weekly, 2), Math.Round(ratio, 6),

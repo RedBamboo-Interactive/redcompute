@@ -83,7 +83,7 @@ internal sealed class ModelDigestService
 
         // Pace is only shown beside a plan, so usage is read only for providers that name one.
         var usageReads = providers
-            .Where(provider => !provider.Local && ModelDigestCatalog.FindPlan(provider.SubscriptionPlan) is not null
+            .Where(provider => !provider.Local && provider.Plan is not null
                 && usageSources.ContainsKey(provider.Slug))
             .Select(provider => (provider.Slug, Task: Usage(provider.Slug, usageSources[provider.Slug]).GetAsync(ct)))
             .ToArray();

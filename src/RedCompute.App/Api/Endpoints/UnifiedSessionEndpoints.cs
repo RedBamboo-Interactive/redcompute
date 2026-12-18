@@ -2854,7 +2854,7 @@ public static partial class UnifiedSessionEndpoints
             return Results.Json(providers);
         });
 
-        MapModelDigest(endpoints, registry, config, log, () => _providerConfig, () => _quality);
+        MapModelDigest(endpoints, registry, log, () => _providerConfig, () => _quality);
 
         endpoints.MapPost("/ai-session/execute",
             "Run an agent task (default 30min timeout, max 2h). Without an explicit tools grant, Claude runs at the resolved access level " +

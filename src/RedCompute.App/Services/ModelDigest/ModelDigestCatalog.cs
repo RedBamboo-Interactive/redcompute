@@ -9,16 +9,15 @@ internal sealed record MappedModel(string BenchLmSlug, string Label, GoogleQuota
 internal enum PlanMeasure { WokeyUsageLimits, WokeyAntigravity }
 
 /// <summary>
-/// A subscription plan the owner can set on a provider (<c>settings.extra.subscriptionPlan</c>).
-/// <see cref="MonthlyUsd"/> is the plan's published fee (as Wokey lists it) for plans whose
-/// measurement feed carries no price; the Google plans take theirs from the parsed Wokey table.
+/// A subscription plan the digest prices a provider's tokens on: its Wokey slug, the name the UI
+/// shows ("On Claude Ultra") and its monthly fee.
 /// </summary>
-internal sealed record PlanDefinition(string Slug, string Label, double? MonthlyUsd, PlanMeasure Measure);
+internal sealed record PlanDefinition(string Slug, string Label, double MonthlyUsd, PlanMeasure Measure);
 
 /// <summary>
 /// The explicit model and plan vocabulary of the model digest. Nothing here is matched fuzzily:
-/// a model id outside <see cref="Models"/> has no benchmark, a plan slug outside
-/// <see cref="Plans"/> is no plan.
+/// a model id outside <see cref="Models"/> has no benchmark, a provider type outside
+/// <see cref="AssumedPlanByProviderType"/> has no plan.
 /// </summary>
 internal static class ModelDigestCatalog
 {
@@ -44,29 +43,26 @@ internal static class ModelDigestCatalog
     internal const string GoogleAiPro = "google-ai-pro";
     internal const string GoogleAiUltra = "google-ai-ultra";
 
-    internal static readonly IReadOnlyDictionary<string, PlanDefinition> Plans =
-        new[]
+    /// <summary>
+    /// The plan each subscription provider is ASSUMED to be on, for every user, until a per-provider
+    /// setting replaces it: the $200 tier of each. Keyed by provider type (the plugin's
+    /// <c>ProviderType</c>, the Provider entity's <c>provider_type</c>), never by an installation's
+    /// slugs. Every other provider type (OpenCode profiles such as Venice, Muse Spark or Ollama, and
+    /// API-key providers) has no plan. Only this map decides the plan; the math reads the
+    /// <see cref="PlanDefinition"/> it returns.
+    /// </summary>
+    internal static readonly IReadOnlyDictionary<string, PlanDefinition> AssumedPlanByProviderType =
+        new Dictionary<string, PlanDefinition>(StringComparer.Ordinal)
         {
-            new PlanDefinition("claude-pro", "Claude Pro", 20, PlanMeasure.WokeyUsageLimits),
-            new PlanDefinition("claude-team-standard", "Claude Team Standard", 25, PlanMeasure.WokeyUsageLimits),
-            new PlanDefinition("claude-max-5x", "Claude Max", 100, PlanMeasure.WokeyUsageLimits),
-            new PlanDefinition("claude-team-premium", "Claude Team Premium", 125, PlanMeasure.WokeyUsageLimits),
-            new PlanDefinition("claude-max-20x", "Claude Ultra", 200, PlanMeasure.WokeyUsageLimits),
-            new PlanDefinition("chatgpt-plus-codex", "ChatGPT Plus", 20, PlanMeasure.WokeyUsageLimits),
-            new PlanDefinition("chatgpt-pro-100-codex", "ChatGPT Pro $100", 100, PlanMeasure.WokeyUsageLimits),
-            new PlanDefinition("chatgpt-pro-200-codex", "ChatGPT Pro $200", 200, PlanMeasure.WokeyUsageLimits),
-            new PlanDefinition(GoogleAiPro, "Google AI Pro", null, PlanMeasure.WokeyAntigravity),
-            new PlanDefinition(GoogleAiUltra, "Google AI Ultra", null, PlanMeasure.WokeyAntigravity),
-        }.ToDictionary(plan => plan.Slug, StringComparer.Ordinal);
+            ["ClaudeCode"] = new("claude-max-20x", "Claude Ultra", 200, PlanMeasure.WokeyUsageLimits),
+            ["Codex"] = new("chatgpt-pro-200-codex", "ChatGPT Pro", 200, PlanMeasure.WokeyUsageLimits),
+            ["Antigravity"] = new(GoogleAiUltra, "Google AI Ultra", 199.99, PlanMeasure.WokeyAntigravity),
+        };
 
-    /// <summary>The provider setting key (inside <c>settings.extra</c>) that names the plan.</summary>
-    internal const string SubscriptionPlanSetting = "subscriptionPlan";
+    /// <summary>The plan assumed for a provider of <paramref name="providerType"/>, or null when it has none.</summary>
+    internal static PlanDefinition? AssumedPlanFor(string? providerType)
+        => providerType is not null && AssumedPlanByProviderType.TryGetValue(providerType, out var plan) ? plan : null;
 
     internal static MappedModel? Find(string? modelId)
         => modelId is not null && Models.TryGetValue(modelId, out var mapped) ? mapped : null;
-
-    /// <summary>The plan a setting names, or null for empty ("API key / none") and unknown values.</summary>
-    internal static PlanDefinition? FindPlan(string? setting)
-        => string.IsNullOrWhiteSpace(setting) ? null
-            : Plans.TryGetValue(setting.Trim(), out var plan) ? plan : null;
 }

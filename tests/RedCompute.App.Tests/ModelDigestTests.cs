@@ -1,7 +1,6 @@
 using System.Net;
 using System.Net.Http;
 using System.Text;
-using System.Text.Json;
 using RedCompute.App.Api.Endpoints;
 using RedCompute.App.Services;
 using RedCompute.App.Services.ModelDigest;
@@ -198,20 +197,86 @@ public sealed class ModelDigestTests
     public void A_Google_plan_on_a_model_outside_the_quota_classes_has_no_measurement()
     {
         var digest = Build(Modes(("antigravity-api", "deep", "claude-opus-5-5")),
-            [Provider("antigravity-api", plan: "google-ai-pro")]);
+            [Provider("antigravity-api", plan: "google-ai-ultra")]);
 
         Assert.Null(Assert.Single(digest.Entries).Plan);
     }
 
     [Theory]
-    [InlineData(null)]
-    [InlineData("")]
-    [InlineData("  ")]
-    [InlineData("claude-ultra")]
-    [InlineData("chatgpt-pro-100-codex")]   // still "collecting" on Wokey: no measurement
-    public void No_plan_unknown_plan_or_unpublished_plan_gives_null(string? plan)
+    [InlineData("ClaudeCode", "claude-max-20x", "Claude Ultra", 200)]
+    [InlineData("Codex", "chatgpt-pro-200-codex", "ChatGPT Pro", 200)]
+    [InlineData("Antigravity", "google-ai-ultra", "Google AI Ultra", 199.99)]
+    public void Each_subscription_provider_type_is_assumed_on_its_200_dollar_tier(
+        string providerType, string slug, string label, double monthlyUsd)
     {
-        var digest = Build(Modes(("codex-default", "deep", "gpt-6.2-sol")), [Provider("codex-default", plan: plan)]);
+        var plan = ModelDigestCatalog.AssumedPlanFor(providerType);
+
+        Assert.NotNull(plan);
+        Assert.Equal((slug, label, monthlyUsd), (plan.Slug, plan.Label, plan.MonthlyUsd));
+    }
+
+    [Theory]
+    [InlineData("OpenCode")]
+    [InlineData("TtsElevenLabs")]
+    [InlineData("claudecode")]
+    [InlineData("anthropic-direct")]
+    [InlineData("")]
+    [InlineData(null)]
+    public void Every_other_provider_type_has_no_assumed_plan(string? providerType)
+        => Assert.Null(ModelDigestCatalog.AssumedPlanFor(providerType));
+
+    [Theory]
+    [InlineData("anthropic-direct", "ClaudeCode", "claude-max-20x")]
+    [InlineData("claude-at-work", "ClaudeCode", "claude-max-20x")]   // another installation's slug: keyed by type
+    [InlineData("codex-default", "Codex", "chatgpt-pro-200-codex")]
+    [InlineData("antigravity-api", "Antigravity", "google-ai-ultra")]
+    [InlineData("venice-deepseek", null, null)]                       // an OpenCode profile
+    [InlineData("muse-spark-b8f5a973", null, null)]
+    [InlineData("opencode-default", "OpenCode", null)]
+    public void A_provider_gets_the_plan_of_its_type_whatever_its_slug(string slug, string? providerType, string? plan)
+    {
+        var entity = new ProviderEntityConfig(slug, slug, slug, "test", null, null, null, null, "active", null)
+        {
+            ProviderType = providerType,
+        };
+
+        var provider = UnifiedSessionEndpoints.DigestProviderFor(entity, null, (_, _) => { });
+
+        Assert.Equal(plan, provider.Plan?.Slug);
+    }
+
+    [Fact]
+    public void Codex_is_priced_on_ChatGPT_Pro()
+    {
+        var digest = Build(Modes(("codex-default", "deep", "gpt-6.2-sol")),
+            [Provider("codex-default", plan: "chatgpt-pro-200-codex")]);
+
+        var plan = Assert.Single(digest.Entries).Plan!;
+        Assert.Equal(("chatgpt-pro-200-codex", "ChatGPT Pro", 200d), (plan.Slug, plan.Label, plan.MonthlyUsd));
+        Assert.Equal(919.37, plan.WeeklyApiValueUsd);
+        Assert.Equal(2 * 200 / (919.37196 * 52d / 12d), plan.Effective!.InputPerM, precision: 4);
+    }
+
+    [Fact]
+    public void A_provider_without_a_plan_has_none()
+    {
+        var digest = Build(Modes(("venice-deepseek", "deep", "venice-deepseek/deepseek-v4-1-flash-uncensored")),
+            [Provider("venice-deepseek")]);
+
+        Assert.Null(Assert.Single(digest.Entries).Plan);
+    }
+
+    [Fact]
+    public void An_assumed_plan_Wokey_does_not_publish_has_no_measurement()
+    {
+        var upstreams = Upstreams() with
+        {
+            Wokey = new FetchResult<IReadOnlyDictionary<string, WokeyPlanMeasure>>(WokeyFeed.ParseUsageLimits(
+                WokeyJson.Replace("\"slug\":\"chatgpt-pro-200-codex\",\"status\":\"published\"",
+                    "\"slug\":\"chatgpt-pro-200-codex\",\"status\":\"collecting\"", StringComparison.Ordinal)), null, Now),
+        };
+        var digest = Build(Modes(("codex-default", "deep", "gpt-6.2-sol")),
+            [Provider("codex-default", plan: "chatgpt-pro-200-codex")], upstreams);
 
         Assert.Null(Assert.Single(digest.Entries).Plan);
     }
@@ -430,25 +495,6 @@ public sealed class ModelDigestTests
         Assert.Equal(new WokeyPlanMeasure(1973.965650242656, 25, "2026-12-07", "2026-12-14"), plans["claude-max-20x"]);
     }
 
-    // ---- the provider setting ------------------------------------------------------------------
-
-    [Fact]
-    public void Subscription_plan_is_read_from_runtime_extra_then_the_entity_settings()
-    {
-        using var entity = JsonDocument.Parse("""{"extra":{"SubscriptionPlan":"claude-max-5x"}}""");
-        using var relayed = JsonDocument.Parse("\"claude-max-20x\"");
-
-        Assert.Equal("claude-max-20x", UnifiedSessionEndpoints.SubscriptionPlanSetting(
-            new Dictionary<string, object?> { ["subscriptionPlan"] = relayed.RootElement.Clone() }, entity.RootElement));
-        Assert.Equal("claude-max-5x", UnifiedSessionEndpoints.SubscriptionPlanSetting(
-            new Dictionary<string, object?> { ["MaxSessions"] = 99 }, entity.RootElement));
-        Assert.Equal("claude-max-5x", UnifiedSessionEndpoints.SubscriptionPlanSetting(null, entity.RootElement));
-        // Cleared at runtime: "API key / none" wins over the older entity snapshot.
-        Assert.Null(UnifiedSessionEndpoints.SubscriptionPlanSetting(
-            new Dictionary<string, object?> { ["subscriptionPlan"] = "" }, entity.RootElement));
-        Assert.Null(UnifiedSessionEndpoints.SubscriptionPlanSetting(null, null));
-    }
-
     // ---- shared in-memory fetch ----------------------------------------------------------------
 
     [Fact]
@@ -550,7 +596,9 @@ public sealed class ModelDigestTests
 
     private static DigestProvider Provider(string slug, bool local = false, string? plan = null,
         Dictionary<string, string>? names = null)
-        => new(slug, local, plan, names ?? new Dictionary<string, string>());
+        => new(slug, local,
+            plan is null ? null : ModelDigestCatalog.AssumedPlanByProviderType.Values.Single(definition => definition.Slug == plan),
+            names ?? new Dictionary<string, string>());
 
     private static ModelDigestResponse Build(IReadOnlyList<QualityMode> modes, IReadOnlyList<DigestProvider> providers,
         DigestUpstreams? upstreams = null, Dictionary<string, ProviderUsageSnapshot?>? usage = null)

@@ -4,7 +4,6 @@ using Microsoft.AspNetCore.Http;
 using RedBamboo.AppHost.Discovery;
 using RedCompute.App.Services;
 using RedCompute.App.Services.ModelDigest;
-using RedCompute.Core.Configuration;
 using RedCompute.Core.Sessions;
 using RedCompute.PluginSdk;
 
@@ -17,15 +16,15 @@ public static partial class UnifiedSessionEndpoints
     /// <summary>One digest service per process: its caches are memory only and shared by every caller.</summary>
     private static readonly Lazy<ModelDigestService> SharedModelDigest = new(() => new ModelDigestService());
 
-    internal static void MapModelDigest(EndpointRegistry endpoints, CapabilityRegistry registry, RedComputeConfig config,
+    internal static void MapModelDigest(EndpointRegistry endpoints, CapabilityRegistry registry,
         Action<string, Guid?> log, Func<ProviderConfigService?> providerConfig, Func<QualityModeService?> quality,
         ModelDigestService? digest = null)
     {
         endpoints.MapGet("/ai-session/model-digest",
             "Approximate rank and per-token value of every configured provider's quality tiers, one entry per provider and tier that has a quality mode: " +
             "the BenchLM.ai benchmark (rank, score, 90% interval, coding/agentic/reasoning; CC BY-NC 4.0, credit BenchLM.ai with a link) for explicitly mapped models only, " +
-            "the API list price per million tokens, and, when the provider's settings name a subscription plan (extra.subscriptionPlan), the plan's measured weekly API value from Wokey, " +
-            "the effective price on the plan for a full week used and, from the provider's weekly usage window, the price at the current pace. " +
+            "the API list price per million tokens, and, for the subscription providers, the plan assumed for every user (the $200 tier: Claude Ultra for Claude Code, ChatGPT Pro for Codex, Google AI Ultra for Antigravity; plan.label names it), " +
+            "its measured weekly API value from Wokey, the effective price on the plan for a full week used and, from the provider's weekly usage window, the price at the current pace. " +
             "Upstream data is fetched live and held in memory for at most an hour; a source that fails reports ok:false and the fields it feeds are null.",
             async (HttpContext ctx) =>
         {
@@ -33,9 +32,8 @@ public static partial class UnifiedSessionEndpoints
                 return Error(503, "not_configured", "Provider and quality mode services are not available");
 
             var entry = registry.Get("ai-session");
-            config.Capabilities.TryGetValue("ai-session", out var sessionCapability);
             var providers = FilterInferenceProviders(providerCatalog.GetAll(), qualityModes.GetAll())
-                .Select(provider => DigestProviderFor(providerCatalog, provider, entry, sessionCapability, log))
+                .Select(provider => DigestProviderFor(provider, entry, log))
                 .ToArray();
 
             // Account usage is answered only to a resolved user, as /ai-session/providers/{provider}/usage is.
@@ -61,8 +59,7 @@ public static partial class UnifiedSessionEndpoints
         });
     }
 
-    private static DigestProvider DigestProviderFor(ProviderConfigService providerCatalog, ProviderEntityConfig provider, CapabilityEntry? entry,
-        CapabilityConfig? sessionCapability, Action<string, Guid?> log)
+    internal static DigestProvider DigestProviderFor(ProviderEntityConfig provider, CapabilityEntry? entry, Action<string, Guid?> log)
     {
         var names = new Dictionary<string, string>(StringComparer.Ordinal);
         try
@@ -78,48 +75,8 @@ public static partial class UnifiedSessionEndpoints
             log($"[ModelDigest] Model names unavailable for provider '{provider.Slug}': {ex.Message}", null);
         }
 
-        // The live runtime settings first (RedLeaf's settings relay updates them at once), then the entity snapshot.
-        ProviderConfig? runtimeConfig = null;
-        if (sessionCapability is not null && providerCatalog.ResolveProviderName(sessionCapability, provider.Slug) is { } name)
-            sessionCapability.Providers.TryGetValue(name, out runtimeConfig);
-
         return new DigestProvider(provider.Slug, IsLocalEndpoint(provider.EndpointUrl),
-            SubscriptionPlanSetting(runtimeConfig?.Extra, provider.Settings), names);
-    }
-
-    /// <summary>
-    /// The provider's <c>subscriptionPlan</c> setting: <c>settings.extra.subscriptionPlan</c> on the
-    /// Provider entity, which RedCompute holds as the provider config's <c>Extra</c> (key compared
-    /// without case). The runtime value wins when present; an empty value means none.
-    /// </summary>
-    internal static string? SubscriptionPlanSetting(IReadOnlyDictionary<string, object?>? runtimeExtra, JsonElement? entitySettings)
-    {
-        const string key = ModelDigestCatalog.SubscriptionPlanSetting;
-        if (runtimeExtra is not null)
-        {
-            foreach (var (name, value) in runtimeExtra)
-            {
-                if (!string.Equals(name, key, StringComparison.OrdinalIgnoreCase)) continue;
-                // config.json and the settings relay hand Extra values over as JsonElement.
-                var text = value switch
-                {
-                    string s => s,
-                    JsonElement { ValueKind: JsonValueKind.String } element => element.GetString(),
-                    _ => null,
-                };
-                return string.IsNullOrWhiteSpace(text) ? null : text.Trim();
-            }
-        }
-
-        if (entitySettings is { ValueKind: JsonValueKind.Object } settings
-            && settings.TryGetProperty("extra", out var extra) && extra.ValueKind == JsonValueKind.Object)
-        {
-            foreach (var property in extra.EnumerateObject())
-                if (string.Equals(property.Name, key, StringComparison.OrdinalIgnoreCase))
-                    return property.Value.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(property.Value.GetString())
-                        ? property.Value.GetString()!.Trim() : null;
-        }
-        return null;
+            ModelDigestCatalog.AssumedPlanFor(provider.ProviderType), names);
     }
 
     /// <summary>A provider whose endpoint is this machine (Ollama on localhost) runs locally and costs nothing per token.</summary>

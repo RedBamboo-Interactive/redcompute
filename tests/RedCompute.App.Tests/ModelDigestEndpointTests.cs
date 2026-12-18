@@ -31,15 +31,14 @@ public sealed class ModelDigestEndpointTests(ITestOutputHelper output)
         await using var app = WebApplication.CreateSlimBuilder().Build();
         var endpoints = new EndpointRegistry(app);
 
-        UnifiedSessionEndpoints.MapModelDigest(endpoints, new CapabilityRegistry(), new RedComputeConfig(), (_, _) => { },
-            () => null, () => null);
+        UnifiedSessionEndpoints.MapModelDigest(endpoints, new CapabilityRegistry(), (_, _) => { }, () => null, () => null);
 
         var route = Assert.Single(endpoints.GetEndpoints(), endpoint => endpoint.Path == "/ai-session/model-digest");
         Assert.Equal("GET", route.Method);
         Assert.Contains("BenchLM.ai", route.Description);
         Assert.Contains("CC BY-NC 4.0", route.Description);
         Assert.Contains("Wokey", route.Description);
-        Assert.Contains("extra.subscriptionPlan", route.Description);
+        Assert.Contains("Claude Ultra", route.Description);
     }
 
     [Fact]
@@ -93,35 +92,16 @@ public sealed class ModelDigestEndpointTests(ITestOutputHelper output)
 
         // The Google plan on Carbon prices the all-Carbon quota.
         Assert.Equal(730, Entry(digest, "antigravity-api", "research")["plan"]!["weeklyApiValueUsd"]!.GetValue<double>());
-        Assert.Null(Entry(digest, "codex-default", "deep")["plan"]);   // no plan set
-    }
+        Assert.Equal("Google AI Ultra", Entry(digest, "antigravity-api", "research")["plan"]!["label"]!.GetValue<string>());
 
-    [Fact]
-    public async Task A_plan_saved_through_the_provider_settings_form_reaches_the_digest()
-    {
-        // Leaf's provider form saves a field as PUT /compute/settings/capability/ai-session/provider/{name}
-        // with {"extra":{...}}: RedCompute's provider config holds it (as a JsonElement), the entity does not.
-        var config = new RedComputeConfig { RedLeafUrl = "http://redleaf.invalid" };
-        using var relayed = JsonDocument.Parse("{\"subscriptionPlan\":\"chatgpt-pro-200-codex\"}");
-        config.Capabilities["ai-session"] = new CapabilityConfig
-        {
-            Providers =
-            {
-                ["codex"] = new ProviderConfig
-                {
-                    Type = "Codex",
-                    Extra = new Dictionary<string, object?> { ["subscriptionPlan"] = relayed.RootElement.GetProperty("subscriptionPlan").Clone() },
-                },
-            },
-        };
-        await using var host = await DigestHost.StartAsync(new ModelDigestService(new CannedUpstreams()), config: config);
-
-        var digest = await host.GetDigestAsync();
-
-        var plan = Entry(digest, "codex-default", "deep")["plan"]!;
-        Assert.Equal("chatgpt-pro-200-codex", plan["slug"]!.GetValue<string>());
-        Assert.Equal("ChatGPT Pro $200", plan["label"]!.GetValue<string>());
-        Assert.Equal(919.37, plan["weeklyApiValueUsd"]!.GetValue<double>());
+        // Every subscription provider is assumed on its $200 tier; plan.label names the assumption.
+        var codex = Entry(digest, "codex-default", "deep")["plan"]!;
+        Assert.Equal("ChatGPT Pro", codex["label"]!.GetValue<string>());
+        Assert.Equal(200, codex["monthlyUsd"]!.GetValue<double>());
+        Assert.Null(codex["pace"]);   // no usage source registered for Codex here
+        foreach (var other in new[] { "venice-deepseek", "ollama-local", "muse-spark" })
+            Assert.Null(Entry(digest, other, "deep")["plan"]);
+        Assert.Null(Entry(digest, "opencode-default", "standard")["plan"]);
     }
 
     [Fact]
@@ -161,7 +141,9 @@ public sealed class ModelDigestEndpointTests(ITestOutputHelper output)
         Assert.NotNull(opus["price"]);
         Assert.NotNull(opus["plan"]!["effective"]);
         Assert.NotNull(Entry(digest, "antigravity-api", "deep")["plan"]);
+        Assert.Equal("ChatGPT Pro", Entry(digest, "codex-default", "deep")["plan"]!["label"]!.GetValue<string>());
         Assert.Null(Entry(digest, "venice-deepseek", "deep")["benchmark"]);
+        Assert.Null(Entry(digest, "venice-deepseek", "deep")["plan"]);
     }
 
     private static JsonNode Entry(JsonNode digest, string provider, string tier)
@@ -184,9 +166,9 @@ public sealed class ModelDigestEndpointTests(ITestOutputHelper output)
         }
 
         public static async Task<DigestHost> StartAsync(ModelDigestService digest, IProviderUsageSource? usage = null,
-            bool signedIn = true, bool configured = true, RedComputeConfig? config = null)
+            bool signedIn = true, bool configured = true)
         {
-            config ??= new RedComputeConfig { RedLeafUrl = "http://redleaf.invalid" };
+            var config = new RedComputeConfig { RedLeafUrl = "http://redleaf.invalid" };
             var log = new Action<string, Guid?>((_, _) => { });
             var catalog = new HttpClient(new FakeRedLeaf());
             var providers = new ProviderConfigService(config, log, catalog);
@@ -210,7 +192,7 @@ public sealed class ModelDigestEndpointTests(ITestOutputHelper output)
                     context.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "owner")], "signed"));
                     return next(context);
                 });
-            UnifiedSessionEndpoints.MapModelDigest(new EndpointRegistry(app), registry, config, log,
+            UnifiedSessionEndpoints.MapModelDigest(new EndpointRegistry(app), registry, log,
                 () => configured ? providers : null, () => configured ? quality : null, digest);
             await app.StartAsync();
 
@@ -235,7 +217,7 @@ public sealed class ModelDigestEndpointTests(ITestOutputHelper output)
         }
     }
 
-    /// <summary>The provider and quality-mode entities of the reference installation (18 Dec 2026), with plans set.</summary>
+    /// <summary>The provider and quality-mode entities of the reference installation (18 Dec 2026).</summary>
     private sealed class FakeRedLeaf : HttpMessageHandler
     {
         private static readonly (string Provider, string Tier, string Slug, string Model)[] Modes =
@@ -260,9 +242,9 @@ public sealed class ModelDigestEndpointTests(ITestOutputHelper output)
 
         private const string Providers = """
             {"items":[
-              {"id":"p-claude","slug":"anthropic-direct","name":"Claude Code","data":{"backend":"claude-code","provider_type":"ClaudeCode","status":"active","capabilities":["ai-inference"],"endpoint_url":"https://api.anthropic.com","settings":{"extra":{"MaxSessions":99,"subscriptionPlan":"claude-max-20x"}}}},
+              {"id":"p-claude","slug":"anthropic-direct","name":"Claude Code","data":{"backend":"claude-code","provider_type":"ClaudeCode","status":"active","capabilities":["ai-inference"],"endpoint_url":"https://api.anthropic.com","settings":{"extra":{"MaxSessions":99}}}},
               {"id":"p-codex","slug":"codex-default","name":"Codex","data":{"backend":"codex","provider_type":"Codex","status":"active","capabilities":["ai-inference"],"endpoint_url":""}},
-              {"id":"p-antigravity","slug":"antigravity-api","name":"Antigravity","data":{"backend":"antigravity","provider_type":"Antigravity","runtime_binding":"dedicated","status":"active","capabilities":["ai-inference"],"endpoint_url":"https://generativelanguage.googleapis.com","settings":{"extra":{"subscriptionPlan":"google-ai-ultra"}}}},
+              {"id":"p-antigravity","slug":"antigravity-api","name":"Antigravity","data":{"backend":"antigravity","provider_type":"Antigravity","runtime_binding":"dedicated","status":"active","capabilities":["ai-inference"],"endpoint_url":"https://generativelanguage.googleapis.com"}},
               {"id":"p-venice","slug":"venice-deepseek","name":"Venice","data":{"backend":"opencode","runtime_binding":"shared","status":"active","capabilities":["ai-inference"],"endpoint_url":"https://api.venice.ai/api/v1","settings":{"opencode":{"id":"venice-deepseek","models":{"deepseek-v4-1-flash-uncensored":{"name":"DeepSeek V4.1 Flash Uncensored"}}}}}},
               {"id":"p-ollama","slug":"ollama-local","name":"Ollama","data":{"backend":"opencode","status":"active","endpoint_url":"http://localhost:11434/v1"}},
               {"id":"p-muse","slug":"muse-spark","name":"Muse Spark","data":{"backend":"opencode","runtime_binding":"shared","status":"active","endpoint_url":"https://api.ai.meta.com/v1","settings":{"opencode":{"id":"meta","models":{"muse-spark-deep":{"name":"Muse Spark Deep"}}}}}},
