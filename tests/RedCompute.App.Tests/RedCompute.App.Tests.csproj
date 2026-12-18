@@ -57,6 +57,9 @@
     <None Include="Fixtures\**\*.jsonl">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Include="Fixtures\model-digest\*.html">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
   </ItemGroup>
   <ItemGroup>
     <None Include="..\Fixtures\vision\*" LinkBase="Fixtures\vision">
