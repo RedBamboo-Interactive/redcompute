@@ -170,6 +170,59 @@ public sealed class RedLeafSessionReaderTests
         }
     }
 
+    // adba940c (Opus 5.5, 18 Dec 2026): the record kept only the last CLI process's total, $1.90,
+    // while its tokens cost about $21. Claude's input_tokens leave out cache reads, so the reads
+    // count as input too: (430 x 4 + 45,966,712 x 0.4 + 141,998 x 20) / 1M.
+    [Theory]
+    [InlineData("claude-code", 1.90, 21.2283648, true)]
+    [InlineData("claude-code", 25.0, 25.0, false)]
+    [InlineData("claude-code", null, 21.2283648, true)]
+    [InlineData("codex", 1.90, 1.90, false)]
+    public async Task GetSessionAsync_ClaudeCostIsAtLeastItsTokenEstimateAndCodexChargesStand(
+        string provider, double? reported, double expected, bool estimated)
+    {
+        var cachePath = Path.Combine(Path.GetTempPath(), $"redcompute-cost-test-{Guid.NewGuid():N}.json");
+        try
+        {
+            var config = new RedComputeConfig { RedLeafUrl = "http://redleaf" };
+            var log = new Action<string, Guid?>((_, _) => { });
+            var quality = new QualityModeService(
+                config,
+                log,
+                new ProviderConfigService(config, log),
+                new HttpClient(new PricingCatalogHandler()),
+                cachePath,
+                TimeSpan.FromMilliseconds(1),
+                TimeSpan.FromMilliseconds(2));
+            Assert.True(await quality.InitialSyncAsync());
+
+            var data = JsonSerializer.Serialize(new
+            {
+                session_id = "session-1",
+                provider,
+                model = "claude-opus-5-5",
+                status = "Idle",
+                started_at = "2026-12-18T09:00:00Z",
+                cost_usd = reported,
+                input_tokens = 430,
+                cache_read_input_tokens = 45_966_712,
+                cache_creation_input_tokens = 1_200_000,
+                output_tokens = 141_998,
+            });
+            var http = new HttpClient(new SessionHandler(data)) { BaseAddress = new Uri("http://redleaf/") };
+            var (info, _) = await new RedLeafSessionReader(http, quality).GetSessionAsync("session-1");
+
+            Assert.NotNull(info);
+            Assert.Equal(expected, info.CostUsd!.Value, precision: 6);
+            Assert.Equal(estimated, info.CostEstimated);
+        }
+        finally
+        {
+            if (File.Exists(cachePath)) File.Delete(cachePath);
+            if (File.Exists(cachePath + ".tmp")) File.Delete(cachePath + ".tmp");
+        }
+    }
+
     [Fact]
     public async Task GeneratedImageHistoryAndPayloadPreserveKindBytesAndContentType()
     {
@@ -372,7 +425,8 @@ public sealed class RedLeafSessionReaderTests
                 var q when q.Contains("type=quality-mode", StringComparison.Ordinal) =>
                     "{\"items\":[{\"id\":\"mode-deep-codex\",\"slug\":\"deep-codex\",\"data\":{\"quality_tier\":\"tier-deep\",\"provider\":\"codex-default\",\"model\":\"gpt-5.6-sol\",\"effort\":\"high\",\"is_default\":true}}]}",
                 var q when q.Contains("type=inference-model", StringComparison.Ordinal) =>
-                    "{\"items\":[{\"id\":\"sol\",\"slug\":\"gpt-5.6-sol\",\"data\":{\"model_id\":\"gpt-5.6-sol\",\"cost_input\":5.0,\"cost_output\":30.0}}]}",
+                    "{\"items\":[{\"id\":\"sol\",\"slug\":\"gpt-5.6-sol\",\"data\":{\"model_id\":\"gpt-5.6-sol\",\"cost_input\":5.0,\"cost_output\":30.0}},"
+                    + "{\"id\":\"opus\",\"slug\":\"claude-opus-5-5\",\"data\":{\"model_id\":\"claude-opus-5-5\",\"cost_input\":4.0,\"cost_cached_input\":0.4,\"cost_output\":20.0}}]}",
                 var q when q.Contains("type=suite-config", StringComparison.Ordinal) =>
                     "{\"items\":[{\"id\":\"suite\",\"slug\":\"suite-config\",\"data\":{\"default_quality_tier\":\"tier-deep\"}}]}",
                 _ => "{\"items\":[]}",

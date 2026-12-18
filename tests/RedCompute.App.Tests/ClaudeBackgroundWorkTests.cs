@@ -275,6 +275,8 @@ public sealed class ClaudeBackgroundWorkTests : IDisposable
         }
         Assert.True(killed);
         Assert.Equal(2, h.Info.BackgroundTasks.Count);
+        // Process A's last result reported a running total of 0.00406007.
+        Assert.Equal(0.004060070000000001, h.Info.CostUsd!.Value, precision: 12);
         Assert.DoesNotContain(h.Info.BackgroundTasks, t => t.TaskId == foregroundNested);
 
         h.KillProcess();
@@ -317,6 +319,9 @@ public sealed class ClaudeBackgroundWorkTests : IDisposable
         Assert.Equal(ClaudeSessionStatus.Idle, statuses[^1]);
         Assert.DoesNotContain(ClaudeSessionStatus.Idle, statuses.Take(statuses.Count - 1));
         Assert.DoesNotContain(resumedLive, e => e.TurnOrigin is not null);
+        // Process B counted from zero again (0, 0, then 0.00067085): the session's cost is A's plus B's.
+        Assert.Equal(0.004060070000000001 + 0.0006708500000000001, h.Info.CostUsd!.Value, precision: 12);
+        Assert.Equal(h.Info.CostUsd, h.Store.FindSession(h.Id)!.CostUsd);
     }
 
     // Run6 (Claude Code 2.1.309, recorded 2026-10-24): a Bash with a 15 s timeout runs 40 s. The CLI

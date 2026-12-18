@@ -4517,8 +4517,7 @@ public partial class ClaudeSessionService
                 session.Info.Status = SessionStatus.Active;
                 session.Info.ProviderRetry = null;
                 session.Info.StopReason = null;
-                if (root.TryGetProperty("total_cost_usd", out var boundaryCost))
-                    session.Info.CostUsd = boundaryCost.GetDouble();
+                AccumulateCost(root, session);
                 ParseTokenUsage(root, session);
                 SyncTitleFromClaudeSession(session);
                 PersistSessionRecord(session.Info);
@@ -4532,8 +4531,7 @@ public partial class ClaudeSessionService
                 // yet (a resumed CLI does this for every task the previous process lost). That
                 // message's turn is still to come: Idle now would invite another send into it.
                 session.CurrentAssistantUid = null;
-                if (root.TryGetProperty("total_cost_usd", out var wakeCost))
-                    session.Info.CostUsd = wakeCost.GetDouble();
+                AccumulateCost(root, session);
                 ParseTokenUsage(root, session);
                 PersistSessionRecord(session.Info);
                 SessionUpdated?.Invoke(session.Info);
@@ -4543,8 +4541,7 @@ public partial class ClaudeSessionService
             session.Info.StopReason = "completed";
             MarkTurnEnded(session, Core.Sessions.SessionTurnOutcomes.Completed);
 
-            if (root.TryGetProperty("total_cost_usd", out var cost))
-                session.Info.CostUsd = cost.GetDouble();
+            AccumulateCost(root, session);
             ParseTokenUsage(root, session);
 
             SyncTitleFromClaudeSession(session);
@@ -4587,8 +4584,7 @@ public partial class ClaudeSessionService
                 session.Info.Status = SessionStatus.Active;
                 session.Info.ProviderRetry = null;
                 session.Info.StopReason = null;
-                if (root.TryGetProperty("total_cost_usd", out var boundaryCost))
-                    session.Info.CostUsd = boundaryCost.GetDouble();
+                AccumulateCost(root, session);
                 ParseTokenUsage(root, session);
                 PersistSessionRecord(session.Info);
                 SessionUpdated?.Invoke(session.Info);
@@ -4604,8 +4600,7 @@ public partial class ClaudeSessionService
                 session.Info.Status = SessionStatus.Idle;
                 MarkTurnEnded(session, Core.Sessions.SessionTurnOutcomes.Interrupted);
 
-                if (root.TryGetProperty("total_cost_usd", out var intCost))
-                    session.Info.CostUsd = intCost.GetDouble();
+                AccumulateCost(root, session);
                 ParseTokenUsage(root, session);
 
                 PersistSessionRecord(session.Info);
@@ -4619,8 +4614,7 @@ public partial class ClaudeSessionService
 
             session.Info.Status = SessionStatus.Idle;
             MarkTurnEnded(session, Core.Sessions.SessionTurnOutcomes.Failed, error);
-            if (root.TryGetProperty("total_cost_usd", out var errCost))
-                session.Info.CostUsd = errCost.GetDouble();
+            AccumulateCost(root, session);
             ParseTokenUsage(root, session);
             PersistSessionRecord(session.Info);
             SessionUpdated?.Invoke(session.Info);
@@ -4807,6 +4801,20 @@ public partial class ClaudeSessionService
             Session = new((previous?.InputTokens ?? 0) + measured.InputTokens,
                 (previous?.CachedInputTokens ?? 0) + measured.CachedInputTokens),
         };
+    }
+
+    /// <summary>
+    /// Adds what this result's <c>total_cost_usd</c> grew by to the session's cost. The CLI reports
+    /// the running total of its own process (it grows result by result and starts again at zero in
+    /// every new process: resume, park and wake, RedCompute restart, model change, recovery), so the
+    /// session's cost is the persisted cost plus the growth seen in the current process.
+    /// </summary>
+    private static void AccumulateCost(JsonElement root, ManagedSession session)
+    {
+        if (!root.TryGetProperty("total_cost_usd", out var cost) || !cost.TryGetDouble(out var processTotal))
+            return;
+        (session.Info.CostUsd, session.ProcessCostUsd) =
+            ClaudeSessionCost.Accumulate(session.Info.CostUsd, session.ProcessCostUsd, processTotal);
     }
 
     private void ParseTokenUsage(JsonElement root, ManagedSession session)
@@ -5260,6 +5268,9 @@ public partial class ClaudeSessionService
         public string? CurrentAssistantUid { get; set; }
         public string? InputMessageUid { get; set; }
         public PromptCacheCounts? LatestPromptCacheRequest { get; set; }
+        // The last total_cost_usd this CLI process reported. One ManagedSession is one process, so a
+        // new process starts at zero, as the CLI's own total does. Read thread only.
+        public double ProcessCostUsd { get; set; }
         // Streamed text/thinking blocks awaiting phase or block-stop settlement.
         public ClaudeTextBlockTracker TextBlocks { get; } = new();
         // Background tasks (subagents, background shells) of this CLI process.
