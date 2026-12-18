@@ -4811,7 +4811,8 @@ public partial class ClaudeSessionService
     /// </summary>
     private static void AccumulateCost(JsonElement root, ManagedSession session)
     {
-        if (!root.TryGetProperty("total_cost_usd", out var cost) || !cost.TryGetDouble(out var processTotal))
+        if (!root.TryGetProperty("total_cost_usd", out var cost) || cost.ValueKind != JsonValueKind.Number
+            || !cost.TryGetDouble(out var processTotal))
             return;
         (session.Info.CostUsd, session.ProcessCostUsd) =
             ClaudeSessionCost.Accumulate(session.Info.CostUsd, session.ProcessCostUsd, processTotal);
