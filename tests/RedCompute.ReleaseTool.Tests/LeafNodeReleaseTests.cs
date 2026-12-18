@@ -263,6 +263,59 @@ public sealed class LeafNodeReleaseTests
     }
 
     [Fact]
+    public void The_linux_installer_installs_the_receiver_prerequisites_only_for_a_transfer_and_never_fails_for_them()
+    {
+        var script = File.ReadAllText(Path.Combine(RepositoryRoot(), "release", "leaf-node", "leaf-node-install.sh")).ReplaceLineEndings("\n");
+        // Called once, after the node itself is installed, and only with --allow-leaf-transfer (with or without --domain).
+        Assert.Contains("if [ \"$transfer_option\" = --allow-leaf-transfer ]; then\n  install_receiver_prerequisites\nfi", script, StringComparison.Ordinal);
+        Assert.Single(Regex.Matches(script, @"(?m)^\s+install_receiver_prerequisites$"));
+        Assert.True(script.IndexOf("\n  install_receiver_prerequisites\n", StringComparison.Ordinal)
+                    > script.IndexOf("\"$work/leaf-node/leaf-node\" install \"$@\"", StringComparison.Ordinal));
+        // The list RedLeaf's installer and transfer.describe use, with the same package names.
+        foreach (var item in new[] { "add_pkg fuse3 fuse3 fuse3", "add_pkg tar tar tar", "add_pkg coreutils coreutils coreutils",
+                     "add_pkg python3 python3 python", "add_pkg libfontconfig1 fontconfig fontconfig", "ctypes.CDLL(\"libfontconfig.so.1\")" })
+            Assert.Contains(item, script, StringComparison.Ordinal);
+        // The Caddy step stays the only `sudo sh -s`; this one is `sudo sh -c`, and it never dies or exits.
+        Assert.Single(Regex.Matches(script, @"\bsudo sh -s\b"));
+        var open = script.IndexOf("install_receiver_prerequisites() {", StringComparison.Ordinal);
+        var body = script[open..script.IndexOf("\nif [ \"$action\" = uninstall ]", open, StringComparison.Ordinal)];
+        Assert.DoesNotContain("die ", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("exit ", body, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void The_prerequisite_step_names_what_is_missing_and_the_command_whether_sudo_works_or_not(bool sudoWorks)
+    {
+        var script = File.ReadAllText(Path.Combine(RepositoryRoot(), "release", "leaf-node", "leaf-node-install.sh")).ReplaceLineEndings("\n");
+        var start = script.IndexOf("add_pkg() {", StringComparison.Ordinal);
+        var end = script.IndexOf("\nif [ \"$action\" = uninstall ]", start, StringComparison.Ordinal);
+        // A PATH holding only a stub apt-get and a stub sudo: no other tool exists, and nothing is installed for real.
+        using var temp = new TemporaryDirectory();
+        var stubs = Directory.CreateDirectory(Path.Combine(temp.Path, "stubs")).FullName;
+        Stub(stubs, "apt-get", "exit 0");
+        Stub(stubs, "sudo", sudoWorks ? "echo \"sudo ran: $*\" >&2; exit 0" : "exit 1");
+        var harness = "say() { printf 'say: %s\\n' \"$*\" >&2; }\nPATH=\"" + stubs.Replace('\\', '/') + "\"\n"
+            + script[start..end] + "\ninstall_receiver_prerequisites\necho exit=$?\n";
+        var result = Run("sh", ["-c", harness], "");
+        if (result is null) return; // no POSIX shell on this machine
+        var (exit, output) = result.Value;
+        Assert.Equal(0, exit);
+        Assert.Contains("exit=0", output, StringComparison.Ordinal);
+        if (output.Contains("cannot install for you here", StringComparison.Ordinal))
+        {
+            // This shell does not run the stub package manager (a Windows POSIX layer): the no-package-manager branch answered, which lists all three.
+            Assert.Contains("sudo dnf install fuse3 tar coreutils python3 fontconfig", output, StringComparison.Ordinal);
+            Assert.Contains("sudo pacman -S fuse3 tar coreutils python fontconfig", output, StringComparison.Ordinal);
+            return;
+        }
+        Assert.Contains("needs: fuse3 tar coreutils python3 libfontconfig1", output, StringComparison.Ordinal);
+        Assert.Contains("will be refused until you run: sudo apt install fuse3 tar coreutils python3 libfontconfig1", output, StringComparison.Ordinal);
+        Assert.Equal(sudoWorks, output.Contains("sudo ran: sh -c apt-get update", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void The_linux_installers_domain_step_renders_redleafs_managed_caddyfile()
     {
         var script = File.ReadAllText(Path.Combine(RepositoryRoot(), "release", "leaf-node", "leaf-node-install.sh"));
@@ -301,6 +354,13 @@ public sealed class LeafNodeReleaseTests
         var ip = """[{"addr_info":[{"local":"93.184.216.34"},{"local":"2606:2800:220:1::10"}]}]""";
         var result = Run(python, ["-I", "-c", script[open..close], answers], ip)!.Value;
         Assert.Equal(expectedExit, result.Exit);
+    }
+
+    private static void Stub(string folder, string name, string body)
+    {
+        var file = Path.Combine(folder, name);
+        File.WriteAllText(file, "#!/bin/sh\n" + body + "\n");
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
 
     private static (int Exit, string Output)? Run(string file, string[] args, string stdin)

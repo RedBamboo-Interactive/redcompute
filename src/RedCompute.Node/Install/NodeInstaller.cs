@@ -473,7 +473,27 @@ public sealed class LinuxInstallPlatform(NodePaths paths, IExecutionHost host, N
         host.Files.ReplaceAtomically(host.Path(UnitFile), Unit(executable));
         Run("systemctl", "--user", "daemon-reload");
         Run("systemctl", "--user", "enable", "--now", UnitName);
-        if (keepRunningWhenLoggedOut) Run("loginctl", "enable-linger");
+        if (keepRunningWhenLoggedOut) EnableLinger();
+    }
+
+    /// <summary>
+    /// <c>loginctl enable-linger</c>; a server whose polkit refuses it unprivileged ("Interactive authentication required")
+    /// gets the same thing through <c>sudo</c> (prompting on the owner's terminal, as the installer's HTTPS step does). A
+    /// failure never undoes the installation, but it is said plainly with the command to run, because without lingering
+    /// the node stops at logout.
+    /// </summary>
+    private void EnableLinger()
+    {
+        var user = Environment.UserName;
+        var plain = TryRun("loginctl", ["enable-linger"], interactive: false);
+        if (plain is null) return;
+        log.Info($"loginctl enable-linger was refused ({plain}); trying it through sudo.");
+        var elevated = TryRun("sudo", ["loginctl", "enable-linger", user], interactive: true);
+        if (elevated is null) return;
+        var message = $"Could not keep Leaf Node running when you log out: systemd lingering is not enabled. Run `sudo loginctl enable-linger {user}` "
+                      + $"and then `leaf-node install --keep-running-when-logged-out` again. ({elevated})";
+        log.Warn(message);
+        Console.Error.WriteLine(message);
     }
 
     public void DisableAutostart()
@@ -499,28 +519,29 @@ public sealed class LinuxInstallPlatform(NodePaths paths, IExecutionHost host, N
 
     private void Run(string file, params string[] arguments)
     {
+        if (TryRun(file, arguments, interactive: false) is { } failure) throw new NodeCommandException("install_failed", failure);
+    }
+
+    /// <summary>Runs a command; null when it succeeded, otherwise what went wrong. An interactive one keeps the terminal for a sudo prompt.</summary>
+    private string? TryRun(string file, string[] arguments, bool interactive)
+    {
         using var process = host.Processes.Start(new HostSpawnSpec
         {
             FileName = file,
             ArgumentList = arguments,
-            StandardOutput = StdioMode.Pipe,
-            StandardError = StdioMode.Pipe,
+            StandardOutput = interactive ? StdioMode.NotRedirected : StdioMode.Pipe,
+            StandardError = interactive ? StdioMode.NotRedirected : StdioMode.Pipe,
             Containment = ContainmentMode.None,
             OwnerLabel = "leaf-node-install",
         });
-        if (process is null) throw new NodeCommandException("install_failed", $"{file} did not start.");
-        var stderr = process.StandardError.ReadToEndAsync();
-        _ = process.StandardOutput.ReadToEndAsync();
-        if (!process.WaitForExit(60_000))
+        if (process is null) return $"{file} did not start.";
+        var stderr = interactive ? null : process.StandardError.ReadToEndAsync();
+        if (!interactive) _ = process.StandardOutput.ReadToEndAsync();
+        if (!process.WaitForExit(interactive ? 180_000 : 60_000))
         {
             process.Kill(entireProcessTree: true);
-            throw new NodeCommandException("install_failed", $"{file} {string.Join(' ', arguments)} did not finish.");
+            return $"{file} {string.Join(' ', arguments)} did not finish.";
         }
-        if (process.ExitCode != 0)
-        {
-            var message = $"{file} {string.Join(' ', arguments)} failed ({process.ExitCode}): {stderr.Result.Trim()}";
-            if (file == "loginctl") log.Warn(message); // linger is a nicety; the unit still runs while logged in
-            else throw new NodeCommandException("install_failed", message);
-        }
+        return process.ExitCode == 0 ? null : $"{file} {string.Join(' ', arguments)} failed ({process.ExitCode}): {stderr?.Result.Trim()}".TrimEnd(' ', ':');
     }
 }

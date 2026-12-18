@@ -144,3 +144,60 @@ public static class LeafTransferVersions
 
     public static int Compare(string a, string b) => AgentVersions.Compare(a, b);
 }
+
+/// <summary>
+/// What a receiver preparation found before it touched anything, so a failed one can put the node back: the receiver's
+/// data folder (removed when this attempt created it, or when it held nothing before; otherwise only what the attempt added goes) and the public-origin drop-in (removed when
+/// this attempt wrote it). Nothing is undone once a receiver is installed (a version is readable or a unit exists): that
+/// is a working receiver, or another installation's, never this attempt's leftovers.
+/// </summary>
+public sealed class FailedAttemptCleanup
+{
+    private readonly bool _dataHomeExisted;
+    private readonly HashSet<string> _entriesBefore;
+    private readonly bool _dropInExisted;
+    private readonly bool _dropInFolderExisted;
+
+    private FailedAttemptCleanup(ReceiverLayout layout)
+    {
+        _dataHomeExisted = Directory.Exists(layout.DataHome);
+        _entriesBefore = _dataHomeExisted
+            ? Directory.EnumerateFileSystemEntries(layout.DataHome).ToHashSet(StringComparer.Ordinal)
+            : [];
+        _dropInExisted = File.Exists(layout.PublicOriginDropIn);
+        _dropInFolderExisted = Directory.Exists(Path.GetDirectoryName(layout.PublicOriginDropIn)!);
+    }
+
+    public static FailedAttemptCleanup Take(ReceiverLayout layout) => new(layout);
+
+    public void Undo(ReceiverLayout layout, NodeLog log)
+    {
+        try
+        {
+            if (layout.InstalledVersion() is not null || File.Exists(layout.UnitFile) || layout.Marker() is not null) return;
+            if (!_dropInExisted && File.Exists(layout.PublicOriginDropIn))
+            {
+                File.Delete(layout.PublicOriginDropIn);
+                var folder = Path.GetDirectoryName(layout.PublicOriginDropIn)!;
+                if (!_dropInFolderExisted && Directory.Exists(folder) && !Directory.EnumerateFileSystemEntries(folder).Any())
+                    Directory.Delete(folder);
+            }
+            if (Directory.Exists(layout.DataHome))
+            {
+                if (!_dataHomeExisted) Directory.Delete(layout.DataHome, recursive: true);
+                else
+                {
+                    // The owner's folder was there first: only what this attempt added goes, and the folder itself only if that leaves it empty.
+                    foreach (var entry in Directory.EnumerateFileSystemEntries(layout.DataHome).Where(entry => !_entriesBefore.Contains(entry)).ToList())
+                        if (Directory.Exists(entry)) Directory.Delete(entry, recursive: true);
+                        else File.Delete(entry);
+                    if (_entriesBefore.Count == 0) Directory.Delete(layout.DataHome);
+                }
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            log.Warn($"The failed receiver preparation could not be fully cleaned up: {error.GetType().Name}.");
+        }
+    }
+}

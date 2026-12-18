@@ -28,6 +28,9 @@ public sealed record TransferHostOptions
     /// <summary>The receiver's layout; null = from <see cref="NodePaths.ReceiverDataHome"/> and <see cref="NodePaths.ReceiverUserHome"/>.</summary>
     public ReceiverLayout? Layout { get; init; }
 
+    /// <summary>What the receiver's installer needs and this machine lacks; null = <see cref="ReceiverPrerequisites.Missing()"/>.</summary>
+    public Func<IReadOnlyList<MissingPackage>>? MissingPackages { get; init; }
+
     /// <summary>Free and total bytes of the volume holding a folder; null = the drive's own figures.</summary>
     public Func<string, (long Free, long Total)?>? Disk { get; init; }
 
@@ -141,6 +144,9 @@ public sealed class TransferHost : IAsyncDisposable
             receiver["version"] = version;
             receiver["preparedByNode"] = marker is not null;
             receiver["conflict"] = layout.ForeignInstallation();
+            // What the receiver's installer would stop on (install.sh: fuse3, tar, sha256sum, python3, mktemp, libfontconfig);
+            // an empty array = nothing missing. Absent where no receiver can be installed, as on a node that predates it.
+            if (Supported) receiver["missingPackages"] = ReceiverPrerequisites.ToJson((_options.MissingPackages ?? ReceiverPrerequisites.Missing)());
             if (Supported && (version is not null || marker is not null))
             {
                 var probe = await _runner.ProbeAsync(_options.ReceiverBase, ct);
@@ -225,6 +231,7 @@ public sealed class TransferHost : IAsyncDisposable
         var request = operation.Request;
         var ct = operation.Cancel.Token;
         string? work = null;
+        FailedAttemptCleanup? touched = null;
         try
         {
             if (!File.Exists(layout.UnitFile))
@@ -268,6 +275,7 @@ public sealed class TransferHost : IAsyncDisposable
 
             Publish(operation, TransferStates.Running, TransferPhases.Installing);
             work = PrivateFolder(operation.Id);
+            touched = FailedAttemptCleanup.Take(layout);
             var script = Path.Combine(work, LeafTransferProtocol.InstallerFileName);
             await File.WriteAllBytesAsync(script, installer, ct);
             if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite);
@@ -278,6 +286,7 @@ public sealed class TransferHost : IAsyncDisposable
             var result = await _runner.RunInstallerAsync(script, layout, request.Channel, publicOrigin, ct);
             if (result.ExitCode != 0)
             {
+                touched.Undo(layout, _log);
                 Fail(operation, LeafTransferErrors.InstallFailed,
                     $"The installer exited with {result.ExitCode}. {Last(result.OutputTail, 1500)}".TrimEnd());
                 return;
@@ -287,6 +296,7 @@ public sealed class TransferHost : IAsyncDisposable
             var installed = layout.InstalledVersion();
             if (installed != request.Version)
             {
+                touched.Undo(layout, _log);
                 Fail(operation, LeafTransferErrors.ReceiverVersionMismatch,
                     $"The installer installed {installed ?? "no readable version"}, not {request.Version}: the release channel moved on.",
                     installed);
@@ -299,11 +309,13 @@ public sealed class TransferHost : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
+            touched?.Undo(layout, _log);
             Fail(operation, LeafTransferErrors.Cancelled, "The receiver preparation was cancelled on the node.");
         }
         catch (Exception error)
         {
             _log.Warn($"Receiver preparation {operation.Id} failed: {error.GetType().Name}.");
+            touched?.Undo(layout, _log);
             Fail(operation, LeafTransferErrors.InstallFailed, "The node could not prepare the receiver.");
         }
         finally

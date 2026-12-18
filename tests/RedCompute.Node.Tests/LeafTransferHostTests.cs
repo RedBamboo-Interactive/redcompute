@@ -33,6 +33,7 @@ public sealed class LeafTransferHostTests : AssetStoreRig
     private readonly FakeRunner _runner = new();
     private readonly FakeReceiver _receiver = new();
     private string _os = "linux";
+    private IReadOnlyList<MissingPackage> _missing = [];
 
     private ReceiverLayout Layout => new(Path.Combine(_home.Root, "receiver"), Path.Combine(_home.Root, "receiver-home"));
 
@@ -43,6 +44,7 @@ public sealed class LeafTransferHostTests : AssetStoreRig
         Runner = _runner,
         ReceiverHandler = _receiver,
         Disk = _ => (123_456_789L, 987_654_321L),
+        MissingPackages = () => _missing,
     };
 
     // ================================================================= gating
@@ -194,6 +196,90 @@ public sealed class LeafTransferHostTests : AssetStoreRig
         Assert.Equal(18804, receiver["port"]!.GetValue<int>());
         Assert.Null(described["publicOrigin"]); // no server domain given
         Assert.DoesNotContain(_home.Root, described.ToJsonString()); // no local path goes to the server
+    }
+
+    [Fact]
+    public async Task Describe_lists_the_receiver_prerequisites_this_machine_lacks()
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        var none = JsonNode.Parse((await session.CallAsync(LeafTransferProtocol.DescribeMethod, new JsonObject())).GetRawText())!;
+        Assert.Empty(none["receiver"]!["missingPackages"]!.AsArray()); // present and empty: nothing is missing
+
+        _missing = ReceiverPrerequisites.Missing(tool => tool is not "python3", () => true, _ => false);
+        var described = JsonNode.Parse((await session.CallAsync(LeafTransferProtocol.DescribeMethod, new JsonObject())).GetRawText())!;
+        var missing = described["receiver"]!["missingPackages"]!.AsArray();
+        Assert.Equal(["python3", "libfontconfig.so.1"], missing.Select(item => item!["library"]!.GetValue<string>()));
+        Assert.Equal("libfontconfig1", missing[1]!["apt"]!.GetValue<string>());
+        Assert.Equal("fontconfig", missing[1]!["dnf"]!.GetValue<string>());
+        Assert.Equal("fontconfig", missing[1]!["pacman"]!.GetValue<string>());
+        Assert.Equal("python", missing[0]!["pacman"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Describe_leaves_the_field_out_where_no_receiver_can_be_installed()
+    {
+        Allow();
+        _os = "windows";
+        _missing = ReceiverPrerequisites.All;
+        var session = await StartTransferAsync(serverOffers: true);
+        var described = JsonNode.Parse((await session.CallAsync(LeafTransferProtocol.DescribeMethod, new JsonObject())).GetRawText())!;
+        Assert.False(described["receiver"]!["supported"]!.GetValue<bool>());
+        Assert.Null(described["receiver"]!["missingPackages"]);
+    }
+
+    [Theory]
+    [InlineData(true, true, true, "")]
+    [InlineData(false, true, true, "fusermount3,tar,sha256sum,python3,mktemp")]
+    [InlineData(true, false, true, "fusermount3")]  // fusermount3 without /dev/fuse is still missing, as install.sh decides
+    [InlineData(true, true, false, "libfontconfig.so.1")]
+    public void The_prerequisites_are_the_ones_install_sh_checks(bool tools, bool fuseDevice, bool fontconfig, string expected)
+    {
+        var missing = ReceiverPrerequisites.Missing(_ => tools, () => fuseDevice, _ => fontconfig);
+        Assert.Equal(expected, string.Join(',', missing.Select(item => item.Library)));
+    }
+
+    [Fact]
+    public async Task A_failed_preparation_leaves_the_node_as_it_found_it()
+    {
+        Allow();
+        _runner.FailWith = 1;
+        var commands = new NodeCommands(_home.Environment(), new StringWriter());
+        commands.ApplyPublicOrigin(new Dictionary<string, string?> { ["domain"] = "leaf.example.com" });
+        var session = await StartTransferAsync(serverOffers: true);
+        await session.CallAsync(LeafTransferProtocol.PrepareReceiverMethod, PrepareParams());
+        var done = await FinishedAsync(session);
+        Assert.Equal(LeafTransferErrors.InstallFailed, done.Error);
+        Assert.Equal(1, _runner.Installs);
+        Assert.False(Directory.Exists(Layout.DataHome));
+        Assert.False(File.Exists(Layout.PublicOriginDropIn));
+        Assert.False(Directory.Exists(Path.GetDirectoryName(Layout.PublicOriginDropIn)));
+    }
+
+    [Fact]
+    public async Task A_failed_preparation_keeps_what_was_there_before_it()
+    {
+        Allow();
+        _runner.FailWith = 1;
+        var commands = new NodeCommands(_home.Environment(), new StringWriter());
+        commands.ApplyPublicOrigin(new Dictionary<string, string?> { ["domain"] = "leaf.example.com" });
+        Directory.CreateDirectory(Layout.DataHome);
+        File.WriteAllText(Path.Combine(Layout.DataHome, "owners-note.txt"), "keep");
+        Directory.CreateDirectory(Path.GetDirectoryName(Layout.PublicOriginDropIn)!);
+        File.WriteAllText(Layout.PublicOriginDropIn, ReceiverLayout.PublicOriginDropInText("https://leaf.example.com"));
+        var session = await StartTransferAsync(serverOffers: true);
+        await session.CallAsync(LeafTransferProtocol.PrepareReceiverMethod, PrepareParams());
+        Assert.Equal(LeafTransferErrors.InstallFailed, (await FinishedAsync(session)).Error);
+        Assert.True(File.Exists(Path.Combine(Layout.DataHome, "owners-note.txt")));
+        Assert.True(File.Exists(Layout.PublicOriginDropIn));
+
+        // An empty folder that was already there goes, though this attempt did not create it.
+        File.Delete(Path.Combine(Layout.DataHome, "owners-note.txt"));
+        File.Delete(Layout.PublicOriginDropIn);
+        Assert.False(Directory.Exists(Path.Combine(Layout.DataHome, "RedLeaf-Suite"))); // what the attempt added to the owner's folder is gone
+        await session.CallAsync(LeafTransferProtocol.PrepareReceiverMethod, PrepareParams());
+        Assert.Equal(LeafTransferErrors.InstallFailed, (await FinishedAsync(session)).Error);
+        Assert.False(Directory.Exists(Layout.DataHome));
     }
 
     [Fact]
@@ -641,6 +727,8 @@ public sealed class LeafTransferHostTests : AssetStoreRig
         public int Installs;
         public string InstalledVersion { get; set; } = Version;
         public ReceiverProbe? Probe { get; set; }
+        /// <summary>When set the installer leaves partial files and exits with this code, as install.sh does when it dies on a prerequisite.</summary>
+        public int? FailWith { get; set; }
         public ConcurrentQueue<string> Channels { get; } = new();
         public ConcurrentQueue<ReceiverLayout> Layouts { get; } = new();
         public ConcurrentQueue<string> Scripts { get; } = new();
@@ -663,6 +751,11 @@ public sealed class LeafTransferHostTests : AssetStoreRig
             Scripts.Enqueue(script);
             Channels.Enqueue(channel);
             Layouts.Enqueue(layout);
+            if (FailWith is { } code)
+            {
+                Directory.CreateDirectory(Path.Combine(layout.DataHome, "RedLeaf-Suite"));
+                return Task.FromResult(new ReceiverInstallerResult(code, "RedLeaf needs fontconfig (libfontconfig.so.1)"));
+            }
             Install(layout, InstalledVersion);
             return Task.FromResult(new ReceiverInstallerResult(0, "RedLeaf installer: RedLeaf is ready."));
         }

@@ -6,6 +6,9 @@
 # --allow-leaf-transfer lets your Leaf install a receiving RedLeaf here when you transfer ownership to this machine.
 # --domain leaf.example.com (a server with that DNS name pointing at it) also sets up HTTPS for a Leaf transferred
 # here: Caddy in front of 127.0.0.1:18804, as RedLeaf's server provisioning does. It asks for sudo for that step only.
+# --allow-leaf-transfer also installs what RedLeaf's own installer needs on this machine (FUSE 3, tar, sha256sum,
+# python3, mktemp, libfontconfig) through the system package manager, asking for sudo for that step only. Declined or
+# without sudo, it says what is missing and the command to run; it never fails the node install.
 # LEAF_NODE_HOME can isolate a test installation from the user's normal Leaf Node data and startup.
 set -eu
 
@@ -167,6 +170,71 @@ fail "Caddy could not get a trusted HTTPS certificate for $hostname. Check that 
 ROOT
 }
 
+# What RedLeaf's official installer (scripts/releases/linux/install.sh) stops on, asked the way it asks: FUSE 3
+# (fusermount3 and /dev/fuse), tar, sha256sum, python3, mktemp, and libfontconfig.so.1 from the dynamic loader. Fills
+# apt_pkgs, dnf_pkgs and pacman_pkgs with the packages that provide what is missing (the same table leaf-node reports
+# as transfer.describe receiver.missingPackages).
+add_pkg() {
+  case " $apt_pkgs " in *" $1 "*) ;; *) apt_pkgs="$apt_pkgs $1" ;; esac
+  case " $dnf_pkgs " in *" $2 "*) ;; *) dnf_pkgs="$dnf_pkgs $2" ;; esac
+  case " $pacman_pkgs " in *" $3 "*) ;; *) pacman_pkgs="$pacman_pkgs $3" ;; esac
+}
+
+find_missing_receiver_packages() {
+  apt_pkgs=""; dnf_pkgs=""; pacman_pkgs=""
+  if ! command -v fusermount3 >/dev/null 2>&1 || [ ! -e /dev/fuse ]; then add_pkg fuse3 fuse3 fuse3; fi
+  command -v tar >/dev/null 2>&1 || add_pkg tar tar tar
+  command -v sha256sum >/dev/null 2>&1 || add_pkg coreutils coreutils coreutils
+  command -v python3 >/dev/null 2>&1 || add_pkg python3 python3 python
+  command -v mktemp >/dev/null 2>&1 || add_pkg coreutils coreutils coreutils
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -I -c 'import ctypes; ctypes.CDLL("libfontconfig.so.1")' >/dev/null 2>&1 || add_pkg libfontconfig1 fontconfig fontconfig
+  else
+    add_pkg libfontconfig1 fontconfig fontconfig # cannot ask the loader without python3; the package is harmless
+  fi
+}
+
+# Installs what is missing for a Leaf transferred here, through apt, dnf or pacman, with sudo (it asks for your
+# password). Never fails the node install: when sudo is missing or declined it says what is missing and the command.
+install_receiver_prerequisites() {
+  find_missing_receiver_packages
+  [ -n "$apt_pkgs$dnf_pkgs$pacman_pkgs" ] || return 0
+  if command -v apt-get >/dev/null 2>&1; then
+    pkgs="${apt_pkgs# }"
+    show="sudo apt install $pkgs"
+    run="apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $pkgs"
+  elif command -v dnf >/dev/null 2>&1; then
+    pkgs="${dnf_pkgs# }"
+    show="sudo dnf install $pkgs"
+    run="dnf install -y $pkgs"
+  elif command -v pacman >/dev/null 2>&1; then
+    pkgs="${pacman_pkgs# }"
+    show="sudo pacman -S $pkgs"
+    run="pacman -S --needed --noconfirm $pkgs"
+  else
+    say "a Leaf transferred to this machine needs packages this installer cannot install for you here. Install them, then run this again:"
+    say "  Debian/Ubuntu: sudo apt install${apt_pkgs}"
+    say "  Fedora:        sudo dnf install${dnf_pkgs}"
+    say "  Arch:          sudo pacman -S${pacman_pkgs}"
+    return 0
+  fi
+  say "a Leaf transferred to this machine needs: $pkgs"
+  if command -v sudo >/dev/null 2>&1; then
+    say "installing them (sudo asks for your password)..."
+    if sudo sh -c "$run"; then
+      find_missing_receiver_packages
+      [ -z "$apt_pkgs$dnf_pkgs$pacman_pkgs" ] && return 0
+      say "some of them are still missing after the install."
+    else
+      say "the packages were not installed."
+    fi
+  else
+    say "'sudo' was not found."
+  fi
+  say "Leaf Node is installed, but a transfer to this machine will be refused until you run: $show"
+  return 0
+}
+
 if [ "$action" = uninstall ]; then
   agent="$(installed)"
   [ -n "$agent" ] || { say "leaf-node is not installed."; exit 0; }
@@ -224,6 +292,10 @@ set --
 [ -z "$domain" ] || set -- "$@" --domain "$domain"
 [ -z "$data_root" ] || set -- "$@" --data-root "$data_root"
 "$work/leaf-node/leaf-node" install "$@"
+
+if [ "$transfer_option" = --allow-leaf-transfer ]; then
+  install_receiver_prerequisites
+fi
 
 if [ -n "$domain" ]; then
   say "setting up HTTPS for $domain (sudo asks for your password)..."

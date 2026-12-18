@@ -170,7 +170,9 @@ Each first checks the encrypted link (`link_not_encrypted`) and the owner's perm
 { "os": "linux|windows|other", "arch": "x64|arm64|…", "agentVersion": "1.2.3",
   "receiver": { "supported": true, "port": 18804, "freeBytes": 123, "totalBytes": 456,
                 "installed": false, "version": null, "preparedByNode": false, "conflict": null,
-                "running": true, "setupState": "needs_admin" },
+                "running": true, "setupState": "needs_admin",
+                "missingPackages": [ { "library": "libfontconfig.so.1", "apt": "libfontconfig1",
+                                       "dnf": "fontconfig", "pacman": "fontconfig" } ] },
   "publicOrigin": "https://leaf.example.com",
   "operation": null }
 ```
@@ -180,6 +182,14 @@ Each first checks the encrypted link (`link_not_encrypted`) and the owner's perm
 * `installed`/`version`: a receiver kernel found at the receiver data root (`components[redleaf].active.version` of its
   release selection). `preparedByNode`: leaf-node's marker exists (this node installed it at that version).
 * `conflict`: a sentence when another RedLeaf owns this user's `redleaf.service`/`redleaf-server` (section 4), else null.
+* `missingPackages` (W10): one `{library, apt, dnf, pacman}` entry per prerequisite of RedLeaf's official Linux installer
+  that this machine lacks, checked locally without privileges the way `install.sh` checks them: `fusermount3` (with
+  `/dev/fuse`; packages `fuse3`), the tools `tar`, `sha256sum` (`coreutils`), `python3` (pacman: `python`) and `mktemp`
+  (`coreutils`), and `libfontconfig.so.1` asked of the dynamic loader (apt `libfontconfig1`, dnf and pacman
+  `fontconfig`). `library` names the tool or library. An empty array means nothing is missing. The member is absent when
+  `supported` is false and on nodes that predate it: an orchestrator treats absence as "unknown", never as a refusal.
+  The orchestrator refuses before `prepare-receiver` when it is non-empty (`target_missing_packages`), because the
+  installer would die on the first missing item after the node was touched.
 * `running`/`setupState`: present when a receiver is installed or marked: whether RedLeaf answers `GET /api/setup/status`
   on loopback and its `state` (`setup`, `needs_admin`, `ready`…; `ready` means already claimed).
 * `publicOrigin` (slice 1b): the HTTPS origin the owner set up for this machine with `--domain` (section 4.1), or null.
@@ -224,6 +234,12 @@ Asynchronous failures (progress `state: failed`, `error`): `installer_unavailabl
 `receiver_version_mismatch` (`installedVersion` says what the channel installed: the official installer installs its
 channel's current release, so a source behind its channel cannot be matched; the orchestrator reports
 `target_release_unavailable`), `receiver_conflict`, `transfer_cancelled` (owner's kill-all, agent stop).
+
+A failed preparation puts the node back as it found it (W10): once the installer was started and no receiver is installed
+(no readable version, no `redleaf.service`, no marker), the node removes the receiver data folder when this attempt
+created it or it held nothing before (otherwise only what the attempt added), and the
+`20-redleaf-public-origin.conf` drop-in when this attempt wrote it (with its folder, if it created that too). A receiver
+that was already installed, or a drop-in or folder that was there before, is never touched.
 
 ### 3.3 `transfer.status` → `{ "operation": <progress> | null }`
 
@@ -294,6 +310,16 @@ curl -fsSL <leaf-node-install.sh> | sh -s -- --allow-leaf-transfer --domain leaf
   when ufw is already active (never enables ufw) and waits up to a minute until `https://<host>/` (resolved to
   127.0.0.1) answers over a trusted certificate; any HTTP status counts, since nothing listens behind it yet. A failure there leaves leaf-node installed and
   says what to fix; running it again is safe.
+* `leaf-node-install.sh --allow-leaf-transfer` (with or without `--domain`; W10): after leaf-node is installed, installs
+  what RedLeaf's installer needs and the machine lacks (the `missingPackages` list: FUSE 3, tar, coreutils, python3,
+  libfontconfig) through apt, dnf or pacman, in one `sudo sh -c` (it asks for the password; sudo is used for that step
+  only). It never fails the node install: with no supported package manager, no sudo, or a declined or failed install, it
+  prints what is missing and the command to run (`sudo apt install …`; all three families when no package manager is
+  found), and `transfer.describe` keeps reporting the gap, so the transfer is refused before it starts.
+* `leaf-node install --keep-running-when-logged-out` (implied by `--domain`): lingering is `loginctl enable-linger`; when
+  that is refused unprivileged ("Interactive authentication required" on a server without a polkit agent) it is run again
+  as `sudo loginctl enable-linger <user>` on the owner's terminal. If that fails too, the install keeps leaf-node
+  installed but prints, and logs, that lingering is not enabled with the exact command, because the node would stop at logout.
 * `leaf-node install --domain <host>` (the installer passes it on) records `<node data>/public-origin.json`
   `{domain, origin: "https://<host>", recordedAt}`; `--no-domain` forgets it; neither keeps it. A malformed name is a
   usage error before anything changes. The install prints the public address.
