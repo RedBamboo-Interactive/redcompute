@@ -46,7 +46,11 @@ public sealed class LeafTransferHostTests : AssetStoreRig
         ReceiverHandler = _receiver,
         Disk = _ => (123_456_789L, 987_654_321L),
         MissingPackages = () => _missing,
+        DisarmGrace = _grace,
     };
+
+    /// <summary>Zero stops at the unarmed session (most tests); the grace tests set a real one before the agent starts.</summary>
+    private TimeSpan _grace = TimeSpan.Zero;
 
     // ================================================================= gating
 
@@ -726,6 +730,67 @@ public sealed class LeafTransferHostTests : AssetStoreRig
         WriteJournal("""{"state":"ready","cutover":{"accepted":false}}""");
         Assert.True(await Agent.Transfer.StopUnpromotedReceiverAsync("test"));
         Assert.False(_runner.Running);
+    }
+
+    [Fact]
+    public async Task An_unarmed_session_that_is_armed_again_inside_the_grace_stops_nothing()
+    {
+        _grace = TimeSpan.FromSeconds(3);
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        await PrepareAsync(session);
+        WriteJournal("{\"state\":\"ready\",\"cutover\":{\"accepted\":false}}");
+
+        var resets = Agent.Transfer.Resets;
+        _armed = false;
+        await RenegotiateAsync();
+        await Wait.UntilAsync(() => Agent.Transfer.Resets > resets, "the node to see the unarmed session");
+        _armed = true; // the source's kernel re-armed
+        await RenegotiateAsync();
+        await Task.Delay(TimeSpan.FromSeconds(4));
+        await Agent.Transfer.Settled;
+        Assert.True(_runner.Running);
+        Assert.Empty(_runner.Toggles);
+    }
+
+    [Fact]
+    public async Task An_unarmed_session_with_a_pre_grant_journal_stops_the_receiver_only_after_the_grace()
+    {
+        _grace = TimeSpan.FromSeconds(2);
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        await PrepareAsync(session);
+        WriteJournal("{\"state\":\"cancelled\",\"cutover\":{\"accepted\":false}}");
+
+        var resets = Agent.Transfer.Resets;
+        _armed = false;
+        await RenegotiateAsync();
+        await Wait.UntilAsync(() => Agent.Transfer.Resets > resets, "the node to see the unarmed session");
+        Assert.True(_runner.Running); // not at once
+        await Wait.UntilAsync(() => !_runner.Running, "the stop after the grace");
+        Assert.Equal([false], _runner.Toggles.ToArray());
+    }
+
+    [Theory]
+    [InlineData("{\"state\":\"applying\",\"cutover\":{\"accepted\":true}}")]
+    [InlineData("{\"state\":\"quiet\",\"cutover\":{\"accepted\":true}}")]
+    [InlineData("{\"state\":\"ready\",\"cutover\":{\"accepted\":true}}")]
+    public async Task A_promoted_receiver_is_not_stopped_when_the_grace_ends_unarmed(string journal)
+    {
+        _grace = TimeSpan.FromSeconds(1);
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        await PrepareAsync(session);
+        WriteJournal(journal);
+
+        var resets = Agent.Transfer.Resets;
+        _armed = false;
+        await RenegotiateAsync();
+        await Wait.UntilAsync(() => Agent.Transfer.Resets > resets, "the node to see the unarmed session");
+        await Agent.Transfer.Settled;
+        Assert.True(_runner.Running);
+        Assert.Empty(_runner.Toggles);
+        Assert.Contains("left as it is", _home.Log.ToString());
     }
 
     [Fact]

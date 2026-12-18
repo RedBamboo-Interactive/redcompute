@@ -301,14 +301,23 @@ through the public name, holding the default ports and a managed PostgreSQL. lea
 without a promotion. It notices that by:
 
 * **disarm**: a new link session that does not list `leaf.transfer.v1` (the kernel disarmed the node, its arm lease ran
-  out or was lost with a restart of the server, or the owner withdrew the permission); an operation still in flight is
-  cancelled first. At start, a node whose permission is withdrawn does the same;
+  out or was lost with a restart of the server, or the owner withdrew the permission). An unarmed session is **not** a
+  disarm at once (W15): forwards and an operation in flight end immediately, but the stop waits a grace
+  (`TransferHostOptions.DisarmGrace`, **5 minutes**) and is dropped if any later session lists the feature again. 5 minutes
+  because the source re-armed 23 s after its restart in the M4 run, a kernel restart or an offline window is shorter than
+  that, a fresh unclaimed receiver left running that long is harmless, and it stays under the arm lease (default 15
+  minutes) so a transfer that really ended is still cleaned up. A second unarmed session does not extend the deadline. A
+  dropped link without a new session never stops anything. At start, a node whose permission is withdrawn stops at once
+  (the owner's local, explicit act), as does kill-all;
 * **cancel**: a forwarded restore `cancel` the receiver answered with a 2xx, stopped once that answer has gone out (a
   refused cancel, such as 409 past the grant, stops nothing);
 * **kill-all** by the owner.
 
 It only ever touches the unit this node installed: the node's marker exists, `redleaf.service` exists and its
 `redleaf-server` entry was rendered for the receiver's data folder (never another RedLeaf's service, section 4).
+
+**Invariant (RedLeaf's cancel cleanup, W17, relies on it): leaf-node only ever stops an unpromoted receiver.** No path,
+immediate or after the grace, skips the checks below.
 
 **Promoted is never stopped, and the node decides from the receiver's own state, not from the source.** It stops only
 when all of these hold, and in any doubt it does nothing and logs why: the receiver answers `GET /api/setup/status` as

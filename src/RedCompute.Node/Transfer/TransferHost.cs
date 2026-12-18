@@ -40,6 +40,15 @@ public sealed record TransferHostOptions
     /// <summary>How often it asks meanwhile.</summary>
     public TimeSpan ReceiverStartPoll { get; init; } = TimeSpan.FromSeconds(1);
 
+    /// <summary>
+    /// How long an unarmed link session (the source's kernel restarted, or its lease lapsed, and it has not armed this
+    /// node again yet) waits before the node stops an unpromoted receiver. A re-armed session inside it cancels the stop.
+    /// Five minutes: the source re-armed 23 s after its restart in the M4 run, an offline window and a kernel restart
+    /// take well under that, and a fresh unclaimed receiver left running that long is harmless; the arm lease itself
+    /// (default 15 minutes) is longer. The journal and setup-state guards apply when the grace ends, as always.
+    /// </summary>
+    public TimeSpan DisarmGrace { get; init; } = TimeSpan.FromMinutes(5);
+
     /// <summary>The handler forwarded exchanges reach the receiver through; null = loopback, no proxy, no redirects.</summary>
     public HttpMessageHandler? ReceiverHandler { get; init; }
 }
@@ -74,6 +83,8 @@ public sealed class TransferHost : IAsyncDisposable
     private Func<LinkSession?>? _session;
     private readonly SemaphoreSlim _receiverGate = new(1, 1);
     private Task _stops = Task.CompletedTask;
+    private Task _delayedStop = Task.CompletedTask;
+    private CancellationTokenSource? _pendingDisarm;
 
     public TransferHost(NodePaths paths, NodeLog log, AuditLog audit, TimeProvider? time = null, TransferHostOptions? options = null)
     {
@@ -473,7 +484,8 @@ public sealed class TransferHost : IAsyncDisposable
     /// Also stop the receiver when it was not promoted (<see cref="StopUnpromotedReceiverAsync"/>); false only when the
     /// receiver became the Leaf's server (retirement).
     /// </param>
-    public int ResetAll(string code, string message, bool stopReceiver = true)
+    /// <param name="stopAfter">Wait this long before that stop; a <see cref="Armed"/> in the meantime cancels it.</param>
+    public int ResetAll(string code, string message, bool stopReceiver = true, TimeSpan? stopAfter = null)
     {
         var reset = Forward.ResetAll(code, message);
         Task? run = null;
@@ -486,7 +498,11 @@ public sealed class TransferHost : IAsyncDisposable
                 reset++;
             }
         }
-        if (stopReceiver) ScheduleStop(code, run);
+        if (stopReceiver)
+        {
+            if (stopAfter is { } grace && grace > TimeSpan.Zero) ScheduleDelayedStop(code, run, grace);
+            else ScheduleStop(code, run);
+        }
         lock (_gate) _resets++;
         return reset;
     }
@@ -533,12 +549,68 @@ public sealed class TransferHost : IAsyncDisposable
         }
     }
 
-    /// <summary>Completes when the stops scheduled so far have run (tests wait on it).</summary>
+    /// <summary>Completes when the stops scheduled so far have run or were cancelled (tests wait on it).</summary>
     public Task Settled
     {
         get
         {
-            lock (_gate) return _stops;
+            lock (_gate) return Task.WhenAll(_stops, _delayedStop);
+        }
+    }
+
+    /// <summary>
+    /// A link session that does not list the feature: the stop waits <see cref="TransferHostOptions.DisarmGrace"/> for the
+    /// source to arm again (an earlier pending one keeps its deadline). It is no disarm until the grace ends unarmed.
+    /// </summary>
+    public int Unarmed(string code, string message) => ResetAll(code, message, stopAfter: _options.DisarmGrace);
+
+    /// <summary>A link session that lists the feature: the source armed this node again, so a pending disarm stop is dropped.</summary>
+    public void Armed()
+    {
+        CancellationTokenSource? pending;
+        lock (_gate)
+        {
+            pending = _pendingDisarm;
+            _pendingDisarm = null;
+        }
+        if (pending is null) return;
+        _log.Info("The transfer was armed again inside the grace: the pending receiver stop is dropped.");
+        try { pending.Cancel(); } catch (ObjectDisposedException) { }
+    }
+
+    private void ScheduleDelayedStop(string reason, Task? after, TimeSpan grace)
+    {
+        if (!Supported || Layout?.Marker() is null) return;
+        lock (_gate)
+        {
+            if (_pendingDisarm is not null) return; // the first unarmed session's deadline stands
+            var cts = CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
+            _pendingDisarm = cts;
+            _delayedStop = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(grace, _time, cts.Token);
+                    if (after is not null)
+                    {
+                        try { await after.WaitAsync(TimeSpan.FromSeconds(30), cts.Token); } catch (Exception e) when (e is not OperationCanceledException) { }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                finally
+                {
+                    lock (_gate)
+                        if (ReferenceEquals(_pendingDisarm, cts)) _pendingDisarm = null;
+                }
+                try { await StopUnpromotedReceiverAsync(reason + " (not armed again within " + (int)grace.TotalSeconds + " s)", _life.Token); }
+                catch (Exception error) when (error is not OperationCanceledException)
+                {
+                    _log.Warn($"Stopping the receiver ({reason}) failed: {error.GetType().Name}.");
+                }
+            });
         }
     }
 

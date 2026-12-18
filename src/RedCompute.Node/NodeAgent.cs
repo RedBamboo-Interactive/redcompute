@@ -471,11 +471,15 @@ public sealed class NodeAgent : IAsyncDisposable
 #endif
         client.StatusChanged += (status, reason) => OnClientStatus(client, status, reason);
         client.SessionStarted += PushStoreAsync;
-        // Disarm: the kernel's arm lease ended or was withdrawn, or the owner withdrew the permission, so this new session
-        // does not list leaf.transfer.v1: a receiver this node prepared that was not promoted must not keep running.
+        // Unarmed: the kernel's arm lease ended or was withdrawn, or the owner withdrew the permission, so this new session
+        // does not list leaf.transfer.v1: forwards and a preparation end at once; a receiver this node prepared that was
+        // not promoted is stopped only if no session lists the feature again within the grace.
         client.SessionStarted += session =>
         {
-            if (!session.HasFeature(LinkFeatures.LeafTransferV1)) _transfer.ResetAll("transfer_not_armed", "The server no longer arms a transfer on this node.");
+            // Not armed yet is not a disarm: after the source's restart the first session may precede its re-arm, and in a
+            // real switch the source is down for good after the grant. The stop waits the grace, and any guard still applies.
+            if (session.HasFeature(LinkFeatures.LeafTransferV1)) _transfer.Armed();
+            else _transfer.Unarmed("transfer_not_armed", "The server does not arm a transfer on this node.");
             return Task.CompletedTask;
         };
 
