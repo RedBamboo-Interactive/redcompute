@@ -17,13 +17,18 @@ internal static class LegacySessionOwnershipMigration
     internal static async Task RunAsync(ComputeStorage storage, string redLeafUrl, JwtService jwt,
         SessionInputQueueStore queue, Action<string, Guid?> log, CancellationToken ct)
     {
+        if (!Uri.TryCreate(redLeafUrl.TrimEnd('/') + "/", UriKind.Absolute, out var kernel)
+            || !kernel.IsLoopback || kernel.Scheme is not ("http" or "https")
+            || !string.IsNullOrEmpty(kernel.UserInfo))
+            return;
+
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
         budget.CancelAfter(TimeSpan.FromSeconds(10));
         try
         {
-            using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+            using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false, UseCookies = false })
             {
-                BaseAddress = new Uri(redLeafUrl.TrimEnd('/') + "/"),
+                BaseAddress = kernel,
             };
             var providers = new (string Id, string File)[]
             {

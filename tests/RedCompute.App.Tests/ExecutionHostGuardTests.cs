@@ -145,6 +145,10 @@ public sealed class ExecutionHostGuardTests
         ("server state: staged input attachments live with RedCompute, wherever the CLI runs", [
             "RedCompute.PluginSdk.StagedAttachments",
         ]),
+        ("server bootstrap: the legacy ownership migration opens only fixed server-local plugin stores under"
+            + " RedCompute's data root, before the relay accepts sessions", [
+            "RedCompute.App.Services.LegacySessionOwnershipMigration",
+        ]),
         ("server state: the plugin session stores live with RedCompute", [
             "RedCompute.Plugin.Antigravity.AntigravitySessionStore",
             "RedCompute.Plugin.ClaudeCode.ClaudeDbContext",

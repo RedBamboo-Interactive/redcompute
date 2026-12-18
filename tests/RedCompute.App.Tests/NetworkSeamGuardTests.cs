@@ -69,6 +69,9 @@ public sealed class NetworkSeamGuardTests
         ("music source credentials go only to RedLeaf on loopback, with redirects, proxy and cookies disabled", [
             "RedCompute.App.Services.Jobs.LeafMusicSourceAssets",
         ]),
+        ("the startup ownership migration calls only the authoritative kernel on this server's loopback, with redirects, proxy and cookies disabled", [
+            "RedCompute.App.Services.LegacySessionOwnershipMigration",
+        ]),
         ("Agent workspace operations reach the authoritative kernel on this server's loopback using a service bearer, with proxies and redirects disabled", [
             "RedCompute.App.Services.Nodes.KernelWorkspaceProjectionClient",
         ]),
