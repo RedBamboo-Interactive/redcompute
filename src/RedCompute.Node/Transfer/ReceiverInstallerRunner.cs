@@ -34,6 +34,12 @@ public interface IReceiverInstallerRunner
 
     /// <summary><c>GET /api/setup/status</c> on <paramref name="baseAddress"/>.</summary>
     Task<ReceiverProbe> ProbeAsync(Uri baseAddress, CancellationToken ct);
+
+    /// <summary>
+    /// Stops and disables (<paramref name="running"/> false) or enables and starts (true) the receiver's
+    /// <c>redleaf.service</c> user unit; the installed files stay. True when the unit manager did it.
+    /// </summary>
+    Task<bool> SetReceiverRunningAsync(ReceiverLayout layout, bool running, CancellationToken ct);
 }
 
 /// <summary>
@@ -130,6 +136,30 @@ public sealed class LinuxReceiverInstallerRunner : IReceiverInstallerRunner
         start.Environment["HOME"] = layout.UserHome;
         var result = await RunAsync(start, TimeSpan.FromMinutes(4), ct); // the helper may bootstrap the managed database first
         return result.ExitCode == 0;
+    }
+
+    public async Task<bool> SetReceiverRunningAsync(ReceiverLayout layout, bool running, CancellationToken ct)
+    {
+        // The user manager of the account leaf-node runs as (XDG_RUNTIME_DIR is inherited); HOME is left alone.
+        var start = new ProcessStartInfo("systemctl")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            RedirectStandardInput = true,
+            UseShellExecute = false,
+        };
+        start.ArgumentList.Add("--user");
+        start.ArgumentList.Add(running ? "enable" : "disable");
+        start.ArgumentList.Add("--now");
+        start.ArgumentList.Add("redleaf.service");
+        try
+        {
+            return (await RunAsync(start, TimeSpan.FromMinutes(2), ct)).ExitCode == 0;
+        }
+        catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            return false;
+        }
     }
 
     public async Task<ReceiverProbe> ProbeAsync(Uri baseAddress, CancellationToken ct)

@@ -170,7 +170,7 @@ Each first checks the encrypted link (`link_not_encrypted`) and the owner's perm
 { "os": "linux|windows|other", "arch": "x64|arm64|…", "agentVersion": "1.2.3",
   "receiver": { "supported": true, "port": 18804, "freeBytes": 123, "totalBytes": 456,
                 "installed": false, "version": null, "preparedByNode": false, "conflict": null,
-                "running": true, "setupState": "needs_admin",
+                "running": true, "setupState": "needs_admin", "state": "running",
                 "missingPackages": [ { "library": "libfontconfig.so.1", "apt": "libfontconfig1",
                                        "dnf": "fontconfig", "pacman": "fontconfig" } ] },
   "publicOrigin": "https://leaf.example.com",
@@ -192,6 +192,9 @@ Each first checks the encrypted link (`link_not_encrypted`) and the owner's perm
   installer would die on the first missing item after the node was touched.
 * `running`/`setupState`: present when a receiver is installed or marked: whether RedLeaf answers `GET /api/setup/status`
   on loopback and its `state` (`setup`, `needs_admin`, `ready`…; `ready` means already claimed).
+* `state` (W13): `absent` (no receiver installed or marked), `running` (RedLeaf answers on loopback) or `stopped`
+  (installed, not answering: leaf-node stopped it when the transfer ended unpromoted, section 4.2, or the owner did).
+  Absent on nodes that predate it; read `running` there.
 * `publicOrigin` (slice 1b): the HTTPS origin the owner set up for this machine with `--domain` (section 4.1), or null.
   The orchestrator prefills the new server's public address from it; it is the owner's local record, not a check that
   the name still points here.
@@ -289,6 +292,37 @@ Request headers carried: `content-type`, `accept`, `x-leaf-setup-code`. Response
   separate unit name exists.
 * The receiver listens on 127.0.0.1:18804 (the kernel's fixed port; the installer's setup-code helper also assumes it).
   Anything else answering there fails `checking` with `receiver_conflict`.
+
+### 4.2 A receiver that did not become the server is stopped (W13)
+
+A receiver that is not promoted must not keep running: it is a fresh, unclaimed RedLeaf (`needs_admin`), reachable
+through the public name, holding the default ports and a managed PostgreSQL. leaf-node therefore **stops and disables**
+`redleaf.service` (`systemctl --user disable --now`; the installed files, marker and data stay) when the transfer ends
+without a promotion. It notices that by:
+
+* **disarm**: a new link session that does not list `leaf.transfer.v1` (the kernel disarmed the node, its arm lease ran
+  out or was lost with a restart of the server, or the owner withdrew the permission); an operation still in flight is
+  cancelled first. At start, a node whose permission is withdrawn does the same;
+* **cancel**: a forwarded restore `cancel` the receiver answered with a 2xx, stopped once that answer has gone out (a
+  refused cancel, such as 409 past the grant, stops nothing);
+* **kill-all** by the owner.
+
+It only ever touches the unit this node installed: the node's marker exists, `redleaf.service` exists and its
+`redleaf-server` entry was rendered for the receiver's data folder (never another RedLeaf's service, section 4).
+
+**Promoted is never stopped, and the node decides from the receiver's own state, not from the source.** It stops only
+when all of these hold, and in any doubt it does nothing and logs why: the receiver answers `GET /api/setup/status` as
+a RedLeaf whose state is `setup` or `needs_admin` (not `ready`, i.e. not claimed); there is no `.leaf-move-return`
+journal; and its Leaf Move journal (`<receiver data root>/.leaf-move/restore.json`) is absent or in `staging`, `ready`,
+`failed` or `cancelled` with `cutover.accepted` not true and no `cutover.acceptedGrant`. A journal in `armed`,
+`applying`, `applied`, `quiet`, `rolling_back` or `discarding_portable`, an accepted writer grant, a claimed receiver,
+an unreadable journal, or a receiver that does not answer all mean "leave it". The retirement of this node on promotion
+(section 9) never stops it. A stop is idempotent, audited (`receiver-stop`) and logged.
+
+The next `transfer.prepare-receiver` of the same version finds the receiver installed: it enables and starts the unit
+again (`enable --now`), waits until it answers (up to 3 minutes), and answers `succeeded`/`ready` without downloading
+or installing anything. If a link goes down without a session starting, nothing is stopped: a dropped link is not a
+disarm.
 
 ### 4.1 The public HTTPS name (`--domain`, slice 1b)
 

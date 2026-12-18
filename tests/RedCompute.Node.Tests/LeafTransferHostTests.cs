@@ -33,6 +33,7 @@ public sealed class LeafTransferHostTests : AssetStoreRig
     private readonly FakeRunner _runner = new();
     private readonly FakeReceiver _receiver = new();
     private string _os = "linux";
+    private volatile bool _armed = true;
     private IReadOnlyList<MissingPackage> _missing = [];
 
     private ReceiverLayout Layout => new(Path.Combine(_home.Root, "receiver"), Path.Combine(_home.Root, "receiver-home"));
@@ -348,8 +349,11 @@ public sealed class LeafTransferHostTests : AssetStoreRig
         Assert.Contains("became your Leaf's server", NodeCommands.DescribeStatus(NodeLifecycle.StateJson(state)));
         // Asked again (a retried kernel step): the same answer.
         Assert.True((await Agent.RetireAsync(NodeId, LeafInstallId, default))["already"]!.GetValue<bool>());
-        // The receiver itself is untouched: it is the Leaf's server now.
+        // The receiver itself is untouched: it is the Leaf's server now, and is never stopped.
         Assert.True(File.Exists(Layout.MarkerFile));
+        await Agent.Transfer.Settled;
+        Assert.True(_runner.Running);
+        Assert.Empty(_runner.Toggles);
         Assert.True(File.Exists(Layout.UnitFile));
     }
 
@@ -613,6 +617,189 @@ public sealed class LeafTransferHostTests : AssetStoreRig
         Assert.Empty(_receiver.Requests);
     }
 
+    // ================================================================= W13: a receiver that did not become the server stops
+
+    [Fact]
+    public async Task Disarming_the_node_stops_and_disables_an_unpromoted_receiver_and_keeps_its_files()
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        await PrepareAsync(session);
+        Assert.True(_runner.Running);
+
+        await Disarm();
+        Assert.False(_runner.Running);
+        Assert.Equal([false], _runner.Toggles.ToArray());
+        Assert.True(File.Exists(Layout.UnitFile));
+        Assert.True(File.Exists(Layout.MarkerFile));
+        Assert.Equal(Version, Layout.InstalledVersion());
+        Assert.Contains("was stopped and disabled", _home.Log.ToString());
+
+        // Idempotent: asked again, nothing more is done.
+        Assert.False(await Agent.Transfer.StopUnpromotedReceiverAsync("again"));
+        Assert.Single(_runner.Toggles);
+    }
+
+    [Fact]
+    public async Task A_cancel_the_receiver_accepted_stops_it_after_the_answer_and_a_status_does_not()
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        await PrepareAsync(session);
+
+        using (var status = await Restore(session, """{"operation":"status"}""")) await status.Content.ReadAsStringAsync();
+        await Agent.Transfer.Settled;
+        Assert.True(_runner.Running);
+
+        _receiver.Answer = (409, """{"error":"restore_busy"}""");
+        using (var refused = await Restore(session, """{"operation":"cancel"}""")) await refused.Content.ReadAsStringAsync();
+        await Agent.Transfer.Settled;
+        Assert.True(_runner.Running); // a refused cancel ends nothing
+
+        _receiver.Answer = (200, """{"state":"cancelled"}""");
+        using (var cancelled = await Restore(session, """{"operation":"cancel","sourceAbort":{}}""")) await cancelled.Content.ReadAsStringAsync();
+        await Wait.UntilAsync(() => !_runner.Running, "the receiver to stop");
+        Assert.Equal([false], _runner.Toggles.ToArray());
+    }
+
+    [Fact]
+    public async Task The_owners_kill_all_stops_an_unpromoted_receiver()
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        await PrepareAsync(session);
+        Agent.KillAll();
+        await Wait.UntilAsync(() => !_runner.Running, "the receiver to stop");
+        await Agent.Transfer.Settled;
+        Assert.Equal([false], _runner.Toggles.ToArray());
+    }
+
+    [Theory]
+    [InlineData("armed", false)]
+    [InlineData("applying", false)]
+    [InlineData("applied", false)]
+    [InlineData("quiet", false)]
+    [InlineData("rolling_back", false)]
+    [InlineData("ready", true)]       // a verified staged copy whose grant was accepted
+    [InlineData("garbage", false)]
+    public async Task A_receiver_that_accepted_the_grant_or_is_promoted_is_never_stopped(string state, bool accepted)
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        await PrepareAsync(session);
+        WriteJournal("{\"state\":\"" + state + "\",\"version\":1,\"cutover\":{\"accepted\":" + (accepted ? "true" : "false") + "}}");
+
+        await Disarm();
+        Assert.False(await Agent.Transfer.StopUnpromotedReceiverAsync("test"));
+        Assert.True(_runner.Running);
+        Assert.Empty(_runner.Toggles);
+        Assert.Contains("left as it is", _home.Log.ToString());
+    }
+
+    [Fact]
+    public async Task A_receiver_with_an_accepted_grant_record_a_claimed_setup_or_an_unreadable_journal_is_never_stopped()
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        await PrepareAsync(session);
+
+        WriteJournal("""{"state":"ready","cutover":{"accepted":false,"acceptedGrant":{"transfer":"x"}}}""");
+        Assert.False(await Agent.Transfer.StopUnpromotedReceiverAsync("grant"));
+        WriteJournal("{ not json");
+        Assert.False(await Agent.Transfer.StopUnpromotedReceiverAsync("unreadable"));
+        File.Delete(JournalFile);
+        Directory.CreateDirectory(Path.Combine(Layout.DataRoot(), ".leaf-move-return"));
+        Assert.False(await Agent.Transfer.StopUnpromotedReceiverAsync("return"));
+        Directory.Delete(Path.Combine(Layout.DataRoot(), ".leaf-move-return"));
+        // Claimed (setup state ready), unknown or not answering: in doubt, so it stays.
+        foreach (var probe in new[] { new ReceiverProbe(true, true, "ready"), new ReceiverProbe(true, true, null),
+                     new ReceiverProbe(true, false, null), new ReceiverProbe(false, false, null) })
+        {
+            _runner.Probe = probe;
+            Assert.False(await Agent.Transfer.StopUnpromotedReceiverAsync("probe"));
+        }
+        Assert.True(_runner.Running);
+        Assert.Empty(_runner.Toggles);
+
+        // The same receiver, fresh and unclaimed with a staged copy that never got a grant, does stop.
+        _runner.Probe = null;
+        WriteJournal("""{"state":"ready","cutover":{"accepted":false}}""");
+        Assert.True(await Agent.Transfer.StopUnpromotedReceiverAsync("test"));
+        Assert.False(_runner.Running);
+    }
+
+    [Fact]
+    public async Task The_next_prepare_after_a_stop_starts_the_same_receiver_again_without_installing()
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        await PrepareAsync(session);
+        await Disarm();
+        Assert.False(_runner.Running);
+        _armed = true;
+        session = await RenegotiateAsync();
+        var described = JsonNode.Parse((await session.CallAsync(LeafTransferProtocol.DescribeMethod, new JsonObject())).GetRawText())!;
+        Assert.Equal("stopped", described["receiver"]!["state"]!.GetValue<string>());
+        Assert.False(described["receiver"]!["running"]!.GetValue<bool>());
+        Assert.True(described["receiver"]!["installed"]!.GetValue<bool>());
+
+        await PrepareAsync(session);
+        Assert.True(_runner.Running);
+        Assert.Equal([false, true], _runner.Toggles.ToArray());
+        Assert.Equal(1, _runner.Installs);
+        Assert.Equal(1, _runner.Downloads);
+        described = JsonNode.Parse((await session.CallAsync(LeafTransferProtocol.DescribeMethod, new JsonObject())).GetRawText())!;
+        Assert.Equal("running", described["receiver"]!["state"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task A_foreign_redleaf_service_or_a_receiver_this_node_did_not_prepare_is_never_touched()
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        // Another RedLeaf's unit and entry (another data folder), though a marker of ours sits in the receiver's folder.
+        Directory.CreateDirectory(Path.GetDirectoryName(Layout.UnitFile)!);
+        File.WriteAllText(Layout.UnitFile, "# another RedLeaf\n");
+        Directory.CreateDirectory(Path.GetDirectoryName(Layout.ServerEntry)!);
+        File.WriteAllText(Layout.ServerEntry, "#!/usr/bin/env python3\nDATA_HOME = '/home/other/.local/share'\n");
+        Layout.WriteMarker(new ReceiverMarker(Version, InstallerSha, "nightly", DateTimeOffset.UtcNow));
+        _runner.Probe = new ReceiverProbe(true, true, "needs_admin");
+        Assert.False(await Agent.Transfer.StopUnpromotedReceiverAsync("test"));
+        await Disarm();
+        Assert.Empty(_runner.Toggles);
+        Assert.Contains("belongs to another RedLeaf", _home.Log.ToString());
+
+        // No marker: this node prepared nothing.
+        File.Delete(Layout.MarkerFile);
+        Assert.False(await Agent.Transfer.StopUnpromotedReceiverAsync("test"));
+        Assert.Empty(_runner.Toggles);
+    }
+
+    private string JournalFile => Path.Combine(Layout.DataRoot(), ".leaf-move", "restore.json");
+
+    private void WriteJournal(string json)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(JournalFile)!);
+        File.WriteAllText(JournalFile, json);
+    }
+
+    /// <summary>The kernel disarms (or its lease ends): the node's link renegotiates without the feature.</summary>
+    private async Task Disarm()
+    {
+        _armed = false;
+        await RenegotiateAsync();
+        await Wait.UntilAsync(() => Agent.Transfer.Settled.IsCompleted, "the stop to settle");
+    }
+
+    private async Task<LinkSession> RenegotiateAsync()
+    {
+        var before = _server!.FindSession(NodeId)!.LinkSessionId;
+        await _server.RenegotiateAsync();
+        await Wait.UntilAsync(() => _server.FindSession(NodeId) is { IsAttached: true } s && s.LinkSessionId != before
+                                    && Agent.Client?.Status == LinkClientStatus.Online, "the renegotiated link");
+        return _server.FindSession(NodeId)!;
+    }
+
     // ================================================================= the rig
 
     private void Allow() => LeafTransferPermission.Set(_home.Host, _home.Paths, true, DateTimeOffset.UtcNow);
@@ -682,6 +869,7 @@ public sealed class LeafTransferHostTests : AssetStoreRig
             ServerEpoch = "epoch-1",
             HandlerFactory = _ => _side = new ServerSide(),
             Features = serverOffers ? [.. LinkedAgent.Phase4Features, LinkFeatures.LeafTransferV1] : LinkedAgent.Phase4Features,
+            CurrentFeatures = () => serverOffers && _armed ? [.. LinkedAgent.Phase4Features, LinkFeatures.LeafTransferV1] : LinkedAgent.Phase4Features,
             Secure = !secure ? null : async (transport, nodeId, ct) => (await NoiseLink.AcceptAsync(transport, new NoiseResponderOptions
             {
                 NodeId = nodeId,
@@ -733,7 +921,20 @@ public sealed class LeafTransferHostTests : AssetStoreRig
         public ConcurrentQueue<ReceiverLayout> Layouts { get; } = new();
         public ConcurrentQueue<string> Scripts { get; } = new();
         public ConcurrentQueue<string?> PublicOrigins { get; } = new();
-        private volatile bool _installed;
+        private volatile bool _running;
+
+        /// <summary>Whether the receiver's service is up (the installer starts it, as install.sh --server does).</summary>
+        public bool Running => _running;
+
+        /// <summary>Every stop (false) and start (true) leaf-node asked the unit manager for.</summary>
+        public ConcurrentQueue<bool> Toggles { get; } = new();
+
+        public Task<bool> SetReceiverRunningAsync(ReceiverLayout layout, bool running, CancellationToken ct)
+        {
+            Toggles.Enqueue(running);
+            _running = running;
+            return Task.FromResult(true);
+        }
 
         public Task<byte[]> DownloadAsync(Uri url, int maxBytes, CancellationToken ct)
         {
@@ -774,7 +975,7 @@ public sealed class LeafTransferHostTests : AssetStoreRig
             File.WriteAllText(layout.UnitFile, "# Managed by the RedLeaf Linux installer.\n");
             Directory.CreateDirectory(Path.GetDirectoryName(layout.ServerEntry)!);
             File.WriteAllText(layout.ServerEntry, "#!/usr/bin/env python3\n" + layout.EmbeddedDataHomeLine + "\n");
-            _installed = true;
+            _running = true;
         }
 
         public Task<bool> IssueSetupCodeAsync(ReceiverLayout layout, CancellationToken ct)
@@ -786,7 +987,7 @@ public sealed class LeafTransferHostTests : AssetStoreRig
         }
 
         public Task<ReceiverProbe> ProbeAsync(Uri baseAddress, CancellationToken ct)
-            => Task.FromResult(Probe ?? (_installed ? new ReceiverProbe(true, true, "needs_admin") : new ReceiverProbe(false, false, null)));
+            => Task.FromResult(Probe ?? (_running ? new ReceiverProbe(true, true, "needs_admin") : new ReceiverProbe(false, false, null)));
     }
 
     /// <summary>The receiver RedLeaf's loopback port: records every request exactly and answers <see cref="Answer"/>.</summary>

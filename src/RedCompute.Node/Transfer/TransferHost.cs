@@ -34,6 +34,12 @@ public sealed record TransferHostOptions
     /// <summary>Free and total bytes of the volume holding a folder; null = the drive's own figures.</summary>
     public Func<string, (long Free, long Total)?>? Disk { get; init; }
 
+    /// <summary>How long a prepare waits for a stopped receiver to answer again after it started it.</summary>
+    public TimeSpan ReceiverStartTimeout { get; init; } = TimeSpan.FromMinutes(3);
+
+    /// <summary>How often it asks meanwhile.</summary>
+    public TimeSpan ReceiverStartPoll { get; init; } = TimeSpan.FromSeconds(1);
+
     /// <summary>The handler forwarded exchanges reach the receiver through; null = loopback, no proxy, no redirects.</summary>
     public HttpMessageHandler? ReceiverHandler { get; init; }
 }
@@ -66,6 +72,8 @@ public sealed class TransferHost : IAsyncDisposable
     private Operation? _operation;
     private long _sequence;
     private Func<LinkSession?>? _session;
+    private readonly SemaphoreSlim _receiverGate = new(1, 1);
+    private Task _stops = Task.CompletedTask;
 
     public TransferHost(NodePaths paths, NodeLog log, AuditLog audit, TimeProvider? time = null, TransferHostOptions? options = null)
     {
@@ -121,7 +129,7 @@ public sealed class TransferHost : IAsyncDisposable
         return method switch
         {
             LeafTransferProtocol.DescribeMethod => await DescribeAsync(ct),
-            LeafTransferProtocol.PrepareReceiverMethod => Prepare(parameters),
+            LeafTransferProtocol.PrepareReceiverMethod => await PrepareAsync(parameters),
             LeafTransferProtocol.StatusMethod => new JsonObject { ["operation"] = Current?.ToJson() },
             LeafTransferProtocol.SetupCodeMethod => await SetupCodeAsync(ct),
             _ => throw new LinkRpcException(LinkErrorCodes.MethodNotAllowed, $"This node does not do '{method}'."),
@@ -153,6 +161,9 @@ public sealed class TransferHost : IAsyncDisposable
                 receiver["running"] = probe.IsRedLeaf;
                 receiver["setupState"] = probe.SetupState;
             }
+            // installed + running, or installed + stopped (leaf-node stops an unpromoted receiver when the transfer ends)
+            receiver["state"] = !Supported || (version is null && marker is null) ? "absent"
+                : receiver["running"]?.GetValue<bool>() == true ? "running" : "stopped";
         }
         return new JsonObject
         {
@@ -185,7 +196,7 @@ public sealed class TransferHost : IAsyncDisposable
 
     // ================================================================= prepare-receiver
 
-    private JsonNode Prepare(JsonElement parameters)
+    private async Task<JsonNode> PrepareAsync(JsonElement parameters)
     {
         var request = PrepareReceiverRequest.Parse(parameters, out var problem, out var code, _options.InstallerPrefix)
                       ?? throw new LinkRpcException(code, problem!);
@@ -196,6 +207,7 @@ public sealed class TransferHost : IAsyncDisposable
             throw new LinkRpcException(LeafTransferErrors.ReceiverConflict, "The receiver's data folder path cannot be installed into.");
 
         Operation operation;
+        bool reuse;
         lock (_gate)
         {
             if (_operation is { Progress.Terminal: false } running)
@@ -211,22 +223,71 @@ public sealed class TransferHost : IAsyncDisposable
             var id = Guid.NewGuid().ToString("N");
             operation = new Operation(id, request, CancellationTokenSource.CreateLinkedTokenSource(_life.Token));
             _operation = operation;
-            if (installed == request.Version && layout.Marker() is not null)
+            Publish(operation, TransferStates.Running, TransferPhases.Checking);
+            reuse = installed == request.Version && layout.Marker() is not null;
+        }
+        if (reuse)
+        {
+            // The receiver is already here at this version. It may have been stopped when an earlier transfer ended:
+            // start it again (enable --now) and wait until it answers.
+            try
             {
-                Publish(operation, TransferStates.Succeeded, TransferPhases.Ready, installedVersion: installed,
-                    message: "The receiver is already installed at this version.");
-                _audit.Record("transfer", PrepareOperation, "already-prepared", request.Version);
+                await EnsureReceiverRunningAsync(operation, layout, operation.Cancel.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                Fail(operation, LeafTransferErrors.Cancelled, "The receiver preparation was cancelled on the node.");
                 return operation.Progress.ToJson();
             }
-            Publish(operation, TransferStates.Running, TransferPhases.Checking);
+            return operation.Progress.ToJson();
         }
         _audit.Record("transfer", PrepareOperation, "started", request.Version);
         _log.Info($"Preparing the receiver RedLeaf {request.Version} (operation {operation.Id}).");
-        operation.Run = Task.Run(() => PrepareAsync(operation, layout));
+        operation.Run = Task.Run(() => InstallAsync(operation, layout));
         return operation.Progress.ToJson();
     }
 
-    private async Task PrepareAsync(Operation operation, ReceiverLayout layout)
+    private async Task EnsureReceiverRunningAsync(Operation operation, ReceiverLayout layout, CancellationToken ct)
+    {
+        await _receiverGate.WaitAsync(ct);
+        try
+        {
+            var probe = await _runner.ProbeAsync(_options.ReceiverBase, ct);
+            if (probe is { Answers: true, IsRedLeaf: false })
+            {
+                Fail(operation, LeafTransferErrors.ReceiverConflict, $"Something else answers on {_options.ReceiverBase.Authority}; the receiver needs that port.");
+                return;
+            }
+            if (!probe.Answers)
+            {
+                _log.Info($"The receiver RedLeaf is not running; starting it (operation {operation.Id}).");
+                if (!await _runner.SetReceiverRunningAsync(layout, true, ct))
+                {
+                    Fail(operation, LeafTransferErrors.InstallFailed, "The receiver RedLeaf is installed but its service could not be started.");
+                    return;
+                }
+                var deadline = _time.GetUtcNow() + _options.ReceiverStartTimeout;
+                while (!(probe = await _runner.ProbeAsync(_options.ReceiverBase, ct)).IsRedLeaf)
+                {
+                    if (_time.GetUtcNow() >= deadline)
+                    {
+                        Fail(operation, LeafTransferErrors.InstallFailed, "The receiver RedLeaf was started but does not answer yet.");
+                        return;
+                    }
+                    await Task.Delay(_options.ReceiverStartPoll, _time, ct);
+                }
+            }
+            Publish(operation, TransferStates.Succeeded, TransferPhases.Ready, installedVersion: operation.Request.Version,
+                message: "The receiver is already installed at this version.");
+            _audit.Record("transfer", PrepareOperation, "already-prepared", operation.Request.Version);
+        }
+        finally
+        {
+            _receiverGate.Release();
+        }
+    }
+
+    private async Task InstallAsync(Operation operation, ReceiverLayout layout)
     {
         var request = operation.Request;
         var ct = operation.Cancel.Token;
@@ -408,18 +469,102 @@ public sealed class TransferHost : IAsyncDisposable
     // ================================================================= ending
 
     /// <summary>The owner's kill-all or a withdrawn permission: forwards reset, a preparation in flight cancelled.</summary>
-    public int ResetAll(string code, string message)
+    /// <param name="stopReceiver">
+    /// Also stop the receiver when it was not promoted (<see cref="StopUnpromotedReceiverAsync"/>); false only when the
+    /// receiver became the Leaf's server (retirement).
+    /// </param>
+    public int ResetAll(string code, string message, bool stopReceiver = true)
     {
         var reset = Forward.ResetAll(code, message);
+        Task? run = null;
         lock (_gate)
         {
             if (_operation is { Progress.Terminal: false } running)
             {
                 running.Cancel.Cancel();
+                run = running.Run;
                 reset++;
             }
         }
+        if (stopReceiver) ScheduleStop(code, run);
         return reset;
+    }
+
+    /// <summary>
+    /// The transfer is over without this receiver becoming the server (the kernel disarmed it or its lease ran out, the
+    /// owner killed everything or withdrew the permission, the source cancelled): stop the receiver unless it was promoted.
+    /// Runs in the background; <see cref="Settled"/> completes when it did.
+    /// </summary>
+    public void ScheduleStop(string reason, Task? after = null)
+    {
+        if (!Supported || Layout?.Marker() is null) return;
+        lock (_gate)
+        {
+            var before = _stops;
+            _stops = Task.Run(async () =>
+            {
+                try { await before; } catch { }
+                if (after is not null)
+                {
+                    try { await after.WaitAsync(TimeSpan.FromSeconds(30), _life.Token); } catch { }
+                }
+                try { await StopUnpromotedReceiverAsync(reason, _life.Token); }
+                catch (Exception error) when (error is not OperationCanceledException)
+                {
+                    _log.Warn($"Stopping the receiver ({reason}) failed: {error.GetType().Name}.");
+                }
+            });
+        }
+    }
+
+    /// <summary>Completes when the stops scheduled so far have run (tests wait on it).</summary>
+    public Task Settled
+    {
+        get
+        {
+            lock (_gate) return _stops;
+        }
+    }
+
+    /// <summary>
+    /// Stops and disables the receiver's <c>redleaf.service</c> so a transfer that did not complete leaves no fresh,
+    /// unclaimed RedLeaf running on the default ports; the installed files stay, so the next prepare-receiver of the same
+    /// version starts it again. Only the receiver this node installed (its marker, its unit, no foreign installation)
+    /// and only while <see cref="ReceiverPromotion"/> reads it as unpromoted and unclaimed; whenever that is in doubt it
+    /// does nothing and logs why. Idempotent. True when it stopped a running receiver.
+    /// </summary>
+    public async Task<bool> StopUnpromotedReceiverAsync(string reason, CancellationToken ct = default)
+    {
+        if (!Supported || Layout is not { } layout || layout.Marker() is null || !File.Exists(layout.UnitFile)) return false;
+        if (layout.ForeignInstallation() is not null)
+        {
+            _log.Info($"Receiver left running ({reason}): its service belongs to another RedLeaf.");
+            return false;
+        }
+        await _receiverGate.WaitAsync(ct);
+        try
+        {
+            var probe = await _runner.ProbeAsync(_options.ReceiverBase, ct);
+            var verdict = ReceiverPromotion.Assess(layout, probe);
+            if (!verdict.MayStop)
+            {
+                _log.Info($"Receiver left as it is ({reason}): {verdict.Reason}.");
+                return false;
+            }
+            if (!await _runner.SetReceiverRunningAsync(layout, false, ct))
+            {
+                _log.Warn($"The receiver RedLeaf could not be stopped ({reason}).");
+                _audit.Record("transfer", "receiver-stop", "failed", reason);
+                return false;
+            }
+            _log.Info($"The receiver RedLeaf was stopped and disabled ({reason}; {verdict.Reason}); its files stay for a retry.");
+            _audit.Record("transfer", "receiver-stop", "stopped", reason);
+            return true;
+        }
+        finally
+        {
+            _receiverGate.Release();
+        }
     }
 
     public async ValueTask DisposeAsync()

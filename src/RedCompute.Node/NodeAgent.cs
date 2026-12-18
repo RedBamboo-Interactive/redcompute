@@ -290,6 +290,8 @@ public sealed class NodeAgent : IAsyncDisposable
             _env.Log.Error(error.Message);
         }
         _runtimes.StartHealthLoop(_env.RuntimeProbeInterval);
+        // The owner may have withdrawn the permission while no agent ran (install --disallow-leaf-transfer).
+        if (!_transfer.Allowed) _transfer.ScheduleStop("transfer not allowed");
 
         while (!ct.IsCancellationRequested)
         {
@@ -469,6 +471,13 @@ public sealed class NodeAgent : IAsyncDisposable
 #endif
         client.StatusChanged += (status, reason) => OnClientStatus(client, status, reason);
         client.SessionStarted += PushStoreAsync;
+        // Disarm: the kernel's arm lease ended or was withdrawn, or the owner withdrew the permission, so this new session
+        // does not list leaf.transfer.v1: a receiver this node prepared that was not promoted must not keep running.
+        client.SessionStarted += session =>
+        {
+            if (!session.HasFeature(LinkFeatures.LeafTransferV1)) _transfer.ResetAll("transfer_not_armed", "The server no longer arms a transfer on this node.");
+            return Task.CompletedTask;
+        };
 
         using var run = CancellationTokenSource.CreateLinkedTokenSource(ct);
         lock (_gate)
@@ -715,7 +724,7 @@ public sealed class NodeAgent : IAsyncDisposable
             if (_transfer.Layout?.Marker() is null)
                 throw new NodeCommandException("receiver_not_prepared", "This node prepared no receiving RedLeaf on this machine.", NodeExitCodes.Refused);
             lock (_gate) _linkRun?.Cancel();
-            _transfer.ResetAll("node_retired", "This machine became the Leaf's server.");
+            _transfer.ResetAll("node_retired", "This machine became the Leaf's server.", stopReceiver: false);
             await _runtimes.StopAllManagedAsync(PromotedReason);
             await NodeLifecycle.ForgetAsync(_env, pairing, PromotedReason, callServer: false, ct);
             _env.Log.Info($"This machine became its Leaf's server: the node pairing {pairing.NodeId} ended.");

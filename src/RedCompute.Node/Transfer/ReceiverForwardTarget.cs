@@ -104,9 +104,22 @@ internal sealed class ReceiverForwardTarget(TransferHost host, HttpMessageHandle
             foreach (var value in values) headers.Add(new(lower, value));
         }
         host.Log.Info(LeafTransferRedaction.Describe(open.Path, operation, bytes, (int)response.StatusCode, "forwarded"));
-        return new ForwardUpstreamResponse((int)response.StatusCode, headers, await response.Content.ReadAsStreamAsync(ct), response);
+        // A cancel the receiver accepted ends the transfer: once its answer is out, the receiver (never promoted: the
+        // journal says so) is stopped. A refused cancel (409: past the grant) stops nothing.
+        var cancelled = restore && operation == "cancel" && response.IsSuccessStatusCode;
+        return new ForwardUpstreamResponse((int)response.StatusCode, headers, await response.Content.ReadAsStreamAsync(ct),
+            new AfterResponse(response, cancelled ? () => host.ScheduleStop("transfer cancelled") : null));
     }
 
     public Task<WebSocket> ConnectAsync(ForwardOpen open, ForwardDecision decision, CancellationToken ct)
         => throw new ForwardTargetException(ForwardErrorCodes.RouteNotAllowed, "A transfer forward carries no WebSocket.");
+
+    private sealed class AfterResponse(HttpResponseMessage response, Action? after) : IDisposable
+    {
+        public void Dispose()
+        {
+            response.Dispose();
+            after?.Invoke();
+        }
+    }
 }
