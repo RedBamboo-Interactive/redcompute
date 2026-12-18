@@ -97,6 +97,34 @@ public sealed class ModelDigestEndpointTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task A_plan_saved_through_the_provider_settings_form_reaches_the_digest()
+    {
+        // Leaf's provider form saves a field as PUT /compute/settings/capability/ai-session/provider/{name}
+        // with {"extra":{...}}: RedCompute's provider config holds it (as a JsonElement), the entity does not.
+        var config = new RedComputeConfig { RedLeafUrl = "http://redleaf.invalid" };
+        using var relayed = JsonDocument.Parse("{\"subscriptionPlan\":\"chatgpt-pro-200-codex\"}");
+        config.Capabilities["ai-session"] = new CapabilityConfig
+        {
+            Providers =
+            {
+                ["codex"] = new ProviderConfig
+                {
+                    Type = "Codex",
+                    Extra = new Dictionary<string, object?> { ["subscriptionPlan"] = relayed.RootElement.GetProperty("subscriptionPlan").Clone() },
+                },
+            },
+        };
+        await using var host = await DigestHost.StartAsync(new ModelDigestService(new CannedUpstreams()), config: config);
+
+        var digest = await host.GetDigestAsync();
+
+        var plan = Entry(digest, "codex-default", "deep")["plan"]!;
+        Assert.Equal("chatgpt-pro-200-codex", plan["slug"]!.GetValue<string>());
+        Assert.Equal("ChatGPT Pro $200", plan["label"]!.GetValue<string>());
+        Assert.Equal(919.37, plan["weeklyApiValueUsd"]!.GetValue<double>());
+    }
+
+    [Fact]
     public async Task A_caller_without_a_user_gets_no_account_pace()
     {
         var usage = new StubUsage("claude-code", usedPercent: 66, resetsIn: TimeSpan.FromHours(5));
@@ -156,9 +184,9 @@ public sealed class ModelDigestEndpointTests(ITestOutputHelper output)
         }
 
         public static async Task<DigestHost> StartAsync(ModelDigestService digest, IProviderUsageSource? usage = null,
-            bool signedIn = true, bool configured = true)
+            bool signedIn = true, bool configured = true, RedComputeConfig? config = null)
         {
-            var config = new RedComputeConfig { RedLeafUrl = "http://redleaf.invalid" };
+            config ??= new RedComputeConfig { RedLeafUrl = "http://redleaf.invalid" };
             var log = new Action<string, Guid?>((_, _) => { });
             var catalog = new HttpClient(new FakeRedLeaf());
             var providers = new ProviderConfigService(config, log, catalog);
@@ -309,7 +337,8 @@ public sealed class ModelDigestEndpointTests(ITestOutputHelper output)
                     """,
                 ModelDigestService.WokeyUsageUrl => """
                     {"data":{"plans":[{"slug":"claude-max-20x","status":"published","current":{"apiUsd":{"p50":1973.97},"accounts":25,
-                      "periodStart":"2026-12-07T04:18:08Z","periodEnd":"2026-12-14T04:18:08Z"}}]}}
+                      "periodStart":"2026-12-07T04:18:08Z","periodEnd":"2026-12-14T04:18:08Z"}},
+                      {"slug":"chatgpt-pro-200-codex","status":"published","current":{"apiUsd":{"p50":919.37196},"accounts":9}}]}}
                     """,
                 ModelDigestService.WokeyAntigravityUrl => File.ReadAllText(
                     Path.Combine(AppContext.BaseDirectory, "Fixtures", "model-digest", "antigravity-limits.html")),

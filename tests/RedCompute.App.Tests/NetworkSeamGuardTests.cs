@@ -52,6 +52,9 @@ public sealed class NetworkSeamGuardTests
         ("the generic proxy's fallback client, for a proxy provider that is not an IServiceProxyClient (each host-served one passes its own)", [
             "RedCompute.App.Api.StreamingProxy",
         ]),
+        ("the model digest's public sources: fixed BenchLM.ai and Wokey HTTPS URLs on the internet, never a host's service, with cookies and redirects disabled", [
+            "RedCompute.App.Services.ModelDigest.ModelDigestService",
+        ]),
         ("the kernel and the public release feed, never a node", [
             "RedCompute.App.Services.Nodes.NodeAgentRelease",
             "RedCompute.App.Services.ProviderConfigService",
