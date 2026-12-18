@@ -775,7 +775,7 @@ public sealed class LeafTransferHostTests : AssetStoreRig
         Assert.Empty(_runner.Toggles);
     }
 
-    private string JournalFile => Path.Combine(Layout.DataRoot(), ".leaf-move", "restore.json");
+    private string JournalFile => ReceiverPromotion.JournalFile(Layout.DataRoot());
 
     private void WriteJournal(string json)
     {

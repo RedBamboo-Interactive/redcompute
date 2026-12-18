@@ -313,11 +313,29 @@ It only ever touches the unit this node installed: the node's marker exists, `re
 **Promoted is never stopped, and the node decides from the receiver's own state, not from the source.** It stops only
 when all of these hold, and in any doubt it does nothing and logs why: the receiver answers `GET /api/setup/status` as
 a RedLeaf whose state is `setup` or `needs_admin` (not `ready`, i.e. not claimed); there is no `.leaf-move-return`
-journal; and its Leaf Move journal (`<receiver data root>/.leaf-move/restore.json`) is absent or in `staging`, `ready`,
-`failed` or `cancelled` with `cutover.accepted` not true and no `cutover.acceptedGrant`. A journal in `armed`,
-`applying`, `applied`, `quiet`, `rolling_back` or `discarding_portable`, an accepted writer grant, a claimed receiver,
-an unreadable journal, or a receiver that does not answer all mean "leave it". The retirement of this node on promotion
-(section 9) never stops it. A stop is idempotent, audited (`receiver-stop`) and logged.
+journal; there is no `<receiver data root>/.leaf-move` folder at all, or its Leaf Move journal is present and in
+`staging`, `ready`, `failed` or `cancelled` with `cutover.accepted` not true and no `cutover.acceptedGrant`.
+
+The journal is **`<receiver data root>/.leaf-move/offsite-staging/restore.json`** (W15). RedLeaf's `LeafMoveJournal`
+builds an `OffsiteStaging` over `<data root>/.leaf-move` (its *backups directory*), whose root is that folder's
+`offsite-staging` (`OffsiteStaging.FolderName`), and writes `restore.json` there; a hand-back uses the same layout under
+`.leaf-move-return`. (Earlier versions of this node read `.leaf-move/restore.json`, which RedLeaf never writes, so the
+journal guard never ran and only the setup state protected the receiver.) A `.leaf-move` folder **without** that journal
+is not "fresh": some Leaf Move activity happened and its state cannot be read, so the node leaves the receiver and logs
+why. A journal in `armed`, `applying`, `applied`, `quiet`, `rolling_back` or `discarding_portable`, an accepted writer
+grant, a claimed receiver, an unreadable journal, or a receiver that does not answer all mean "leave it". The setup state
+is a second, independent guard: only `setup` and `needs_admin` read as unclaimed; `starting`, `migrating`, `relocating`,
+`recovery`, `ready` and an unknown or unanswered state all mean "leave it", which covers a receiver that is applying,
+quiet-starting or just promoted. The retirement of this node on promotion (section 9) never stops it. A stop is
+idempotent, audited (`receiver-stop`) and logged.
+
+**Can a disarm fire after the grant?** Yes. The arm is a lease (`NodeTransferArming`, 1 minute to 1 hour, default 15
+minutes) that only the kernel renews, and in the offline window the source kernel is stopped, so nobody renews it: it
+expires on the RedCompute server, the node's link renegotiates without `leaf.transfer.v1`, and the node runs
+`StopUnpromotedReceiverAsync` while the receiver may be applying or accepting the grant. Nothing in the disarm path knows
+the source's progress, so the guard above is the only protection; it must (and, with the journal read at the real path,
+does) refuse for every journal state from `armed` on and for any accepted grant, and the setup state refuses for the
+states the receiver reports meanwhile.
 
 The next `transfer.prepare-receiver` of the same version finds the receiver installed: it enables and starts the unit
 again (`enable --now`), waits until it answers (up to 3 minutes), and answers `succeeded`/`ready` without downloading

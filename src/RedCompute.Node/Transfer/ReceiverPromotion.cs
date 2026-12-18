@@ -10,8 +10,10 @@ public sealed record ReceiverStopVerdict(bool MayStop, string Reason);
 /// Decides, from the receiver's own state, whether it is still the fresh, unclaimed RedLeaf leaf-node installed or has
 /// become (or is becoming) the Leaf's server. A receiver that accepted the source's writer grant, or is applying,
 /// applied or quiet, or was claimed, is the new server and is never stopped. The evidence is read, never asked of the
-/// source: the receiver's Leaf Move journal (<c>&lt;data root&gt;/.leaf-move/restore.json</c>, RedLeaf's
-/// <c>LeafMoveJournal</c>) and its setup status. It fails safe: anything unreadable, unknown or contradictory says
+/// source: the receiver's Leaf Move journal (<c>&lt;data root&gt;/.leaf-move/offsite-staging/restore.json</c>: RedLeaf's
+/// <c>LeafMoveJournal</c> keeps it in an <c>OffsiteStaging</c> whose backups directory is <c>&lt;data root&gt;/.leaf-move</c>,
+/// so its root is that folder's <c>offsite-staging</c>; a hand-back uses <c>.leaf-move-return</c> the same way) and its
+/// setup status. It fails safe: anything unreadable, unknown or contradictory says
 /// "do not stop".
 /// </summary>
 public static class ReceiverPromotion
@@ -22,6 +24,18 @@ public static class ReceiverPromotion
     /// <summary>RedLeaf's setup states of a receiver nobody claimed (<c>ready</c> means claimed).</summary>
     private static readonly string[] Unclaimed = ["setup", "needs_admin"];
 
+    /// <summary>RedLeaf's <c>LeafMoveJournal</c> folder of a restore (the backups directory of its staging).</summary>
+    public const string MoveFolder = ".leaf-move";
+
+    /// <summary>The folder of a hand-back (return) journal.</summary>
+    public const string ReturnFolder = ".leaf-move-return";
+
+    /// <summary>RedLeaf's <c>OffsiteStaging.FolderName</c>, under either journal folder.</summary>
+    public const string StagingFolder = "offsite-staging";
+
+    /// <summary>Where RedLeaf writes the restore journal of a receiver whose data root is <paramref name="dataRoot"/>.</summary>
+    public static string JournalFile(string dataRoot) => Path.Combine(dataRoot, MoveFolder, StagingFolder, "restore.json");
+
     public static ReceiverStopVerdict Assess(ReceiverLayout layout, ReceiverProbe probe)
     {
         if (!probe.Answers) return new(false, "the receiver does not answer, so its state cannot be read");
@@ -31,10 +45,13 @@ public static class ReceiverPromotion
         try
         {
             var root = layout.DataRoot();
-            if (Directory.Exists(Path.Combine(root, ".leaf-move-return")))
+            if (Directory.Exists(Path.Combine(root, ReturnFolder)))
                 return new(false, "the receiver has a return journal");
-            var file = Path.Combine(root, ".leaf-move", "restore.json");
-            if (!File.Exists(file)) return new(true, "no restore journal: a fresh unclaimed receiver");
+            var file = JournalFile(root);
+            if (!File.Exists(file))
+                return Directory.Exists(Path.Combine(root, MoveFolder))
+                    ? new(false, "the receiver has a Leaf Move folder but no restore journal in it, so its state cannot be read")
+                    : new(true, "no Leaf Move folder: a fresh unclaimed receiver");
             var journal = JsonNode.Parse(File.ReadAllText(file)) as JsonObject;
             var state = Member(journal, "state")?.GetValue<string>();
             if (state is null || !BeforeGrant.Contains(state, StringComparer.Ordinal))
