@@ -280,6 +280,46 @@ public sealed class LeafNodeReleaseTests
         Assert.True(script.IndexOf("  check_public_dns\n", StringComparison.Ordinal) > 0);
     }
 
+    // The decision embedded in check_public_dns: stdin is `ip -j address show scope global`, argv[1] the getent answers.
+    // Exit 0 = accept, 1 = "does not match this server".
+    [Theory]
+    [InlineData("127.0.1.1", 0)]                      // only the hosts-file loopback: HTTPS proves the route later
+    [InlineData("127.0.1.1 93.184.216.34", 0)]         // loopback plus the matching global answer
+    [InlineData("93.184.216.34", 0)]
+    [InlineData("93.184.216.99", 1)]                   // a global answer that is not this server
+    [InlineData("127.0.1.1 93.184.216.99", 1)]         // loopback does not excuse a wrong global answer
+    [InlineData("::1 fe80::1 127.0.1.1", 0)]
+    [InlineData("2606:2800:220:1::99", 1)]         // same IP version, global, not this server
+    public void The_dns_check_compares_only_global_answers(string answers, int expectedExit)
+    {
+        var script = File.ReadAllText(Path.Combine(RepositoryRoot(), "release", "leaf-node", "leaf-node-install.sh"));
+        var open = script.IndexOf("python3 -I -c '\n", StringComparison.Ordinal) + "python3 -I -c '\n".Length;
+        var close = script.IndexOf("\n' \"$answers\"", open, StringComparison.Ordinal);
+        Assert.True(open > 0 && close > open);
+        var python = new[] { "python3", "python" }.FirstOrDefault(name => Run(name, ["--version"], "") is (0, _));
+        if (python is null) return; // no interpreter on this machine
+        var ip = """[{"addr_info":[{"local":"93.184.216.34"},{"local":"2606:2800:220:1::10"}]}]""";
+        var result = Run(python, ["-I", "-c", script[open..close], answers], ip)!.Value;
+        Assert.Equal(expectedExit, result.Exit);
+    }
+
+    private static (int Exit, string Output)? Run(string file, string[] args, string stdin)
+    {
+        try
+        {
+            var start = new ProcessStartInfo(file) { RedirectStandardInput = true, RedirectStandardOutput = true,
+                RedirectStandardError = true, UseShellExecute = false };
+            foreach (var arg in args) start.ArgumentList.Add(arg);
+            using var process = Process.Start(start)!;
+            process.StandardInput.Write(stdin);
+            process.StandardInput.Close();
+            var output = process.StandardOutput.ReadToEnd() + process.StandardError.ReadToEnd();
+            process.WaitForExit();
+            return (process.ExitCode, output);
+        }
+        catch (System.ComponentModel.Win32Exception) { return null; }
+    }
+
     [Fact]
     public void The_windows_installer_verifies_before_it_installs_and_never_pairs()
     {

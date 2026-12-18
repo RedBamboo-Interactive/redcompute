@@ -84,7 +84,9 @@ def public(addresses):
 
 local = public(info["local"] for link in json.load(sys.stdin)
                for info in link.get("addr_info", ()) if "local" in info)
-resolved = {ipaddress.ip_address(value) for value in sys.argv[1].split()}
+# Only global answers say anything about the public route: a hosts-file loopback (127.0.1.1 for the own
+# hostname of this machine) or a link-local answer is ignored, and with none left HTTPS proves the route later.
+resolved = public(value.split("%")[0] for value in sys.argv[1].split())
 for version in (4, 6):
     own = {address for address in local if address.version == version}
     if own and any(address.version == version and address not in own for address in resolved):
