@@ -171,6 +171,34 @@ public sealed class KeptRuntimeTests : IAsyncLifetime
         Assert.DoesNotContain("RAW-DECISION-STATE", Shared(_home.Paths.RuntimeLog("kev")));
     }
 
+    [Fact]
+    public async Task Kev_reports_the_model_and_revisions_it_serves()
+    {
+        const string revision = "1111111111111111111111111111111111111111", baseRevision = "22222222222222222222222222222222abcdef22";
+        var commands = new NodeCommands(_home.Environment(), new StringWriter());
+        Assert.Equal(NodeExitCodes.Usage, await commands.RunAsync(["runtime", "add", "kev-local-quality", "--attach", "http://127.0.0.1:18009",
+            "--revision", "main", "--id", "loose"], default));
+        Assert.Equal(NodeExitCodes.Usage, await commands.RunAsync(["runtime", "add", "kev-local-quality", "--attach", "http://127.0.0.1:18009",
+            "--base-revision", baseRevision.ToUpperInvariant(), "--id", "loose"], default));
+        // Attached too: it describes what that Kev serves.
+        Assert.Equal(NodeExitCodes.Ok, await commands.RunAsync(["runtime", "add", "kev-local-quality", "--attach", "http://127.0.0.1:18009",
+            "--model", "kev-latest", "--revision", revision, "--calibration", "cal-7", "--base-revision", baseRevision, "--id", "kev"], default));
+
+        var manager = Manager();
+        var entry = RuntimeManager.Json(manager.Status("kev")!);
+        Assert.Equal("""{"name":"kev-latest","revision":"1111111111111111111111111111111111111111","calibrationRevision":"cal-7","baseRevision":"22222222222222222222222222222222abcdef22"}""",
+            entry["model"]!.ToJsonString());
+        // Other kinds and a Kev that names nothing carry no model member.
+        new RuntimeRegistry(_home.Host, _home.Paths).Add(Speech() with { Model = "Qwen/Qwen3-TTS", ModelRevision = revision });
+        new RuntimeRegistry(_home.Host, _home.Paths).Add(new RuntimeRegistration
+        {
+            Id = "kev2", Kind = RuntimeKinds.Kev, Managed = HostRuntimeManagement.Attach, Port = 18010,
+        });
+        await manager.ReloadAsync();
+        Assert.False(RuntimeManager.Json(manager.Status("tts")!).ContainsKey("model"));
+        Assert.False(RuntimeManager.Json(manager.Status("kev2")!).ContainsKey("model"));
+    }
+
     private static string Shared(string path)
     {
         if (!File.Exists(path)) return "";

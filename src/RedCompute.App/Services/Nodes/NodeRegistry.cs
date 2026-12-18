@@ -881,20 +881,27 @@ public sealed class NodeRegistry : INodeRegistry
     /// <summary>A runtime as the cache keeps it: the node's own wire shape, so it is read back by the same parser.</summary>
     internal sealed record CachedRuntime(string Id, string Kind, string Label, string Managed, bool Enabled, string Status,
         string? StatusDetail, string? Version, string? Accelerator, IReadOnlyList<string>? Capabilities, IReadOnlyList<int>? Ports,
-        DateTimeOffset? StartedAt)
+        DateTimeOffset? StartedAt, CachedRuntimeModel? Model = null)
     {
         public static CachedRuntime From(HostRuntime runtime) => new(runtime.Id, runtime.Kind, runtime.Label,
             runtime.Managed == HostRuntimeManagement.Spawn ? "spawn" : "attach", runtime.Enabled,
             runtime.Status.ToString().ToLowerInvariant(), runtime.StatusDetail, runtime.Version, runtime.Accelerator,
-            runtime.Capabilities, runtime.Ports, runtime.StartedAt);
+            runtime.Capabilities, runtime.Ports, runtime.StartedAt,
+            runtime is { Model: null, ModelRevision: null, CalibrationRevision: null, BaseModelRevision: null }
+                ? null
+                : new CachedRuntimeModel(runtime.Model, runtime.ModelRevision, runtime.CalibrationRevision, runtime.BaseModelRevision));
 
         public Dictionary<string, object?> ToJson() => new()
         {
             ["id"] = Id, ["kind"] = Kind, ["label"] = Label, ["managed"] = Managed, ["enabled"] = Enabled, ["status"] = Status,
             ["statusDetail"] = StatusDetail, ["version"] = Version, ["accelerator"] = Accelerator,
             ["capabilities"] = Capabilities ?? [], ["ports"] = Ports ?? [], ["startedAt"] = StartedAt?.ToString("O"),
+            ["model"] = Model,
         };
     }
+
+    /// <summary>Kev's <c>model</c> as the node reported it (the wire's member names).</summary>
+    internal sealed record CachedRuntimeModel(string? Name, string? Revision, string? CalibrationRevision, string? BaseRevision);
 }
 
 /// <summary>

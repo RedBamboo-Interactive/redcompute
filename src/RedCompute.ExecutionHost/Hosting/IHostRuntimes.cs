@@ -27,6 +27,20 @@ public sealed record HostRuntime(
     DateTimeOffset? StartedAt)
 {
     public string? Version { get; init; }
+
+    /// <summary>
+    /// kev-local-quality: the model the runtime serves and its pinned revisions (Kev's <c>Model</c>,
+    /// <c>ModelRevision</c>, <c>CalibrationRevision</c>, <c>BaseModelRevision</c>), as its node knows them. A former node
+    /// zero carried them from its own config (transfer slice 1b), so the new server records the revision the old PC
+    /// actually runs. Null: the node does not say.
+    /// </summary>
+    public string? Model { get; init; }
+
+    public string? ModelRevision { get; init; }
+
+    public string? CalibrationRevision { get; init; }
+
+    public string? BaseModelRevision { get; init; }
 }
 
 /// <summary>

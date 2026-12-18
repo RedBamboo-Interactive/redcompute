@@ -869,11 +869,34 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
                     SessionRuntimeProtocol.ScratchFinalizationCapability]
                 : RuntimeKinds.Capabilities(registration.Kind),
             [registration.Port],
-            entry.Alive || !entry.Managed ? entry.StartedAt : null);
+            entry.Alive || !entry.Managed ? entry.StartedAt : null)
+        {
+            Model = registration.Kind == RuntimeKinds.Kev ? registration.Model : null,
+            ModelRevision = registration.Kind == RuntimeKinds.Kev ? registration.ModelRevision : null,
+            CalibrationRevision = registration.Kind == RuntimeKinds.Kev ? registration.CalibrationRevision : null,
+            BaseModelRevision = registration.Kind == RuntimeKinds.Kev ? registration.BaseModelRevision : null,
+        };
     }
 
-    /// <summary>A <c>runtime.list</c> entry (design 2.4).</summary>
-    public static JsonObject Json(HostRuntime runtime) => new()
+    /// <summary>
+    /// A <c>runtime.list</c> entry (design 2.4). Kev adds <c>model {name, revision, calibrationRevision,
+    /// baseRevision}</c> when its registration names any (slice 1b).
+    /// </summary>
+    public static JsonObject Json(HostRuntime runtime)
+    {
+        var json = ListEntry(runtime);
+        if (runtime is { Model: null, ModelRevision: null, CalibrationRevision: null, BaseModelRevision: null }) return json;
+        json["model"] = new JsonObject
+        {
+            ["name"] = runtime.Model,
+            ["revision"] = runtime.ModelRevision,
+            ["calibrationRevision"] = runtime.CalibrationRevision,
+            ["baseRevision"] = runtime.BaseModelRevision,
+        };
+        return json;
+    }
+
+    private static JsonObject ListEntry(HostRuntime runtime) => new()
     {
         ["id"] = runtime.Id,
         ["kind"] = runtime.Kind,

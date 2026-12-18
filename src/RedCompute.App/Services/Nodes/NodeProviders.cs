@@ -210,6 +210,7 @@ public sealed class RemoteNodeProvider : IPluginProvider, IServiceProxyClient
         Kind = runtime.Kind;
         BoundAccelerator = runtime.Accelerator;
         BoundPort = runtime.Ports.Count > 0 ? runtime.Ports[0] : null;
+        BoundModel = (runtime.Model, runtime.ModelRevision, runtime.CalibrationRevision, runtime.BaseModelRevision);
     }
 
     public string NodeId { get; }
@@ -218,13 +219,17 @@ public sealed class RemoteNodeProvider : IPluginProvider, IServiceProxyClient
     private string? BoundAccelerator { get; }
     private int? BoundPort { get; }
 
+    /// <summary>Kev's reported model and revisions the provider was built with: a change rebuilds it (slice 1b).</summary>
+    private (string?, string?, string?, string?) BoundModel { get; }
+
     /// <summary>The plugin's provider this wraps (tests and diagnostics).</summary>
     internal IPluginProvider Inner => _inner;
 
     /// <summary>True while this instance still matches what the node reports for its runtime.</summary>
     internal bool Serves(HostRuntime runtime)
         => runtime.Id == RuntimeId && runtime.Kind == Kind && runtime.Accelerator == BoundAccelerator
-           && (runtime.Ports.Count > 0 ? runtime.Ports[0] : (int?)null) == BoundPort;
+           && (runtime.Ports.Count > 0 ? runtime.Ports[0] : (int?)null) == BoundPort
+           && (runtime.Model, runtime.ModelRevision, runtime.CalibrationRevision, runtime.BaseModelRevision) == BoundModel;
 
     /// <summary>The runtime as the node last reported it, or null once it no longer does.</summary>
     public HostRuntime? Runtime => _nodes.RuntimesOf(NodeId).FirstOrDefault(runtime => runtime.Id == RuntimeId);
@@ -402,7 +407,7 @@ public sealed class RemoteNodeProvider : IPluginProvider, IServiceProxyClient
 /// The config a remote node's provider is built from (design 3.1): never node zero's machine settings. It is an
 /// allowlist, stricter than the design's strip list: the type, the display name, the timeouts and the tuning keys
 /// that start with <c>_</c> (<c>_pollTimeoutSeconds</c>), plus what the node's report says (the runtime's first port
-/// as <c>BackendPort</c>, its accelerator as <c>AcceleratorId</c>). Paths, <c>Host</c>, <c>WslDistro</c>, the
+/// as <c>BackendPort</c>, its accelerator as <c>AcceleratorId</c>, Kev's model and revisions over node zero's). Paths, <c>Host</c>, <c>WslDistro</c>, the
 /// <c>*Directory</c> keys, launch commands, endpoints, API keys and fixed job costs are never copied.
 /// </summary>
 public static class RemoteProviderConfig
@@ -420,6 +425,7 @@ public static class RemoteProviderConfig
         if (nodeZero?.Extra is { } source)
             foreach (var (key, value) in source)
                 if ((key.StartsWith('_') && key.Length > 1) || (isKev && key == "BaseModelRevision")) extra[key] = value;
+        if (isKev && runtime.BaseModelRevision is { } baseRevision) extra["BaseModelRevision"] = baseRevision;
         // A runtime with no reported accelerator gets a gate of its own, never node zero's cuda:0.
         extra["AcceleratorId"] = runtime.Accelerator ?? $"runtime-{runtime.Id}";
         return new ProviderConfig
@@ -430,9 +436,11 @@ public static class RemoteProviderConfig
             TimeoutSeconds = nodeZero?.TimeoutSeconds,
             BackendPort = runtime.Ports.Count > 0 ? runtime.Ports[0] : null,
             Endpoint = isKev && runtime.Ports.Count > 0 ? $"http://127.0.0.1:{runtime.Ports[0]}" : null,
-            Model = isKev ? nodeZero?.Model : null,
-            ModelRevision = isKev ? nodeZero?.ModelRevision : null,
-            CalibrationRevision = isKev ? nodeZero?.CalibrationRevision : null,
+            // What the node's Kev serves, as it reports it (a former node zero's own config, slice 1b), else this
+            // server's config: a decision records the revision that actually ran.
+            Model = isKev ? runtime.Model ?? nodeZero?.Model : null,
+            ModelRevision = isKev ? runtime.ModelRevision ?? nodeZero?.ModelRevision : null,
+            CalibrationRevision = isKev ? runtime.CalibrationRevision ?? nodeZero?.CalibrationRevision : null,
             Extra = extra,
         };
     }

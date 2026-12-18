@@ -35,6 +35,10 @@ public static class RuntimeKinds
         SessionRuntimeProtocol.Kind => [SessionRuntimeProtocol.Kind, SessionRuntimeProtocol.BindingMoveCapability],
         _ => [],
     };
+
+    /// <summary>A pinned revision: a lower-case 40-character hexadecimal commit SHA (Kev's rule).</summary>
+    public static bool IsCommitSha(string? value)
+        => value is { Length: 40 } && value.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
 }
 
 /// <summary>
@@ -87,10 +91,20 @@ public sealed record RuntimeRegistration
     /// </summary>
     public string? VoicesDirectory { get; init; }
 
-    /// <summary>tts-local, stt-local: <c>server.py --model</c> and <c>--revision</c>, as node zero's provider passed them.</summary>
+    /// <summary>
+    /// tts-local, stt-local: <c>server.py --model</c> and <c>--revision</c>, as node zero's provider passed them.
+    /// kev-local-quality: the model it serves and its revision (a lower-case 40-hex commit SHA), reported to the server
+    /// with <see cref="CalibrationRevision"/> and <see cref="BaseModelRevision"/> so its decisions name what ran (slice 1b).
+    /// </summary>
     public string? Model { get; init; }
 
     public string? ModelRevision { get; init; }
+
+    /// <summary>kev-local-quality: the calibration revision node zero's config named.</summary>
+    public string? CalibrationRevision { get; init; }
+
+    /// <summary>kev-local-quality: the base model's revision (a lower-case 40-hex commit SHA).</summary>
+    public string? BaseModelRevision { get; init; }
 
     /// <summary>kev-local-quality: the owner's command that starts the sidecar, and its <c>KEV_MERGE</c>/<c>KEV_DTYPE</c>.</summary>
     public string? LaunchCommand { get; init; }
@@ -142,6 +156,16 @@ public sealed record RuntimeRegistration
         if (Managed == HostRuntimeManagement.Spawn && Kind == RuntimeKinds.ComfyUi && string.IsNullOrWhiteSpace(ServerPath))
             return "A ComfyUI that Leaf Node starts needs --server-path (the folder with main.py); use --attach for one you run yourself.";
         if (Label is { Length: > 80 }) return "A label is at most 80 characters.";
+        if (Kind == RuntimeKinds.Kev)
+        {
+            if (ModelRevision is not null && !RuntimeKinds.IsCommitSha(ModelRevision))
+                return "Kev's --revision is a lower-case 40-character commit SHA.";
+            if (BaseModelRevision is not null && !RuntimeKinds.IsCommitSha(BaseModelRevision))
+                return "Kev's --base-revision is a lower-case 40-character commit SHA.";
+            if (Model is { Length: > 200 } || CalibrationRevision is { Length: > 200 }
+                || (Model + CalibrationRevision).Any(char.IsControl))
+                return "Kev's model and calibration are at most 200 characters, with no control characters.";
+        }
         return null;
     }
 }

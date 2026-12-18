@@ -50,7 +50,7 @@ public static class NodeZeroRuntimePlan
             if (!Uri.TryCreate(provider.Endpoint, UriKind.Absolute, out var endpoint) || !endpoint.IsLoopback || endpoint.Scheme != "http")
                 return null;
             var spawn = !string.IsNullOrWhiteSpace(provider.LaunchCommand);
-            return Registration(kind, endpoint.Port, spawn, accelerator, spawn
+            var kev = spawn
                 ? new JsonObject
                 {
                     ["wslDistro"] = Blank(provider.WslDistro),
@@ -58,7 +58,14 @@ public static class NodeZeroRuntimePlan
                     ["mergeLora"] = bool.TryParse(Extra(provider, "MergeLora"), out var merge) && merge,
                     ["dtype"] = Extra(provider, "Dtype"),
                 }
-                : []);
+                : new JsonObject();
+            // What this Kev serves, which its decisions record: the node reports it and the new server uses it over its
+            // own config (section 10.3). A revision that is not a pinned commit is left out, as Kev refuses it.
+            kev["model"] = Short(provider.Model);
+            kev["modelRevision"] = Sha(provider.ModelRevision);
+            kev["calibrationRevision"] = Short(provider.CalibrationRevision);
+            kev["baseModelRevision"] = Sha(Extra(provider, "BaseModelRevision"));
+            return Registration(kind, endpoint.Port, spawn, accelerator, kev);
         }
         if (kind == "comfyui")
         {
@@ -121,6 +128,11 @@ public static class NodeZeroRuntimePlan
     }
 
     private static string? Blank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;
+
+    private static string? Short(string? value)
+        => Blank(value?.Trim()) is { Length: <= 200 } text && !text.Any(char.IsControl) ? text : null;
+
+    private static string? Sha(string? value) => value?.Trim() is { } text && RemoteRuntimeReport.IsCommitSha(text) ? text : null;
 
     internal static string? Extra(ProviderConfig provider, string key)
     {

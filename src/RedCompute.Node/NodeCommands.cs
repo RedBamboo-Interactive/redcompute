@@ -48,6 +48,8 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
                 [--voices-dir <folder>]   (tts-local: your custom voices; also with --attach, with --model)
           leaf-node runtime add kev-local-quality --launch-command "<command>" --port <port> [--wsl <distro>]
                 [--merge-lora] [--dtype bfloat16] [--gpu cuda:0] [--keep-running]
+                [--model <model>] [--revision <sha>] [--calibration <revision>] [--base-revision <sha>]
+                (Kev: what it serves, also with --attach; the server records it with each decision)
           leaf-node runtime add <tts-local|stt-local|kev-local-quality> --attach http://127.0.0.1:<port>
                 (--keep-running: Leaf Node starts it with the agent and again after a crash; any kind it starts)
           leaf-node runtime list | test <id> | enable <id> | disable <id> | remove <id> | start <id> | stop <id>
@@ -611,8 +613,11 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
             UserDirectory = attach ? null : Option("user-dir"),
             DatabaseUrl = attach ? null : Option("database-url"),
             VoicesDirectory = kind == RuntimeKinds.TtsLocal ? Option("voices-dir") : null,
-            Model = attach && kind != RuntimeKinds.TtsLocal ? null : Option("model"),
-            ModelRevision = attach ? null : Option("revision"),
+            // Kev's model and revisions describe what it serves, started here or attached (slice 1b).
+            Model = attach && kind is not (RuntimeKinds.TtsLocal or RuntimeKinds.Kev) ? null : Option("model"),
+            ModelRevision = attach && kind != RuntimeKinds.Kev ? null : Option("revision"),
+            CalibrationRevision = kind == RuntimeKinds.Kev ? Option("calibration") : null,
+            BaseModelRevision = kind == RuntimeKinds.Kev ? Option("base-revision") : null,
             LaunchCommand = attach ? null : Option("launch-command"),
             MergeLora = !attach && options.ContainsKey("merge-lora"),
             Dtype = attach ? null : Option("dtype"),

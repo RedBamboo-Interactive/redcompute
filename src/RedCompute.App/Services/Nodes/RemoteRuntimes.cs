@@ -149,12 +149,38 @@ public static partial class RemoteRuntimeReport
         DateTimeOffset? startedAt = Text("startedAt", 40) is { } started
             && DateTimeOffset.TryParse(started, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var at) ? at : null;
 
-        return new HostRuntime(id!, kind, Clip(Text("label", 200), 80) ?? id!, managed, enabledValue.GetBoolean(), status,
+        var runtime = new HostRuntime(id!, kind, Clip(Text("label", 200), 80) ?? id!, managed, enabledValue.GetBoolean(), status,
             Clip(Text("statusDetail", 1000), 200), accelerator, serves, ports, startedAt)
         {
             Version = Clip(Text("version", 200), 64),
         };
+        return kind == "kev-local-quality" && entry.TryGetProperty("model", out var model) ? WithKevModel(runtime, model) : runtime;
     }
+
+    /// <summary>
+    /// Kev's <c>model {name, revision, calibrationRevision, baseRevision}</c> (transfer slice 1b): what the node's Kev
+    /// serves, which its decisions record. A revision that is not a lower-case 40-hex commit SHA is dropped, and a name
+    /// or calibration over 200 characters or with a control character, so the provider falls back to this server's
+    /// own config for it.
+    /// </summary>
+    private static HostRuntime WithKevModel(HostRuntime runtime, JsonElement model)
+    {
+        if (model.ValueKind != JsonValueKind.Object) return runtime;
+        string? Text(string name)
+            => model.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String && value.GetString() is { } text
+               && text.Length is > 0 and <= 200 && !text.Any(char.IsControl) ? text : null;
+        string? Sha(string name) => Text(name) is { } text && IsCommitSha(text) ? text : null;
+        return runtime with
+        {
+            Model = Text("name"),
+            ModelRevision = Sha("revision"),
+            CalibrationRevision = Text("calibrationRevision"),
+            BaseModelRevision = Sha("baseRevision"),
+        };
+    }
+
+    internal static bool IsCommitSha(string value)
+        => value.Length == 40 && value.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
 
     /// <summary>The status a node spells (<c>running</c>, <c>starting</c>, …), or null for anything else.</summary>
     internal static BackendStatus? Status(string? text) => text switch

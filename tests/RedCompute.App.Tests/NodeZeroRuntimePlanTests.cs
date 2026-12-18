@@ -126,6 +126,33 @@ public sealed class NodeZeroRuntimePlanTests
     }
 
     [Fact]
+    public void Kev_carries_the_model_and_pinned_revisions_it_serves()
+    {
+        var config = Config();
+        var kevConfig = config.Capabilities["decision"].Providers["kev-local-quality"];
+        kevConfig.Model = "kev-latest";
+        kevConfig.ModelRevision = "2629c06a5aeb0feb3b9783bafed17ed8f39ecf5c";
+        kevConfig.CalibrationRevision = "calibration-7";
+        kevConfig.Extra!["BaseModelRevision"] = Json("\"68c46c4b3498877f3ef123c856ecfde50c39f404\"");
+        var kev = Kev(config);
+        Assert.Null(kev.Validate());
+        Assert.Equal(("kev-latest", "2629c06a5aeb0feb3b9783bafed17ed8f39ecf5c", "calibration-7", "68c46c4b3498877f3ef123c856ecfde50c39f404"),
+            (kev.Model, kev.ModelRevision, kev.CalibrationRevision, kev.BaseModelRevision));
+
+        // Attached on node zero: still what it serves. A revision that is not a pinned commit is left out (Kev refuses it),
+        // and the rest is still carried.
+        kevConfig.LaunchCommand = null;
+        kevConfig.ModelRevision = "main";
+        kev = Kev(config);
+        Assert.Null(kev.Validate());
+        Assert.Equal((HostRuntimeManagement.Attach, null, "68c46c4b3498877f3ef123c856ecfde50c39f404"), (kev.Managed, kev.ModelRevision, kev.BaseModelRevision));
+    }
+
+    private static RuntimeRegistration Kev(RedComputeConfig config)
+        => NodeZeroRuntimePlan.Build(config).Select(node => node.Deserialize<RuntimeRegistration>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!)
+            .Single(r => r.Kind == "kev-local-quality");
+
+    [Fact]
     public void A_backend_on_another_machine_or_without_a_port_is_not_carried()
     {
         var config = Config();
