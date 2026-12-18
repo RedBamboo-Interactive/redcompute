@@ -1470,6 +1470,9 @@ public sealed partial class SessionInputQueueStore
             CREATE UNIQUE INDEX IF NOT EXISTS UX_RemoteSessionLifecycleCommands_Start
                 ON RemoteSessionLifecycleCommands(NodeId, RuntimeId, LogicalSessionId, Generation)
                 WHERE Operation = 'Start';
+            CREATE UNIQUE INDEX IF NOT EXISTS UX_RemoteSessionLifecycleCommands_AdoptCarried
+                ON RemoteSessionLifecycleCommands(NodeId, RuntimeId, LogicalSessionId, Generation)
+                WHERE Operation = 'AdoptCarried';
             CREATE TABLE IF NOT EXISTS RemoteSessionInputReceipts (
                 NodeId TEXT NOT NULL, RuntimeId TEXT NOT NULL, LogicalSessionId TEXT NOT NULL, Generation INTEGER NOT NULL,
                 InputUid TEXT NOT NULL, OwnerId TEXT NOT NULL, AccessScope TEXT NOT NULL, PayloadDigest TEXT NOT NULL,

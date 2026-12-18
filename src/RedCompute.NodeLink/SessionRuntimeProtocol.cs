@@ -7,6 +7,12 @@ public static class SessionRuntimeProtocol
     public const string BindingMoveCapability = "ai-session.binding-move.v1";
     public const string ManagedStartCapability = "ai-session.typed-start.v1";
     public const string ScratchFinalizationCapability = "ai-session.scratch-finalization.v1";
+
+    /// <summary>
+    /// The worker resumes the sessions a former node zero ran on this machine (transfer slice 1b,
+    /// <see cref="SessionRuntimeOperation.AdoptCarried"/>): its owner provisioned it with that data root.
+    /// </summary>
+    public const string ResumeCarriedCapability = "ai-session.resume-carried.v1";
     public const string MoveCatalogueScope = "binding-move-catalogue";
     public const string HealthPath = "/ai-session/v1/health";
     public const int MaxExchangeBodyBytes = 2 * 1024 * 1024;
@@ -27,6 +33,7 @@ public static class SessionRuntimeProtocol
             [SessionRuntimeOperation.DiscardMove] = "/ai-session/v1/discard-move",
             [SessionRuntimeOperation.RetireScratch] = "/ai-session/v1/retire-scratch",
             [SessionRuntimeOperation.ResolvePermission] = "/ai-session/v1/resolve-permission",
+            [SessionRuntimeOperation.AdoptCarried] = "/ai-session/v1/adopt-carried",
         };
 
     public static bool IsMoveOperation(SessionRuntimeOperation operation) => operation is SessionRuntimeOperation.PrepareMove

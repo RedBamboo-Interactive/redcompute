@@ -627,7 +627,7 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
         };
     }
 
-    private static bool PortFree(int port)
+    internal static bool PortFree(int port)
     {
         try
         {

@@ -19,6 +19,12 @@ public enum SessionRuntimeOperation
     DiscardMove,
     RetireScratch,
     ResolvePermission,
+
+    /// <summary>
+    /// Takes over a session a former node zero ran on this machine (transfer slice 1b): imports its row from the old
+    /// data root under a new runtime session id with the same native thread, and resumes it.
+    /// </summary>
+    AdoptCarried,
 }
 
 public sealed record SessionRuntimeScope(string NodeId, string RuntimeId, string LogicalSessionId, long Generation,

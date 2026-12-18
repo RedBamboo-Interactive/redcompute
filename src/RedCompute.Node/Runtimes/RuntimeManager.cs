@@ -76,7 +76,7 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
         public DateTimeOffset? RestartAt { get; set; }
         /// <summary>The stop of a group a dead wrapper left, awaited before the next start.</summary>
         public Task? Cleanup { get; set; }
-        public bool Managed => Registration.Managed == HostRuntimeManagement.Spawn;
+        public bool Managed => Registration.Managed == HostRuntimeManagement.Spawn || Registration.NodeRunsWorker;
         public bool Alive => Pid != 0;
     }
 
@@ -141,7 +141,29 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
             MergeLora = runtime.MergeLora,
             Dtype = runtime.Dtype,
         }),
+        SessionRuntimeProtocol.Kind when runtime.NodeRunsWorker => SessionWorker(runtime),
         _ => throw new HostRuntimeException(HostRuntimeException.Unknown, $"No recipe for kind '{runtime.Kind}'."),
+    };
+
+    /// <summary>
+    /// A session worker Leaf Node runs (slice 1b): this machine's RedCompute, on the worker's own data root (its config
+    /// and databases), with no other argument.
+    /// </summary>
+    private HostSpawnSpec SessionWorker(RuntimeRegistration runtime) => new()
+    {
+        FileName = runtime.Executable!,
+        ArgumentList = [],
+        WorkingDirectory = _env.Host.Path(Path.GetDirectoryName(runtime.Executable!)!),
+        EnvironmentOverlay = new Dictionary<string, string>
+        {
+            [Core.Storage.ComputeStorage.DataRootVariable] = NodeCommands.WorkerRoot(_env, runtime.Id),
+        },
+        CreateNoWindow = true,
+        UseShellExecute = false,
+        StandardOutput = StdioMode.Pipe,
+        StandardError = StdioMode.Pipe,
+        Containment = ContainmentMode.None,
+        OwnerLabel = "session-worker",
     };
 
     /// <summary>The marker a kind's WSL wrapper prints its process group with, or null.</summary>
@@ -315,7 +337,19 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
     Task<HostRuntime> IHostRuntimes.StopAsync(string id, TimeSpan? grace, CancellationToken ct) => StopAsync(id, RuntimeRequester.Server, grace, ct);
 
     /// <summary>Starts a managed runtime for <paramref name="by"/>, who its audit entry names.</summary>
-    public Task<HostRuntime> StartAsync(string id, RuntimeRequester by, CancellationToken ct = default) => StartCore(id, Reason(by));
+    public Task<HostRuntime> StartAsync(string id, RuntimeRequester by, CancellationToken ct = default)
+    {
+        RefuseServerOnWorker(id, by);
+        return StartCore(id, Reason(by));
+    }
+
+    /// <summary>A session worker stays the owner's for the server, even one Leaf Node runs: it never starts or stops it.</summary>
+    private void RefuseServerOnWorker(string id, RuntimeRequester by)
+    {
+        lock (_gate)
+            if (by == RuntimeRequester.Server && _entries.TryGetValue(id, out var entry) && entry.Registration.NodeRunsWorker)
+                throw new HostRuntimeException(HostRuntimeException.NotManaged, $"'{id}' is a session worker: the server never starts or stops it.");
+    }
 
     private Task<HostRuntime> StartCore(string id, string why)
     {
@@ -467,6 +501,7 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
     /// <summary>Stops a managed runtime for <paramref name="by"/>, who its audit entry names.</summary>
     public async Task<HostRuntime> StopAsync(string id, RuntimeRequester by, TimeSpan? grace = null, CancellationToken ct = default)
     {
+        RefuseServerOnWorker(id, by);
         lock (_gate)
         {
             if (!_entries.TryGetValue(id, out var entry))
@@ -642,7 +677,7 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
     public async Task<(bool Ok, HostRuntime Runtime)> TestAsync(string id, TimeSpan timeout, CancellationToken ct = default)
     {
         var registration = Find(id) ?? throw new HostRuntimeException(HostRuntimeException.Unknown, $"No runtime '{id}' is registered on this node.");
-        if (registration.Managed == HostRuntimeManagement.Attach)
+        if (registration.Managed == HostRuntimeManagement.Attach && !registration.NodeRunsWorker)
         {
             var answered = await _probe(registration, ct);
             await ProbeOnceAsync(ct);
@@ -866,7 +901,8 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
             entry.Status, entry.Detail, registration.Accelerator,
             registration is { Kind: SessionRuntimeProtocol.Kind, ProvisionedSessionWorker: true }
                 ? [.. RuntimeKinds.Capabilities(registration.Kind), SessionRuntimeProtocol.ManagedStartCapability,
-                    SessionRuntimeProtocol.ScratchFinalizationCapability]
+                    SessionRuntimeProtocol.ScratchFinalizationCapability,
+                    .. registration.ResumesCarriedSessions ? [SessionRuntimeProtocol.ResumeCarriedCapability] : Array.Empty<string>()]
                 : RuntimeKinds.Capabilities(registration.Kind),
             [registration.Port],
             entry.Alive || !entry.Managed ? entry.StartedAt : null)

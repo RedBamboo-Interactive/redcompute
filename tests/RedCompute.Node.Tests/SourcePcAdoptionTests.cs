@@ -252,8 +252,24 @@ public sealed class SourcePcAdoptionTests : IAsyncLifetime
         });
         Assert.Equal("invalid_request", spawnedWithoutPath["error"]!.GetValue<string>());
         var sttPort = RuntimeAgentTests.FreePort();
-        var carried = await AskAsync(new JsonObject { ["verb"] = "local-adoption-runtimes", ["runtimes"] = Plan(sttPort) });
+        var nodeZeroRoot = Directory.CreateDirectory(Path.Combine(_home.Root, "node-zero-data")).FullName;
+        var worker = Path.Combine(_home.Root, "RedCompute.exe");
+        File.WriteAllText(worker, "fixture");
+        JsonObject Sessions(string root) => new()
+        {
+            ["dataRoot"] = root, ["executable"] = worker, ["providers"] = new JsonArray("claude-code", "codex"),
+        };
+        var badSessions = await AskAsync(new JsonObject
+        {
+            ["verb"] = "local-adoption-runtimes", ["runtimes"] = Plan(sttPort), ["sessions"] = Sessions(Path.Combine(_home.Root, "none")),
+        });
+        Assert.Equal("invalid_request", badSessions["error"]!.GetValue<string>());
+        var carried = await AskAsync(new JsonObject
+        {
+            ["verb"] = "local-adoption-runtimes", ["runtimes"] = Plan(sttPort), ["sessions"] = Sessions(nodeZeroRoot),
+        });
         Assert.True(carried["ok"]!.GetValue<bool>());
+        Assert.Equal(["claude-code", "codex"], carried["sessions"]!["providers"]!.AsArray().Select(n => n!.GetValue<string>()));
         Assert.Equal(["tts-local", "stt-local"],
             (await AskAsync(new JsonObject { ["verb"] = "local-adoption-describe" }))["pending"]!["carriedRuntimes"]!.AsArray().Select(n => n!.GetValue<string>()));
         Assert.Empty(new Runtimes.RuntimeRegistry(_home.Host, _home.Paths).Load()); // registered only when adopted
@@ -267,13 +283,31 @@ public sealed class SourcePcAdoptionTests : IAsyncLifetime
         await Wait.UntilAsync(() => _home.Environment().StateStore.Load().Pairing is not null
             && !File.Exists(Transfer.CarriedRuntimes.File(_home.Paths)), "the key-proof pairing and its runtimes", 30_000);
 
-        var registered = new Runtimes.RuntimeRegistry(_home.Host, _home.Paths).Load();
+        var all = new Runtimes.RuntimeRegistry(_home.Host, _home.Paths).Load();
+        var registered = all.Where(r => r.Id != Transfer.CarriedRuntimes.WorkerId).ToList();
         Assert.Equal(["stt-local", "tts-local"], registered.Select(r => r.Id));
         Assert.All(registered, r => Assert.Equal(Transfer.CarriedRuntimes.Origin, r.Origin));
         Assert.False(File.Exists(Transfer.CarriedRuntimes.File(_home.Paths)));
         // Paired: the speech server it launched as node zero is started and kept up; the attached one is only reached.
         await Wait.UntilAsync(() => _agent!.Runtimes.Status("tts-local")?.StartedAt is not null, "the kept runtime started");
         Assert.Null(_agent!.Runtimes.Status("stt-local")!.StartedAt);
+
+        // The session worker its Claude Code and Codex sessions need: provisioned with node zero's data root, run and kept
+        // up by Leaf Node, never started or stopped by the server, and listed as taking carried sessions over.
+        var sessions = Assert.Single(all, r => r.Id == Transfer.CarriedRuntimes.WorkerId);
+        Assert.True(sessions is { ProvisionedSessionWorker: true, ResumesCarriedSessions: true, KeepRunning: true, NodeRunsWorker: true });
+        Assert.Equal(worker, sessions.Executable);
+        Assert.Equal(nodeZeroRoot, Transfer.CarriedRuntimes.NodeZeroDataRoot(_home.Environment()));
+        var config = JsonNode.Parse(File.ReadAllText(Path.Combine(NodeCommands.WorkerRoot(_home.Environment(), sessions.Id), "config.json")))!;
+        Assert.Equal(nodeZeroRoot, config["RemoteSessionRuntime"]!["CarriedDataRoot"]!.GetValue<string>());
+        Assert.Equal(["claude-code", "codex"],
+            config["RemoteSessionRuntime"]!["ManagedProviderInstances"]!.AsArray().Select(n => n!.GetValue<string>()));
+        await Wait.UntilAsync(() => _agent!.Runtimes.Status(sessions.Id)?.StartedAt is not null, "the session worker started");
+        Assert.Contains(SessionRuntimeProtocol.ResumeCarriedCapability, _agent!.Runtimes.Status(sessions.Id)!.Capabilities);
+        var refused = await Assert.ThrowsAsync<PluginSdk.Hosting.HostRuntimeException>(() =>
+            _agent.Runtimes.StopAsync(sessions.Id, Runtimes.RuntimeRequester.Server));
+        Assert.Equal(PluginSdk.Hosting.HostRuntimeException.NotManaged, refused.Code);
+        Assert.NotNull(_agent.Runtimes.Status(sessions.Id)!.StartedAt);
     }
 
     [Fact]

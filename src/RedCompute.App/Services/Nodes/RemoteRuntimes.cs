@@ -27,7 +27,8 @@ public static class RemoteRuntimeKinds
         "stt-local" => ["stt"],
         "kev-local-quality" => ["decision"],
         SessionRuntimeProtocol.Kind => [SessionRuntimeProtocol.Kind, SessionRuntimeProtocol.BindingMoveCapability,
-            SessionRuntimeProtocol.ManagedStartCapability, SessionRuntimeProtocol.ScratchFinalizationCapability],
+            SessionRuntimeProtocol.ManagedStartCapability, SessionRuntimeProtocol.ScratchFinalizationCapability,
+            SessionRuntimeProtocol.ResumeCarriedCapability],
         _ => [],
     };
 

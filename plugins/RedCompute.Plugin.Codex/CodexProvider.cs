@@ -13,9 +13,10 @@ namespace RedCompute.Plugin.Codex;
 
 public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEventSource, IJobExtendedProvider,
     ISessionProvider, IIdleSessionParkingProvider, IImageAttachmentSupportProvider, IProviderUsageSource,
-    ICliVersionManagedProvider, ISessionInferenceSettings, IReusableToolFreeCompletionProvider
+    ICliVersionManagedProvider, ISessionInferenceSettings, IReusableToolFreeCompletionProvider, ICarriedSessionProvider
 {
     private readonly string _capabilitySlug;
+    private readonly IExecutionHost _host = LocalExecutionHost.Shared;
     private readonly CodexSessionService _codex;
     private readonly string _defaultSandbox;
     private readonly CodexInteractiveService _interactive;
@@ -104,6 +105,7 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
         _capabilitySlug = capabilitySlug;
         _log = log;
         _jobTracker = jobTracker;
+        _host = host ?? LocalExecutionHost.Shared;
 
         using (var db = new CodexDbContext())
         {
@@ -158,6 +160,59 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
     /// real Codex store or CLI catalog (as ClaudeCodeProvider's equivalent does). Only the
     /// interactive session surface is usable through it.
     /// </summary>
+    /// <summary>
+    /// Transfer ownership, slice 1b: a session this machine ran as node zero, taken over by its session worker. The old
+    /// row (its <c>codex.db</c>, only read) gives the folder, the Codex thread <c>thread/resume</c> continues (it stays in
+    /// this user's Codex home), the model, title, execution profile and developer instructions; the new row is this
+    /// instance's, stopped, with the worker's owner, provider instance and access.
+    /// </summary>
+    public CarriedSessionImportResult ImportCarriedSession(CarriedSessionImport import)
+    {
+        if (_store.FindSession(import.RuntimeSessionId) is { } existing)
+            return existing.ThreadId == import.NativeSessionId && existing.UserId == import.OwnerId
+                ? CarriedSessionImportResult.AlreadyImported : CarriedSessionImportResult.NativeMismatch;
+        var row = CarriedSessionRows.Read(_host, import.DataRoot, "codex", "codex.db", import.CarriedSessionId);
+        if (row is null) return CarriedSessionImportResult.NotFound;
+        if (CarriedSessionRows.Text(row, "ThreadId") != import.NativeSessionId)
+            return CarriedSessionImportResult.NativeMismatch;
+        if (CarriedSessionRows.Text(row, "UserId") is { } user && user != import.OwnerId)
+            return CarriedSessionImportResult.OwnerMismatch;
+        if (CarriedSessionRows.Text(row, "ProjectPath") is not { } path || !_host.Files.DirectoryExists(_host.Path(path)))
+            return CarriedSessionImportResult.ProjectPathMissing;
+
+        var now = DateTimeOffset.UtcNow;
+        _store.SaveSession(new CodexSessionRecord
+        {
+            Id = import.RuntimeSessionId,
+            ProjectName = CarriedSessionRows.Text(row, "ProjectName") ?? Path.GetFileName(path),
+            ProjectPath = path,
+            ScratchDirectory = import.ScratchDirectory,
+            Status = nameof(SessionStatus.Stopped),
+            StopReason = SessionStopReasons.UserStopped,
+            StoppedAt = now,
+            StartedAt = CarriedSessionRows.Time(row, "StartedAt", now),
+            Model = CarriedSessionRows.Text(row, "Model"),
+            ThreadId = import.NativeSessionId,
+            Title = CarriedSessionRows.Text(row, "Title"),
+            MessageCount = CarriedSessionRows.Number(row, "MessageCount"),
+            Effort = CarriedSessionRows.Text(row, "Effort"),
+            QualityTier = CarriedSessionRows.Text(row, "QualityTier"),
+            ProviderEntity = import.ProviderInstanceId,
+            // A security boundary of the old session: it is never relaunched without it.
+            DeveloperInstructions = CarriedSessionRows.Text(row, "DeveloperInstructions"),
+            ExecutionProfile = CarriedSessionRows.Text(row, "ExecutionProfile") ?? SessionExecutionProfile.Default,
+            HistoryMode = CarriedSessionRows.Text(row, "HistoryMode"),
+            Source = CarriedSessionRows.Text(row, "Source"),
+            UserId = import.OwnerId,
+            UserName = CarriedSessionRows.Text(row, "UserName"),
+            AccessLevel = import.AccessLevel,
+            MaxAccessLevel = import.MaxAccessLevel,
+            AccessLevelSource = SessionAccessLevelSources.Explicit,
+        });
+        return _store.FindSession(import.RuntimeSessionId) is null
+            ? CarriedSessionImportResult.NativeMismatch : CarriedSessionImportResult.Imported;
+    }
+
     internal CodexProvider(string capabilitySlug, CodexInteractiveService interactive, IJobTracker jobTracker, Action<string, Guid?> log)
     {
         _capabilitySlug = capabilitySlug;

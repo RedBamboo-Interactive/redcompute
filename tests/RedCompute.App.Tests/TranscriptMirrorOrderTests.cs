@@ -696,6 +696,15 @@ public sealed class TranscriptMirrorOrderTests
         public ConcurrentQueue<string> PayloadBodies { get; } = new();
         public ConcurrentBag<string> ExternalIds { get; } = [];
         public ConcurrentQueue<JsonElement> Data { get; } = new();
+        public ConcurrentQueue<JsonElement> EntityPatches { get; } = new();
+
+        /// <summary>A session entity RedLeaf already holds (one another RedCompute mirrored).</summary>
+        internal void SeedSession(string sessionId, object data) =>
+            _sessionEntities[sessionId] = JsonSerializer.SerializeToElement(new
+            {
+                id = Guid.Parse("11111111-1111-1111-1111-111111111111"), slug = $"ai-session-seeded-{sessionId}", name = sessionId,
+                data = JsonSerializer.SerializeToElement(data),
+            });
 
         private FakeRedLeaf(WebApplication server) => _server = server;
 
@@ -752,6 +761,12 @@ public sealed class TranscriptMirrorOrderTests
                 return Results.Ok(new { items = f._sessionEntities.TryGetValue(key, out var entity) ? new[] { entity } : [] });
             });
             server.MapGet("/api/entities/{slug}", () => Results.Ok(new { id = Guid.Parse("11111111-1111-1111-1111-111111111111") }));
+            server.MapPatch("/api/entities/{id}/data", async (HttpContext ctx) =>
+            {
+                using var json = await JsonDocument.ParseAsync(ctx.Request.Body);
+                f.EntityPatches.Enqueue(json.RootElement.Clone());
+                return Results.Ok();
+            });
             server.MapPost("/api/streams/{stream}/records", async (HttpContext ctx) =>
             {
                 if (Interlocked.Exchange(ref f._rejectRecordWrites, 0) == 1) return Results.StatusCode(503);

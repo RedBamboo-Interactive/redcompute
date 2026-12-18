@@ -42,6 +42,40 @@ public static class NodeZeroRuntimePlan
         return new JsonArray(plan.Select(runtime => (JsonNode)runtime).ToArray());
     }
 
+    /// <summary>The session providers a node's worker runs, by this RedCompute's provider type.</summary>
+    private static readonly IReadOnlyDictionary<string, string> SessionProviders = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["ClaudeCode"] = "claude-code",
+        ["Codex"] = "codex",
+    };
+
+    /// <summary>
+    /// The sessions this machine ran, for the session worker its leaf-node provisions at the adoption (section 10.4):
+    /// this RedCompute's data root (the worker reads the old sessions from it), its executable (the worker is this
+    /// RedCompute on its own data root; Leaf Node runs it) and the providers, the active one first. Null when no Claude
+    /// Code or Codex provider is configured.
+    /// </summary>
+    public static JsonObject? Sessions(RedComputeConfig config, string dataRoot, string? executable)
+    {
+        if (!config.Capabilities.TryGetValue("ai-session", out var capability)) return null;
+        var providers = capability.Providers
+            .Where(pair => SessionProviders.ContainsKey(pair.Value.Type))
+            .OrderByDescending(pair => pair.Key == capability.ActiveProvider)
+            .ThenBy(pair => pair.Key, StringComparer.Ordinal)
+            .Select(pair => SessionProviders[pair.Value.Type])
+            .Distinct()
+            .ToList();
+        if (providers.Count == 0) return null;
+        return new JsonObject
+        {
+            ["dataRoot"] = dataRoot,
+            // Only RedCompute's own host: under `dotnet RedCompute.dll` the process is dotnet, and the owner runs the worker.
+            ["executable"] = executable is not null && System.IO.Path.GetFileNameWithoutExtension(executable)
+                .Equals("RedCompute", StringComparison.OrdinalIgnoreCase) ? executable : null,
+            ["providers"] = new JsonArray(providers.Select(name => (JsonNode)JsonValue.Create(name)!).ToArray()),
+        };
+    }
+
     private static JsonObject? For(string kind, ProviderConfig provider)
     {
         var accelerator = Extra(provider, "AcceleratorId") ?? "cuda:0";

@@ -102,6 +102,64 @@ public sealed class ControllerRemoteSessionsTests : IDisposable
     }
 
     [Fact]
+    public async Task A_carried_session_is_adopted_once_under_its_own_id_and_then_resumes_as_a_remote_session()
+    {
+        var target = new RemoteSessionLaunchTarget(null, null);
+        var revision = RemoteSessionRuntimeConfiguration.RemoteSessionLaunchTargetRevision;
+        var placement = new RemoteSessionPlacement("node", "sessions", target.Reference, revision, "codex", "codex", null, null, target);
+        var preview = new RemoteSessionPlacementPreview("node", "sessions", target.Reference, revision, "codex", "codex", "ask", "ask");
+        var thread = new RemoteSessionLifecycleThread("binding-carried", "old-native", "codex", revision, LaunchTarget: target);
+        var deliveries = new List<(SessionRuntimeScope Scope, string Id, RemoteSessionLifecycleRequest Request)>();
+        var resumes = 0;
+        var caller = Caller("owner");
+
+        var invalid = await Assert.ThrowsAsync<ControllerRemoteSessionException>(() =>
+            Open(thread).AdoptCarriedAsync(caller, "old-session", "old-native", placement with { Model = "other" }, default));
+        Assert.Equal("invalid_remote_placement", invalid.Code);
+        await Assert.ThrowsAsync<HttpRequestException>(() =>
+            Open(thread, loseReply: true).AdoptCarriedAsync(caller, "old-session", "old-native", placement, default));
+        var adopted = await Open(thread).AdoptCarriedAsync(caller, "old-session", "old-native", placement, default);
+        Assert.Equal(new SessionRuntimeScope("node", "sessions", "old-session", 0, "owner", target.Reference), adopted.Scope);
+        Assert.Equal(thread, adopted.Thread);
+        Assert.Equal(2, deliveries.Count);
+        Assert.Single(deliveries.Select(delivery => (delivery.Scope, delivery.Id, delivery.Request)).Distinct());
+        Assert.StartsWith("carried-", deliveries[0].Id);
+        Assert.Equal(new RemoteCarriedSession("old-session", "old-native"), deliveries[0].Request.Carried);
+        Assert.Equal(target, deliveries[0].Request.LaunchTarget);
+
+        // Asking again finds the committed binding; the session is an ordinary remote session from now on.
+        Assert.Equal(adopted, await Open(thread).AdoptCarriedAsync(caller, "old-session", "old-native", placement, default));
+        Assert.Equal(2, deliveries.Count);
+        Assert.Equal(adopted, await Open(thread).ResumeAsync(caller, "old-session", "resume", default));
+        Assert.Equal(1, resumes);
+
+        // A worker that answers another native thread is refused and nothing is bound.
+        var mismatch = await Assert.ThrowsAsync<ControllerRemoteSessionException>(() => Open(thread with { NativeThreadId = "other" })
+            .AdoptCarriedAsync(caller, "second-session", "second-native", placement, default));
+        Assert.Equal("remote_thread_mismatch", mismatch.Code);
+
+        ControllerRemoteSessions Open(RemoteSessionLifecycleThread answer, bool loseReply = false) => new(Queue(),
+            (principal, scope, operation, requestId, payload, _) =>
+            {
+                Assert.Same(caller, principal);
+                switch (operation)
+                {
+                    case SessionRuntimeOperation.Inspect:
+                        return Reply(HttpStatusCode.OK, preview);
+                    case SessionRuntimeOperation.AdoptCarried:
+                        deliveries.Add((scope, requestId, JsonSerializer.Deserialize<RemoteSessionLifecycleRequest>(payload, Json)!));
+                        if (loseReply) throw new HttpRequestException("The worker took the session over but the link dropped.");
+                        return Reply(HttpStatusCode.Created, answer);
+                    case SessionRuntimeOperation.Resume:
+                        resumes++;
+                        return Reply(HttpStatusCode.OK, answer);
+                    default:
+                        throw new InvalidOperationException(operation.ToString());
+                }
+            });
+    }
+
+    [Fact]
     public async Task A_preview_with_a_different_provider_cannot_open_a_thread()
     {
         var commands = new List<SessionRuntimeOperation>();

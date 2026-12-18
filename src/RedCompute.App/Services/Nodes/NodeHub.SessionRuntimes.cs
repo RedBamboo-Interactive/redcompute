@@ -63,6 +63,9 @@ public sealed partial class NodeHub
         if (SessionRuntimeProtocol.IsMoveOperation(operation)
             && !runtime.Capabilities.Contains(SessionRuntimeProtocol.BindingMoveCapability, StringComparer.Ordinal))
             throw new NodeHubException("session_runtime_move_unsupported", "This node's Leaf Node cannot forward session move commands.");
+        if (operation == SessionRuntimeOperation.AdoptCarried
+            && !runtime.Capabilities.Contains(SessionRuntimeProtocol.ResumeCarriedCapability, StringComparer.Ordinal))
+            throw new NodeHubException("resume_not_supported", "This node's session worker cannot take over carried sessions.");
 
         var keyId = Server.FindSession(node.Id)?.ControllerKeyId;
         var key = keyId is null ? null : _options.LinkKeys?.Keys()

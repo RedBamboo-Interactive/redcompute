@@ -11,6 +11,12 @@ public sealed class RemoteSessionRuntimeConfig
     public List<RemoteSessionWorkspaceConfig> Workspaces { get; set; } = [];
     public List<string> ManagedProviderInstances { get; set; } = [];
     public List<string> ManagedRepositoryRoots { get; set; } = [];
+
+    /// <summary>
+    /// The data root of the RedCompute that ran on this machine as node zero before a transfer of ownership (slice 1b):
+    /// the worker takes over that RedCompute's Claude Code and Codex sessions from it (read only). Null: none.
+    /// </summary>
+    public string? CarriedDataRoot { get; set; }
 }
 
 public sealed record RemoteSessionWorkspaceConfig(string Reference, string OwnerId, string ProjectPath,

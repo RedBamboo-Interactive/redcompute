@@ -13,9 +13,10 @@ namespace RedCompute.Plugin.ClaudeCode;
 
 public class ClaudeCodeProvider : IPluginProvider, IPluginEventSource, IJobExtendedProvider, ISessionProvider,
     IIdleSessionParkingProvider, IIdleNativeMcpProvider,
-    IProviderUsageSource, ICliVersionManagedProvider, ISessionInferenceSettings
+    IProviderUsageSource, ICliVersionManagedProvider, ISessionInferenceSettings, ICarriedSessionProvider
 {
     private readonly string _capabilitySlug;
+    private readonly IExecutionHost _host = LocalExecutionHost.Shared;
     private readonly ClaudeSessionService _claude;
     private readonly IClaudeSessionStore _store;
     private readonly object _injectionGate = new();
@@ -61,6 +62,7 @@ public class ClaudeCodeProvider : IPluginProvider, IPluginEventSource, IJobExten
         _capabilitySlug = capabilitySlug;
         _log = log;
         _jobTracker = jobTracker;
+        _host = host ?? LocalExecutionHost.Shared;
 
         using (var db = new ClaudeDbContext())
         {
@@ -102,6 +104,57 @@ public class ClaudeCodeProvider : IPluginProvider, IPluginEventSource, IJobExten
            && !string.IsNullOrWhiteSpace(config.EntitySlug)
             ? config.EntitySlug.Trim()
             : null;
+
+    /// <summary>
+    /// Transfer ownership, slice 1b: a session this machine ran as node zero, taken over by its session worker. The old
+    /// row (its <c>claude.db</c>, only read) gives the folder, the Claude session id <c>--resume</c> continues (its
+    /// transcript stays in this user's <c>~/.claude</c>), the model, title and developer instructions; the new row is
+    /// this instance's, stopped, with the worker's owner, provider instance and access.
+    /// </summary>
+    public CarriedSessionImportResult ImportCarriedSession(CarriedSessionImport import)
+    {
+        if (_store.FindSession(import.RuntimeSessionId) is { } existing)
+            return existing.ClaudeSessionId == import.NativeSessionId && existing.UserId == import.OwnerId
+                ? CarriedSessionImportResult.AlreadyImported : CarriedSessionImportResult.NativeMismatch;
+        var row = CarriedSessionRows.Read(_host, import.DataRoot, "claude-code", "claude.db", import.CarriedSessionId);
+        if (row is null) return CarriedSessionImportResult.NotFound;
+        if (CarriedSessionRows.Text(row, "ClaudeSessionId") != import.NativeSessionId)
+            return CarriedSessionImportResult.NativeMismatch;
+        if (CarriedSessionRows.Text(row, "UserId") is { } user && user != import.OwnerId)
+            return CarriedSessionImportResult.OwnerMismatch;
+        if (CarriedSessionRows.Text(row, "ProjectPath") is not { } path || !_host.Files.DirectoryExists(_host.Path(path)))
+            return CarriedSessionImportResult.ProjectPathMissing;
+
+        var now = DateTimeOffset.UtcNow;
+        _store.SaveSession(new ClaudeSessionRecord
+        {
+            Id = import.RuntimeSessionId,
+            ProjectName = CarriedSessionRows.Text(row, "ProjectName") ?? Path.GetFileName(path),
+            ProjectPath = path,
+            ScratchDirectory = import.ScratchDirectory,
+            Status = nameof(SessionStatus.Stopped),
+            StopReason = SessionStopReasons.UserStopped,
+            StoppedAt = now,
+            StartedAt = CarriedSessionRows.Time(row, "StartedAt", now),
+            Model = CarriedSessionRows.Text(row, "Model"),
+            ClaudeSessionId = import.NativeSessionId,
+            Title = CarriedSessionRows.Text(row, "Title"),
+            MessageCount = CarriedSessionRows.Number(row, "MessageCount"),
+            Effort = CarriedSessionRows.Text(row, "Effort"),
+            QualityTier = CarriedSessionRows.Text(row, "QualityTier"),
+            ProviderEntity = import.ProviderInstanceId,
+            // A security boundary of the old session: it is never relaunched without it.
+            DeveloperInstructions = CarriedSessionRows.Text(row, "DeveloperInstructions"),
+            Source = CarriedSessionRows.Text(row, "Source"),
+            UserId = import.OwnerId,
+            UserName = CarriedSessionRows.Text(row, "UserName"),
+            AccessLevel = import.AccessLevel,
+            MaxAccessLevel = import.MaxAccessLevel,
+            AccessLevelSource = SessionAccessLevelSources.Explicit,
+        });
+        return _store.FindSession(import.RuntimeSessionId) is null
+            ? CarriedSessionImportResult.NativeMismatch : CarriedSessionImportResult.Imported;
+    }
 
     /// <summary>Test seam: binds the provider to an existing service and store.</summary>
     internal ClaudeCodeProvider(string capabilitySlug, ClaudeSessionService claude,

@@ -44,7 +44,8 @@ public sealed class LocalLeafNode(LocalNodeEndpoint? endpoint = null) : ILocalLe
 /// loopback peer with no forwarding header. Hidden from <c>/discover</c>; the kernel's <c>/compute</c> proxy blocks
 /// <c>/compute/nodes/internal</c>. Nothing here is logged but the operation and its outcome.
 /// </summary>
-public sealed class LocalNodeRoutes(ILocalLeafNode node, Action<string> log, Func<JsonArray>? carriedRuntimes = null)
+public sealed class LocalNodeRoutes(ILocalLeafNode node, Action<string> log, Func<JsonArray>? carriedRuntimes = null,
+    Func<JsonObject?>? carriedSessions = null)
 {
     public const string Prefix = "/nodes/internal/local-node";
 
@@ -194,7 +195,9 @@ public sealed class LocalNodeRoutes(ILocalLeafNode node, Action<string> log, Fun
         try
         {
             var runtimes = carriedRuntimes!();
-            var answer = await node.SendAsync(new JsonObject { ["verb"] = "local-adoption-runtimes", ["runtimes"] = runtimes }, CallTimeout, ct);
+            var request = new JsonObject { ["verb"] = "local-adoption-runtimes", ["runtimes"] = runtimes };
+            if (carriedSessions?.Invoke() is { } sessions) request["sessions"] = sessions;
+            var answer = await node.SendAsync(request, CallTimeout, ct);
             if (answer is null) return;
             log(answer["ok"]?.GetValueKind() == JsonValueKind.True
                 ? $"[LocalNode] local-adoption-runtimes: {runtimes.Count} carried"

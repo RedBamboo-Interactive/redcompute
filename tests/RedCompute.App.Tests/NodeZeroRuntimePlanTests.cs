@@ -153,6 +153,37 @@ public sealed class NodeZeroRuntimePlanTests
             .Single(r => r.Kind == "kev-local-quality");
 
     [Fact]
+    public void The_session_providers_go_with_the_data_root_and_RedComputes_own_executable_only()
+    {
+        var config = new RedComputeConfig
+        {
+            Capabilities = new()
+            {
+                ["ai-session"] = new CapabilityConfig
+                {
+                    ActiveProvider = "codex-main",
+                    Providers = new()
+                    {
+                        ["claude"] = new ProviderConfig { Type = "ClaudeCode" },
+                        ["codex-main"] = new ProviderConfig { Type = "Codex" },
+                        ["codex-work"] = new ProviderConfig { Type = "Codex" },
+                        ["open"] = new ProviderConfig { Type = "OpenCode" },
+                    },
+                },
+            },
+        };
+        var sessions = NodeZeroRuntimePlan.Sessions(config, @"C:\Users\me\AppData\Local\RedCompute", @"C:\Program Files\RedCompute\RedCompute.exe")!;
+        Assert.Equal(["codex", "claude-code"], sessions["providers"]!.AsArray().Select(n => n!.GetValue<string>()));
+        Assert.Equal(@"C:\Users\me\AppData\Local\RedCompute", sessions["dataRoot"]!.GetValue<string>());
+        Assert.Equal(@"C:\Program Files\RedCompute\RedCompute.exe", sessions["executable"]!.GetValue<string>());
+        // Under `dotnet RedCompute.dll` the owner runs the worker; no session provider carries nothing.
+        Assert.Null(NodeZeroRuntimePlan.Sessions(config, "/data", "/usr/bin/dotnet")!["executable"]);
+        Assert.Null(NodeZeroRuntimePlan.Sessions(new RedComputeConfig(), "/data", null));
+        config.Capabilities["ai-session"].Providers = new() { ["open"] = new ProviderConfig { Type = "OpenCode" } };
+        Assert.Null(NodeZeroRuntimePlan.Sessions(config, "/data", null));
+    }
+
+    [Fact]
     public void A_backend_on_another_machine_or_without_a_port_is_not_carried()
     {
         var config = Config();

@@ -2472,13 +2472,17 @@ public static partial class UnifiedSessionEndpoints
             .WithParam("taskId", "string", required: true, location: ParamLocation.Path, description: "Background task id from session.backgroundTasks or a `task` record");
 
         endpoints.MapPost("/ai-session/sessions/{id}/resume",
-            "Resume a stopped session. A remotely placed session resumes its existing native thread on the registered node.", async (HttpContext ctx, string id) =>
+            "Resume a stopped session. A remotely placed session resumes its existing native thread on the registered node. A session a former node zero ran resumes on the node it became, when that node's session worker takes over carried sessions.", async (HttpContext ctx, string id) =>
         {
             if (_maintenance?.IsDraining == true)
                 return Error(503, "maintenance_draining", "RedCompute is draining active turns for a planned deployment");
             if (remote is not null && await remote.IsActiveAsync(id, ctx.RequestAborted))
                 return await remote.ResumeAsync(ctx, id);
             var (provider, info) = FindSession(id);
+            // A session the former node zero ran, on the node it became (transfer slice 1b): its worker takes it over.
+            if (info == null && remote is not null && _nodes is NodeRegistry carriedNodes
+                && await remote.ResumeCarriedAsync(ctx, id, carriedNodes) is { } carried)
+                return carried;
             if (info == null)
                 return Results.Json(new ErrorResponse { Error = "not_found", Message = $"Session '{id}' not found" }, statusCode: 404);
             var userId = ResolveUserId(ctx);

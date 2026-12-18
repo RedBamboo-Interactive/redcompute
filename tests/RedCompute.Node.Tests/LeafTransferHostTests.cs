@@ -159,6 +159,21 @@ public sealed class LeafTransferHostTests : AssetStoreRig
             "--api-port", "18821", "--repositories", checkouts], CancellationToken.None));
         Assert.Equal(["claude-code", "codex"], JsonSerializer.Deserialize<RedCompute.Core.Configuration.RedComputeConfig>(
             File.ReadAllText(Path.Combine(_home.Paths.Data, "session-workers", "sessions", "config.json")))!.RemoteSessionRuntime!.ManagedProviderInstances);
+
+        // Naming the old RedCompute's data root is the one change allowed: the worker then takes its sessions over.
+        var registry = new RedCompute.Node.Runtimes.RuntimeRegistry(_home.Host, _home.Paths);
+        Assert.False(registry.Load().Single().ResumesCarriedSessions);
+        Assert.Equal(NodeExitCodes.Usage, await commands.RunAsync(["runtime", "provision", "ai-session.v1", "--port", "18820",
+            "--api-port", "18821", "--repositories", checkouts, "--providers", "claude-code,codex",
+            "--carried-data-root", Path.Combine(_home.Root, "missing")], CancellationToken.None));
+        var oldRoot = Directory.CreateDirectory(Path.Combine(_home.Root, "old-redcompute")).FullName;
+        Assert.Equal(NodeExitCodes.Ok, await commands.RunAsync(["runtime", "provision", "ai-session.v1", "--port", "18820",
+            "--api-port", "18821", "--repositories", checkouts, "--providers", "claude-code,codex",
+            "--carried-data-root", oldRoot], CancellationToken.None));
+        Assert.Equal(oldRoot, JsonSerializer.Deserialize<RedCompute.Core.Configuration.RedComputeConfig>(
+            File.ReadAllText(Path.Combine(_home.Paths.Data, "session-workers", "sessions", "config.json")))!.RemoteSessionRuntime!.CarriedDataRoot);
+        var worker = registry.Load().Single();
+        Assert.True(worker is { ResumesCarriedSessions: true, Executable: null, KeepRunning: false });
     }
 
     // ================================================================= describe and prepare-receiver

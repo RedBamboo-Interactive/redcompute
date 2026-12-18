@@ -27,7 +27,16 @@ internal sealed record RemoteSessionLifecycleRequest(string Revision, string Pro
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     RemoteSessionLaunchTarget? LaunchTarget = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    RemotePermissionDecision? PermissionDecision = null);
+    RemotePermissionDecision? PermissionDecision = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    RemoteCarriedSession? Carried = null);
+
+/// <summary>
+/// <see cref="SessionRuntimeOperation.AdoptCarried"/>: the former node zero's session id and its native thread (Claude
+/// session id or Codex thread id), as the controller's RedLeaf entity records them. No path: the worker reads the rest
+/// from the old data root on its own machine.
+/// </summary>
+internal sealed record RemoteCarriedSession(string SessionId, string NativeThreadId);
 
 internal sealed record RemoteSessionStartFence(string ProviderId, string AccessLevel, string MaxAccessLevel);
 
@@ -55,7 +64,7 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
     IExecutionHost? host = null,
     Func<string, CancellationToken, Task<IReadOnlyList<RemoteMoveWorkspace>>>? listMoveWorkspaces = null,
     LeafNodeScratch? scratch = null, IRemoteSessionWorkspacePreparer? workspacePreparer = null,
-    RemoteClaudeWorkspaceSaveHook? claudeSaveHook = null)
+    RemoteClaudeWorkspaceSaveHook? claudeSaveHook = null, string? carriedDataRoot = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
@@ -71,7 +80,8 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
             return await ApplyScratchRetirementAsync(grant, ct);
         if (SessionRuntimeProtocol.IsMoveOperation(operation))
             return await ApplyMoveAsync(grant, ct);
-        if (operation == SessionRuntimeOperation.Start && grant.Scope.Generation != 0)
+        var starts = operation is SessionRuntimeOperation.Start or SessionRuntimeOperation.AdoptCarried;
+        if (starts && grant.Scope.Generation != 0)
             return Error(409, "binding_generation_mismatch");
 
         RemoteSessionLifecycleRequest? request;
@@ -95,13 +105,25 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
             && request is { RuntimeSessionId: null, NativeThreadId: null, InputUid: null };
         if (request is null || request.MovePreview && !inspectPlacement
             || (request.PermissionDecision is not null) != (operation == SessionRuntimeOperation.ResolvePermission)
+            || (request.Carried is not null) != (operation == SessionRuntimeOperation.AdoptCarried)
             || string.IsNullOrWhiteSpace(request.Revision) || string.IsNullOrWhiteSpace(request.ProviderInstanceId)
-            || (operation == SessionRuntimeOperation.Start || inspectPlacement
+            || (starts || inspectPlacement
                 ? request.RuntimeSessionId is not null || request.NativeThreadId is not null
                   || inspectPlacement && (request.Model is not null || request.Effort is not null)
                 : string.IsNullOrWhiteSpace(request.RuntimeSessionId) || string.IsNullOrWhiteSpace(request.NativeThreadId)
                   || request.Model is not null || request.Effort is not null))
             return Error(400, "invalid_lifecycle_request");
+        if (operation == SessionRuntimeOperation.AdoptCarried)
+        {
+            // Only into the worker's own scratch (the old row names the folder), with an id and native id the
+            // controller read from its entity.
+            if (request.Carried is not { } carried || !ControllerRemoteSessions.Identifier(carried.SessionId)
+                || !ControllerRemoteSessions.Identifier(carried.NativeThreadId) || carried.SessionId != grant.Scope.LogicalSessionId
+                || request.LaunchTarget is not { Repository: null, Workspace: null } || request.Model is not null || request.Effort is not null)
+                return Error(400, "invalid_lifecycle_request");
+            if (carriedDataRoot is null)
+                return Error(422, "resume_not_supported");
+        }
 
         await _lifecycle.WaitAsync(ct);
         try
@@ -136,7 +158,7 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
                 return Error(422, "runtime_provider_unavailable");
 
             if (request.Fence is { } fence && (operation is not (SessionRuntimeOperation.Start or SessionRuntimeOperation.Resume
-                    or SessionRuntimeOperation.SendInput)
+                    or SessionRuntimeOperation.SendInput or SessionRuntimeOperation.AdoptCarried)
                 || workspace.Provider.ProviderId != fence.ProviderId || workspace.Access.AccessLevel != fence.AccessLevel
                 || workspace.Access.MaxAccessLevel != fence.MaxAccessLevel))
                 return Error(409, "remote_placement_changed");
@@ -149,7 +171,8 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
                     workspace.Reference, workspace.Revision, workspace.Provider.ProviderId, workspace.ProviderInstanceId,
                     workspace.Access.AccessLevel!, workspace.Access.MaxAccessLevel!, request.MovePreview));
 
-            if (operation is not (SessionRuntimeOperation.Start or SessionRuntimeOperation.Resume or SessionRuntimeOperation.Park))
+            if (operation is not (SessionRuntimeOperation.Start or SessionRuntimeOperation.Resume or SessionRuntimeOperation.Park
+                or SessionRuntimeOperation.AdoptCarried))
             {
                 var thread = await ReadThreadAsync(grant.Scope, request, ct);
                 return thread is null ? Error(409, "runtime_identity_mismatch")
@@ -163,11 +186,20 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
                 return receipt;
 
             // Once reserved, a connection going away does not cancel the provider operation or its receipt.
-            var result = operation == SessionRuntimeOperation.Start
-                ? await StartAsync(grant, request, workspace)
-                : await ReopenAsync(operation, grant, request, workspace);
+            var result = operation switch
+            {
+                SessionRuntimeOperation.Start => await StartAsync(grant, request, workspace),
+                SessionRuntimeOperation.AdoptCarried => await AdoptCarriedAsync(grant, request, workspace),
+                _ => await ReopenAsync(operation, grant, request, workspace),
+            };
             if (result.Status >= 500)
                 return result;
+            if (operation == SessionRuntimeOperation.AdoptCarried && result.Status >= 400)
+            {
+                // Not kept: a retry after the owner fixed the cause takes it over under the same runtime id.
+                await queue.AbandonRemoteLifecycleAsync(grant, CancellationToken.None);
+                return result;
+            }
             if (await queue.CompleteRemoteLifecycleAsync(grant, result))
                 return result;
             return (await queue.ReserveRemoteLifecycleAsync(grant)).Receipt ?? Error(503, "lifecycle_outcome_unknown");
@@ -280,6 +312,56 @@ internal sealed partial class RemoteSessionLifecycleRuntime(SessionInputQueueSto
         return Matches(session, runtimeId, workspace) && session.ProviderSessionId is { Length: > 0 } nativeId
             ? Reply(201, new RemoteSessionLifecycleThread(runtimeId, nativeId, request.ProviderInstanceId, request.Revision,
                 session.Model, session.Effort, session.StartedAt == default ? null : session.StartedAt,
+                LaunchTarget: request.LaunchTarget))
+            : Error(409, "runtime_identity_mismatch");
+    }
+
+    /// <summary>
+    /// Takes over a session this machine ran as node zero (transfer slice 1b): the provider imports its row from the old
+    /// data root under a new runtime session id with the same native thread, in its own folder, at the workspace's access,
+    /// and resumes it. From then on it is this binding's thread: Resume, SendInput and Park find it by this receipt.
+    /// </summary>
+    private async Task<RemoteLifecycleReceipt> AdoptCarriedAsync(SessionRuntimeGrant grant,
+        RemoteSessionLifecycleRequest request, RemoteSessionRuntimeWorkspace workspace)
+    {
+        var scope = grant.Scope;
+        var carried = request.Carried!;
+        var provider = workspace.Provider;
+        if (provider is not ICarriedSessionProvider importer || carriedDataRoot is null)
+            return Error(422, "resume_not_supported");
+        var binding = JsonSerializer.Serialize(new { scope.NodeId, scope.RuntimeId, scope.LogicalSessionId, scope.Generation }, Json);
+        var runtimeId = NativeSessionBindingPreparer.NewRuntimeId(binding, grant.RequestId);
+        string? scratchDirectory;
+        try { scratchDirectory = scratch?.Prepare(scope.NodeId, scope.RuntimeId, scope.LogicalSessionId, scope.Generation); }
+        catch (Exception error) when (ScratchUnavailable(error)) { return Error(503, "node_scratch_unavailable"); }
+
+        var imported = importer.ImportCarriedSession(new(carriedDataRoot, carried.SessionId, carried.NativeThreadId, runtimeId,
+            scope.OwnerId, workspace.ProviderInstanceId, workspace.Access.AccessLevel!, workspace.Access.MaxAccessLevel!,
+            scratchDirectory));
+        switch (imported)
+        {
+            case CarriedSessionImportResult.NotFound or CarriedSessionImportResult.OwnerMismatch:
+                return Error(404, "session_not_found");
+            case CarriedSessionImportResult.NativeMismatch:
+                return Error(409, "runtime_identity_mismatch");
+            case CarriedSessionImportResult.ProjectPathMissing:
+                return Error(409, SessionStopReasons.ProjectPathMissing);
+        }
+
+        var session = provider.GetSessionInfo(runtimeId);
+        if (session is null) return Error(409, "runtime_identity_mismatch");
+        workspace = workspace with { ProjectPath = session.ProjectPath };
+        if (session.Status == SessionStatus.Stopped)
+            session = await provider.ResumeSessionAsync(runtimeId, Provenance(grant));
+        if (session is null && provider.LastStartErrorCode == SessionStopReasons.ProjectPathMissing)
+            return Error(409, SessionStopReasons.ProjectPathMissing);
+        if (session is null || session.Status == SessionStatus.Starting)
+            return Error(503, "remote_resume_pending");
+        if (session.Status is not (SessionStatus.Idle or SessionStatus.Active))
+            return Error(409, "remote_session_not_resumable");
+        return Matches(session, runtimeId, workspace) && session.ProviderSessionId == carried.NativeThreadId
+            ? Reply(201, new RemoteSessionLifecycleThread(runtimeId, carried.NativeThreadId, request.ProviderInstanceId,
+                request.Revision, session.Model, session.Effort, session.StartedAt == default ? null : session.StartedAt,
                 LaunchTarget: request.LaunchTarget))
             : Error(409, "runtime_identity_mismatch");
     }

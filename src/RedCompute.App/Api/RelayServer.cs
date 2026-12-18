@@ -646,7 +646,8 @@ public class RelayServer
                     configuration.ResolveAsync, TimeProvider.System, inputQueue.Signal, configuration.ResolveConfigured,
                     localHost, configuration.ListMoveWorkspacesAsync,
                     new LeafNodeScratch(Path.GetDirectoryName(runtimeConfig.PairingStatePath)!, runtimeConfig.NodeStorageAnchor),
-                    workspacePipe is { } pipe ? new RemoteAgentWorkspacePreparer(pipe) : null, claudeHook);
+                    workspacePipe is { } pipe ? new RemoteAgentWorkspacePreparer(pipe) : null, claudeHook,
+                    configuration.CarriedDataRoot);
                 inputQueue.RemoteRuntimeLookup = runtime.FindLocalSession;
                 _remoteSessionRuntime = await RemoteSessionRuntimeHost.StartAsync(runtime, configuration.IsReady,
                     runtimeConfig.Port, ct, claudeHook);
@@ -710,7 +711,8 @@ public class RelayServer
         NodeTransferRoutes.Map(_app!, new NodeTransferRoutes(nodes, hub, transferArming, transferProgress, message => _log(message, null)));
         // Transfer ownership, slice 1b: this machine's own leaf-node (the source PC's adoption, the promoted target's retirement).
         LocalNodeRoutes.Map(_app!, new LocalNodeRoutes(LocalLeafNode ?? new LocalLeafNode(), message => _log(message, null),
-            () => NodeZeroRuntimePlan.Build(_config)));
+            () => NodeZeroRuntimePlan.Build(_config),
+            () => NodeZeroRuntimePlan.Sessions(_config, ComputeStorage.Current.DataRoot, Environment.ProcessPath)));
         NodeRuntimeReportRoutes.Map(_app!, new NodeRuntimeReportRoutes(nodes));
 
         broadcaster.RegisterEvent(new WsEventSchema(NodeEvents.StatusEvent,

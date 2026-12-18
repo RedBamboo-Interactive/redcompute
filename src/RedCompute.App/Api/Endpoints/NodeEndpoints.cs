@@ -564,7 +564,7 @@ public static class NodeEndpoints
         CapabilityRegistry registry, NodePlacement placement)
         => nodes.RuntimesOf(node.Id)
             .SelectMany(runtime => runtime.Capabilities.Where(slug => slug is not (SessionRuntimeProtocol.BindingMoveCapability
-                    or SessionRuntimeProtocol.ScratchFinalizationCapability))
+                    or SessionRuntimeProtocol.ScratchFinalizationCapability or SessionRuntimeProtocol.ResumeCarriedCapability))
                 .Select(slug => (Runtime: runtime, Slug: slug)))
             .Select(item =>
             {

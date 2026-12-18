@@ -25,6 +25,136 @@ namespace RedCompute.App.Tests;
 public sealed class RemoteSessionEndpointsTests
 {
     [Fact]
+    public async Task A_session_the_former_node_zero_ran_resumes_on_the_node_it_became()
+    {
+        await using var leaf = await TranscriptMirrorOrderTests.FakeRedLeaf.Start();
+        using var fixture = new SessionRecoveryTests.Fixture("maintenance_restart");
+        var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var nodeId = NodeTestKit.RemoteId(2);
+        var nodes = NodeTestKit.Registry();
+        nodes.ApplyKernelNodes([NodeTestKit.Kernel(nodeId, name: "OLD-PC", owner: "owner")]);
+        var target = new RemoteSessionLaunchTarget(null, null);
+        var revision = RemoteSessionRuntimeConfiguration.RemoteSessionLaunchTargetRevision;
+        var adoptions = new List<(SessionRuntimeScope Scope, RemoteSessionLifecycleRequest Request)>();
+        var resumes = 0;
+        var controller = new ControllerRemoteSessions(fixture.Store, (_, scope, operation, _, bytes, _) =>
+        {
+            var request = JsonSerializer.Deserialize<RemoteSessionLifecycleRequest>(bytes, json)!;
+            var thread = new RemoteSessionLifecycleThread("binding-carried", "old-native", "codex", revision, LaunchTarget: target);
+            switch (operation)
+            {
+                case SessionRuntimeOperation.Inspect:
+                    return Reply(HttpStatusCode.OK, new RemoteSessionPlacementPreview(nodeId, "sessions", "scratch", revision,
+                        "codex", "codex", "ask", "ask"));
+                case SessionRuntimeOperation.AdoptCarried:
+                    adoptions.Add((scope, request));
+                    return Reply(HttpStatusCode.Created, thread);
+                case SessionRuntimeOperation.Resume:
+                    resumes++;
+                    return Reply(HttpStatusCode.OK, thread);
+                default:
+                    throw new InvalidOperationException(operation.ToString());
+            }
+        });
+        var jobs = new ClaudeDeveloperInstructionsTests.MemoryJobTracker();
+        var queue = fixture.Service();
+        queue.BindingCommands = new SessionBindingCommands(fixture.Registry, new SessionBindingTranscriptRoutes(fixture.Store));
+        var reader = leaf.SessionReader(fixture);
+        var remote = new UnifiedSessionEndpoints.RemoteSessions(controller, reader, leaf.StreamClient, jobs, queue);
+        await using var app = WebApplication.CreateSlimBuilder().Build();
+        UnifiedSessionEndpoints.Map(new EndpointRegistry(app), fixture.Registry, jobs, (_, _) => { }, fixture.Config,
+            redLeafReader: reader, attachmentStore: fixture.Attachments, inputQueue: queue, nodes: nodes, remote: remote,
+            placementAuthority: new(new(nodes, null, null, null), null, (_, _) => { }));
+        leaf.SeedSession("carried-1", new
+        {
+            session_id = "carried-1", provider = "codex", external_session_id = "old-native", user_id = "owner",
+            node_id = nodeId, status = "Stopped", project_path = @"C:\work\project",
+        });
+        leaf.SeedSession("carried-opencode", new
+        {
+            session_id = "carried-opencode", provider = "opencode", external_session_id = "x", user_id = "owner", node_id = nodeId,
+        });
+        leaf.SeedSession("node-zero-session", new
+        {
+            session_id = "node-zero-session", provider = "codex", external_session_id = "x", user_id = "owner",
+            node_id = nodes.LocalNodeId,
+        });
+
+        // Neither someone else's nor a session of node zero (or no node): the route answers as before.
+        Assert.Equal(404, (await Resume("carried-1", owner: "someone-else")).Status);
+        Assert.Equal(404, (await Resume("node-zero-session")).Status);
+        Assert.Equal(404, (await Resume("carried-1", signed: false)).Status);
+        Assert.Equal(("node_offline", 409), await Error("carried-1"));
+        nodes.AttachRemoteHosts(_ => nodes.LocalHost);
+        nodes.LinkUp(nodeId, new NodeLinkState("link", NodeTestKit.Now, NodeTestKit.Now, null, null, 1,
+            [LinkFeatures.RuntimeV1, LinkFeatures.ForwardHttpV1], "0.2.0", false, null));
+        Assert.Equal(("provider_unavailable_on_node", 409), await Error("carried-1"));
+        nodes.ApplyRuntimes(nodeId, [Worker([SessionRuntimeProtocol.Kind, SessionRuntimeProtocol.ManagedStartCapability])]);
+        Assert.Equal(("resume_not_supported", 422), await Error("carried-1"));
+        Assert.Equal(("resume_not_supported", 422), await Error("carried-opencode"));
+        Assert.Empty(adoptions);
+
+        nodes.ApplyRuntimes(nodeId, [Worker([SessionRuntimeProtocol.Kind, SessionRuntimeProtocol.ManagedStartCapability,
+            SessionRuntimeProtocol.ResumeCarriedCapability])]);
+        var resumed = await Resume("carried-1");
+        Assert.Equal(200, resumed.Status);
+        Assert.Equal(nodeId, resumed.Body.GetProperty("nodeId").GetString());
+        Assert.Equal("old-native", resumed.Body.GetProperty("providerSessionId").GetString());
+        var (scope, request) = Assert.Single(adoptions);
+        Assert.Equal(new SessionRuntimeScope(nodeId, "sessions", "carried-1", 0, "owner", "scratch"), scope);
+        Assert.Equal(new RemoteCarriedSession("carried-1", "old-native"), request.Carried);
+        Assert.Equal(("codex", revision, target), (request.ProviderInstanceId, request.Revision, request.LaunchTarget));
+        var patch = Assert.Single(leaf.EntityPatches);
+        Assert.Equal(nodeId, patch.GetProperty("node_id").GetString());
+        Assert.Equal("Idle", patch.GetProperty("status").GetString());
+        Assert.Equal("sessions", patch.GetProperty("placement").GetProperty("sessionRuntime").GetProperty("id").GetString());
+
+        // Bound now: the next resume is the ordinary remote one, on the same worker and native thread.
+        Assert.Equal(200, (await Resume("carried-1")).Status);
+        Assert.Single(adoptions);
+        Assert.Equal(1, resumes);
+
+        HostRuntime Worker(string[] capabilities) => new("sessions", SessionRuntimeProtocol.Kind, "Session runtime",
+            HostRuntimeManagement.Attach, true, BackendStatus.Running, null, "cpu", capabilities, [18820], null);
+
+        Task<(HttpStatusCode Status, byte[] Body)> Reply<T>(HttpStatusCode status, T body)
+            => Task.FromResult((status, JsonSerializer.SerializeToUtf8Bytes(body, json)));
+
+        async Task<(string?, int)> Error(string id)
+        {
+            var answer = await Resume(id);
+            return (answer.Body.TryGetProperty("error", out var code) ? code.GetString() : null, answer.Status);
+        }
+
+        async Task<(int Status, JsonElement Body)> Resume(string id, bool signed = true, string owner = "owner")
+        {
+            const string path = "/ai-session/sessions/{id}/resume";
+            var endpoint = ((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints).OfType<RouteEndpoint>()
+                .Single(value => value.RoutePattern.RawText == path
+                    && value.Metadata.GetMetadata<HttpMethodMetadata>()!.HttpMethods.Contains("POST"));
+            var context = new DefaultHttpContext { RequestServices = app.Services };
+            ExecutionIdentity? identity = null;
+            if (signed)
+            {
+                SessionRollbackTests.Identify(context, "agent", owner);
+                identity = (ExecutionIdentity)context.Items[ExecutionIdentityClaims.HttpContextItemKey]!;
+                ((ClaimsIdentity)context.User.Identity!).AddClaim(new Claim("execution_identity", JsonSerializer.Serialize(identity, json)));
+            }
+            context.SetEndpoint(endpoint);
+            context.Request.Method = "POST";
+            context.Request.Path = path.Replace("{id}", id);
+            context.Request.RouteValues["id"] = id;
+            using var response = new MemoryStream();
+            context.Response.Body = response;
+            using var executing = identity is null ? null : ExecutionContextScope.Push(identity);
+            await endpoint.RequestDelegate!(context);
+            response.Position = 0;
+            using var result = await JsonDocument.ParseAsync(response);
+            return (context.Response.StatusCode, result.RootElement.Clone());
+        }
+    }
+
+    [Fact]
     public async Task Ordinary_routes_validate_start_resume_and_admit_a_remote_session_with_signed_authority()
     {
         await using var leaf = await TranscriptMirrorOrderTests.FakeRedLeaf.Start();

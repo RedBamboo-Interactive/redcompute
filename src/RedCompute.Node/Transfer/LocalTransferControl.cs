@@ -13,8 +13,9 @@ namespace RedCompute.Node.Transfer;
 /// <item><c>local-adoption-custody-start {challenge, receiverFingerprint, folder, inventory, quotaBytes?}</c> and
 /// <c>local-adoption-custody-status</c>: <c>storage prepare-adoption</c>, which hashes the whole original folder (minutes
 /// for a large one), so it runs as one operation the caller follows. The same parameters again join it.</item>
-/// <item><c>local-adoption-runtimes {server, runtimes}</c>: the runtimes this PC ran as node zero, registered when the
-/// pending adoption pairs (<see cref="CarriedRuntimes"/>).</item>
+/// <item><c>local-adoption-runtimes {server, runtimes, sessions?}</c>: the runtimes this PC ran as node zero, registered
+/// when the pending adoption pairs, and the session worker its Claude Code and Codex sessions need
+/// (<see cref="CarriedRuntimes"/>).</item>
 /// <item><c>local-adoption-discard {server}</c>: <c>storage discard-adoption</c> (an abort before the grant).</item>
 /// <item><c>local-retire {nodeId, leafInstallId}</c>: the transfer target became node zero; its own node pairing ends
 /// here, cleanly and without calling the old server (<see cref="NodeAgent.RetireAsync"/>).</item>
@@ -84,10 +85,15 @@ internal sealed class LocalTransferControl(NodeAgent agent, NodeEnvironment env)
                 if (request["runtimes"] is not JsonArray runtimes)
                     throw new NodeCommandException("invalid_request", "'runtimes' must be an array.", NodeExitCodes.Usage);
                 var server = request["server"] is null ? null : Text(request, "server");
-                var carried = CarriedRuntimes.Record(env, server, runtimes);
+                if (request["sessions"] is not (null or JsonObject))
+                    throw new NodeCommandException("invalid_request", "'sessions' must be an object.", NodeExitCodes.Usage);
+                var carried = CarriedRuntimes.Record(env, server, runtimes, request["sessions"] as JsonObject);
                 return new JsonObject
                 {
                     ["ok"] = true,
+                    ["sessions"] = CarriedRuntimes.Load(env)?.Sessions is { } sessions
+                        ? new JsonObject { ["providers"] = new JsonArray(sessions.Providers.Select(p => (JsonNode)JsonValue.Create(p)!).ToArray()) }
+                        : null,
                     ["runtimes"] = new JsonArray(carried.Select(r => (JsonNode)new JsonObject
                     {
                         ["id"] = r.Id,

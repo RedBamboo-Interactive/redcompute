@@ -132,6 +132,23 @@ public sealed record RuntimeRegistration
     /// <summary>True only for a session runtime configured by the owner through runtime provision.</summary>
     public bool ProvisionedSessionWorker { get; init; }
 
+    /// <summary>
+    /// A provisioned worker that takes over the sessions this machine ran as node zero (its config names that
+    /// RedCompute's data root, transfer slice 1b): it lists <c>ai-session.resume-carried.v1</c>.
+    /// </summary>
+    public bool ResumesCarriedSessions { get; init; }
+
+    /// <summary>
+    /// A provisioned session worker Leaf Node runs itself (slice 1b): this machine's RedCompute executable, started with
+    /// the worker's data root and kept up while paired (<see cref="KeepRunning"/>). It stays an attached runtime for the
+    /// server, which never starts or stops it; the owner can. Null: the owner runs the worker.
+    /// </summary>
+    public string? Executable { get; init; }
+
+    /// <summary>A session worker Leaf Node starts and keeps up (<see cref="Executable"/>).</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool NodeRunsWorker => ProvisionedSessionWorker && Executable is not null;
+
     public DateTimeOffset AddedAt { get; init; }
 
     public string DisplayLabel => string.IsNullOrWhiteSpace(Label) ? Id : Label!;
@@ -148,7 +165,9 @@ public sealed record RuntimeRegistration
             return $"A {Kind} that Leaf Node starts needs --path (the folder with server.py); use --attach for one you run yourself.";
         if (Managed == HostRuntimeManagement.Spawn && Kind == RuntimeKinds.Kev && string.IsNullOrWhiteSpace(LaunchCommand))
             return "A Kev that Leaf Node starts needs --launch-command; use --attach for one you run yourself.";
-        if (KeepRunning && Managed != HostRuntimeManagement.Spawn)
+        if (Executable is not null && (!ProvisionedSessionWorker || !Path.IsPathFullyQualified(Executable)))
+            return "Only a provisioned session worker names the executable Leaf Node runs, as an absolute path.";
+        if (KeepRunning && Managed != HostRuntimeManagement.Spawn && !NodeRunsWorker)
             return "Only a runtime Leaf Node starts can be kept running.";
         if (Kind == RuntimeKinds.ComfyUi && !AcceptedGraphsRunInstalledNodes)
             return "A ComfyUI runs whatever node types are installed in it, including ones that run code. "
@@ -234,6 +253,23 @@ public sealed class RuntimeRegistry(IExecutionHost host, NodePaths paths)
             if (all.RemoveAll(r => r.Id == id) == 0) return false;
             Save(all);
             return true;
+        }
+    }
+
+    /// <summary>Replaces the registration of the same id (its port may not be another runtime's).</summary>
+    public RuntimeRegistration Replace(RuntimeRegistration runtime)
+    {
+        if (runtime.Validate() is { } error) throw new NodeCommandException("bad_runtime", error, NodeExitCodes.Usage);
+        lock (_gate)
+        {
+            var all = Load().ToList();
+            var index = all.FindIndex(r => r.Id == runtime.Id);
+            if (index < 0) throw new NodeCommandException("runtime_unknown", $"No runtime '{runtime.Id}' is registered here.");
+            if (all.Any(r => r.Id != runtime.Id && r.Port == runtime.Port))
+                throw new NodeCommandException("port_taken", $"Runtime '{all.First(r => r.Id != runtime.Id && r.Port == runtime.Port).Id}' already uses port {runtime.Port}.");
+            all[index] = runtime;
+            Save(all);
+            return runtime;
         }
     }
 

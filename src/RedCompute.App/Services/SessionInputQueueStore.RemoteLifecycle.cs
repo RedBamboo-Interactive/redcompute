@@ -58,6 +58,22 @@ public sealed partial class SessionInputQueueStore
         return new(RemoteLifecycleState.Completed, new(result.GetInt32(0), result.GetFieldValue<byte[]>(1)));
     }
 
+    /// <summary>
+    /// Forgets a reservation that ended without a result (only <see cref="SessionRuntimeOperation.AdoptCarried"/>'s
+    /// refusals: the owner can fix what refused it, such as a folder put back, and the controller retries with the
+    /// same request id, which takes the session over under the same runtime id).
+    /// </summary>
+    internal async Task AbandonRemoteLifecycleAsync(SessionRuntimeGrant grant, CancellationToken ct = default)
+    {
+        if (grant.Operation != SessionRuntimeOperation.AdoptCarried)
+            throw new ArgumentException("Only a carried adoption's refusal is forgotten.", nameof(grant));
+        await using var connection = Open();
+        await using var delete = connection.CreateCommand();
+        delete.CommandText = "DELETE FROM RemoteSessionLifecycleCommands WHERE Status IS NULL AND " + MatchRemoteLifecycle;
+        BindRemoteLifecycle(delete, grant);
+        await delete.ExecuteNonQueryAsync(ct);
+    }
+
     /// <summary>Publishes the exact result once. A recovery attempt cannot replace a committed result.</summary>
     internal async Task<bool> CompleteRemoteLifecycleAsync(SessionRuntimeGrant grant, RemoteLifecycleReceipt receipt,
         CancellationToken ct = default)
@@ -85,7 +101,7 @@ public sealed partial class SessionInputQueueStore
             SELECT active.NodeId, active.RuntimeId, active.LogicalSessionId, active.Generation,
                    active.OwnerId, active.AccessScope, active.Body
             FROM RemoteSessionLifecycleCommands active
-            WHERE active.Operation IN ('Start','ActivateMove') AND active.Status BETWEEN 200 AND 299
+            WHERE active.Operation IN ('Start','ActivateMove','AdoptCarried') AND active.Status BETWEEN 200 AND 299
               AND json_extract(CAST(active.Body AS TEXT),'$.runtimeSessionId')=$runtime
               AND NOT EXISTS (
                   SELECT 1 FROM RemoteSessionLifecycleCommands retirement
@@ -115,7 +131,7 @@ public sealed partial class SessionInputQueueStore
             SELECT Status, Body FROM RemoteSessionLifecycleCommands
             WHERE NodeId=$node AND RuntimeId=$runtime AND LogicalSessionId=$logical AND Generation=$generation
               AND OwnerId=$owner AND AccessScope=$access
-              AND Operation IN ('Start','ActivateMove') AND Status BETWEEN 200 AND 299
+              AND Operation IN ('Start','ActivateMove','AdoptCarried') AND Status BETWEEN 200 AND 299
             """;
         BindRemoteLifecycleScope(read, scope);
         await using var result = await read.ExecuteReaderAsync(ct);
@@ -183,7 +199,7 @@ public sealed partial class SessionInputQueueStore
     private static void CheckRemoteLifecycleOperation(SessionRuntimeOperation operation)
     {
         if (operation is not (SessionRuntimeOperation.Start or SessionRuntimeOperation.Resume or SessionRuntimeOperation.Park
-                or SessionRuntimeOperation.ResolvePermission)
+                or SessionRuntimeOperation.ResolvePermission or SessionRuntimeOperation.AdoptCarried)
             && !SessionRuntimeProtocol.IsMoveOperation(operation))
             throw new ArgumentOutOfRangeException(nameof(operation), "Expected a lifecycle operation.");
     }

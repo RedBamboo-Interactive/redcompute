@@ -198,6 +198,101 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
                 JsonSerializer.SerializeToUtf8Bytes(request, Json));
     }
 
+    [Fact]
+    public async Task A_carried_session_is_taken_over_from_the_old_data_root_and_resumed_in_its_own_folder()
+    {
+        Directory.CreateDirectory(_root);
+        using var controller = NoiseKeyPair.Generate();
+        var carriedProvider = DispatchProxy.Create<ICarriedFixtureProvider, Provider>();
+        var plainProvider = DispatchProxy.Create<IFixtureProvider, Provider>();
+        var probe = (Provider)(object)carriedProvider;
+        var folder = Directory.CreateDirectory(Path.Combine(_root, "old-project")).FullName;
+        probe.Carried = ("old-session", "old-native-thread", "owner", folder);
+        var target = new RemoteSessionLaunchTarget(null, null);
+        var revision = RemoteSessionRuntimeConfiguration.RemoteSessionLaunchTargetRevision;
+        var scope = new SessionRuntimeScope("node", "sessions", "old-session", 0, "owner", target.Reference);
+        var scratch = new LeafNodeScratch(_root);
+        scratch.SetRoot(Path.Combine(_root, "node-scratch"));
+        var options = new RemoteSessionRuntimeConfig
+        {
+            Port = 40501,
+            RuntimeId = "sessions",
+            PairingStatePath = Path.Combine(_root, "node.json"),
+            ManagedProviderInstances = ["probe", "plain"],
+        };
+        var configuration = new RemoteSessionRuntimeConfiguration(options,
+            instance => instance switch { "probe" => carriedProvider, "plain" => plainProvider, _ => null });
+        var clock = new ScratchTestClock();
+        var oldRoot = Path.Combine(_root, "old-data-root");
+        var adopt = new RemoteSessionLifecycleRequest(revision, "probe", LaunchTarget: target,
+            Carried: new("old-session", "old-native-thread"));
+
+        // A worker provisioned without the old data root, or a provider that cannot import, does not take it over.
+        Assert.Equal(422, (await Open(null).ApplyAsync(SessionRuntimeOperation.AdoptCarried,
+            Grant(SessionRuntimeOperation.AdoptCarried, "no-root", adopt))).Status);
+        Assert.Equal(422, (await Open(oldRoot).ApplyAsync(SessionRuntimeOperation.AdoptCarried,
+            Grant(SessionRuntimeOperation.AdoptCarried, "plain", adopt with { ProviderInstanceId = "plain" }))).Status);
+        // Only the session the grant names, only into the scratch target, only as the dedicated operation.
+        Assert.Equal(400, (await Open(oldRoot).ApplyAsync(SessionRuntimeOperation.AdoptCarried,
+            Grant(SessionRuntimeOperation.AdoptCarried, "other", adopt with { Carried = new("another", "old-native-thread") }))).Status);
+        Assert.Equal(400, (await Open(oldRoot).ApplyAsync(SessionRuntimeOperation.AdoptCarried,
+            Grant(SessionRuntimeOperation.AdoptCarried, "model", adopt with { Model = "other-model" }))).Status);
+        Assert.Equal(400, (await Open(oldRoot).ApplyAsync(SessionRuntimeOperation.Start,
+            Grant(SessionRuntimeOperation.Start, "start-with-carried", adopt))).Status);
+        Assert.Equal(409, (await Open(oldRoot).ApplyAsync(SessionRuntimeOperation.AdoptCarried,
+            Grant(SessionRuntimeOperation.AdoptCarried, "wrong-native", adopt with { Carried = new("old-session", "another-thread") }))).Status);
+        Assert.Equal(404, (await Open(oldRoot).ApplyAsync(SessionRuntimeOperation.AdoptCarried,
+            SessionRuntimeGrant.Issue(controller, scope with { OwnerId = "stranger" }, SessionRuntimeOperation.AdoptCarried, "stranger",
+                clock.Now.AddSeconds(30), JsonSerializer.SerializeToUtf8Bytes(adopt, Json)))).Status);
+        Assert.Null(probe.Info);
+        Assert.Equal(0, probe.Starts);
+
+        // A refusal is not kept: once the owner puts the folder back, the same request takes the session over.
+        Directory.Delete(folder);
+        Assert.Equal(409, (await Open(oldRoot).ApplyAsync(SessionRuntimeOperation.AdoptCarried,
+            Grant(SessionRuntimeOperation.AdoptCarried, "adopt", adopt))).Status);
+        Directory.CreateDirectory(folder);
+        var accepted = await Open(oldRoot).ApplyAsync(SessionRuntimeOperation.AdoptCarried,
+            Grant(SessionRuntimeOperation.AdoptCarried, "adopt", adopt));
+        Assert.Equal(201, accepted.Status);
+        var thread = JsonSerializer.Deserialize<RemoteSessionLifecycleThread>(accepted.Body, Json)!;
+        Assert.Equal("old-native-thread", thread.NativeThreadId);
+        Assert.Equal(target, thread.LaunchTarget);
+        Assert.StartsWith("binding-", thread.RuntimeSessionId);
+        var import = probe.Imports.Last();
+        Assert.Equal(thread.RuntimeSessionId, import.RuntimeSessionId);
+        Assert.Equal((oldRoot, "old-session", "owner", "probe"), (import.DataRoot, import.CarriedSessionId, import.OwnerId, import.ProviderInstanceId));
+        Assert.Equal((SessionAccessLevels.Ask, SessionAccessLevels.Ask), (import.AccessLevel, import.MaxAccessLevel));
+        Assert.StartsWith(Path.Combine(_root, "node-scratch"), import.ScratchDirectory);
+        Assert.Equal(folder, probe.Info!.ProjectPath);
+        Assert.Equal(SessionStatus.Idle, probe.Info.Status);
+        Assert.Equal((0, 1), (probe.Starts, probe.Resumes));
+
+        // The retry replays the receipt; the session is then an ordinary remote session of the node, in its folder.
+        var replay = await Open(oldRoot).ApplyAsync(SessionRuntimeOperation.AdoptCarried, Grant(SessionRuntimeOperation.AdoptCarried, "adopt", adopt));
+        Assert.Equal(201, replay.Status);
+        Assert.Equal(accepted.Body, replay.Body);
+        Assert.Equal(1, probe.Resumes);
+        probe.Info.Status = SessionStatus.Stopped;
+        probe.Info.StopReason = SessionStopReasons.UserStopped;
+        var resume = new RemoteSessionLifecycleRequest(revision, "probe", RuntimeSessionId: thread.RuntimeSessionId,
+            NativeThreadId: thread.NativeThreadId, LaunchTarget: target);
+        var reopened = await Open(oldRoot).ApplyAsync(SessionRuntimeOperation.Resume, Grant(SessionRuntimeOperation.Resume, "resume", resume));
+        Assert.Equal(200, reopened.Status);
+        Assert.Equal(2, probe.Resumes);
+        Assert.Equal(folder, probe.Info.ProjectPath);
+        Assert.Equal(202, (await Open(oldRoot).ApplyAsync(SessionRuntimeOperation.SendInput,
+            Grant(SessionRuntimeOperation.SendInput, "input-1", resume with { Text = "hello", InputUid = "input-1" }))).Status);
+
+        RemoteSessionLifecycleRuntime Open(string? carriedRoot) => new(
+            new SessionInputQueueStore(_config, new(_config, Path.Combine(_root, "bytes"), Path.Combine(_root, "input.db"))),
+            () => new("node", "sessions", controller.PublicKey), configuration.ResolveAsync, clock,
+            configuredWorkspace: configuration.ResolveConfigured, scratch: scratch, carriedDataRoot: carriedRoot);
+        SessionRuntimeGrant Grant<T>(SessionRuntimeOperation operation, string key, T request) =>
+            SessionRuntimeGrant.Issue(controller, scope, operation, key, clock.Now.AddSeconds(30),
+                JsonSerializer.SerializeToUtf8Bytes(request, Json));
+    }
+
     private sealed class ScratchTestClock : TimeProvider
     {
         internal DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
@@ -1066,6 +1161,8 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
 
     public interface IFixtureProvider : ISessionProvider, ISessionInferenceSettings, IIdleSessionParkingProvider;
 
+    public interface ICarriedFixtureProvider : IFixtureProvider, ICarriedSessionProvider;
+
     public class Provider : DispatchProxy
     {
         public UnifiedSessionInfo? Info { get; private set; }
@@ -1116,6 +1213,7 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
                 new SessionInferenceOptions("probe-model", "low", [new("probe-model", "Probe", "low", ["low"])])),
             nameof(ISessionProvider.TrySendInputAsync) => Send((string?)args![3]),
             nameof(IIdleSessionParkingProvider.TryParkIdleSessionAsync) => Park((string)args![1]!),
+            nameof(ICarriedSessionProvider.ImportCarriedSession) => Import((CarriedSessionImport)args![0]!),
             _ => throw new InvalidOperationException(method?.Name),
         };
 
@@ -1144,6 +1242,30 @@ public sealed class RemoteSessionLifecycleRuntimeTests : IDisposable
             if (!LoseStartReply) return Task.FromResult<UnifiedSessionInfo?>(Info);
             LoseStartReply = false;
             return Task.FromException<UnifiedSessionInfo?>(new IOException("simulated lost reply after durable provider start"));
+        }
+
+        /// <summary>The old node zero's row: session id, native thread, owner and folder.</summary>
+        public (string Id, string Native, string Owner, string Folder)? Carried { get; set; }
+        public List<CarriedSessionImport> Imports { get; } = [];
+
+        private CarriedSessionImportResult Import(CarriedSessionImport import)
+        {
+            Imports.Add(import);
+            if (Info is { } existing)
+                return existing.Id == import.RuntimeSessionId && existing.ProviderSessionId == import.NativeSessionId
+                    ? CarriedSessionImportResult.AlreadyImported : CarriedSessionImportResult.NativeMismatch;
+            if (Carried is not { } old || old.Id != import.CarriedSessionId) return CarriedSessionImportResult.NotFound;
+            if (old.Native != import.NativeSessionId) return CarriedSessionImportResult.NativeMismatch;
+            if (old.Owner != import.OwnerId) return CarriedSessionImportResult.OwnerMismatch;
+            if (!Directory.Exists(old.Folder)) return CarriedSessionImportResult.ProjectPathMissing;
+            Info = new UnifiedSessionInfo
+            {
+                Id = import.RuntimeSessionId, Provider = ProviderName, ProviderEntity = import.ProviderInstanceId,
+                ProjectName = "carried", ProjectPath = old.Folder, UserId = import.OwnerId, ProviderSessionId = old.Native,
+                Status = SessionStatus.Stopped, StopReason = SessionStopReasons.UserStopped,
+                AccessLevel = import.AccessLevel, MaxAccessLevel = import.MaxAccessLevel,
+            };
+            return CarriedSessionImportResult.Imported;
         }
 
         private Task<SessionInputDeliveryResult> Send(string? uid)

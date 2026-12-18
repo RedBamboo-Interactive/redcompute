@@ -32,6 +32,7 @@ internal sealed partial class RemoteSessionRuntimeConfiguration
             || config.Workspaces.Count == 0 && config.ManagedProviderInstances.Count == 0
             || config.ManagedProviderInstances.Any(instance => !ControllerRemoteSessions.Identifier(instance))
             || config.ManagedRepositoryRoots.Any(root => !Path.IsPathFullyQualified(root))
+            || config.CarriedDataRoot is { } carried && (!Path.IsPathFullyQualified(carried) || config.ManagedProviderInstances.Count == 0)
             || config.Workspaces.Any(workspace => string.IsNullOrWhiteSpace(workspace.Reference)
                 || string.IsNullOrWhiteSpace(workspace.OwnerId) || !Path.IsPathFullyQualified(workspace.ProjectPath)
                 || string.IsNullOrWhiteSpace(workspace.ProviderInstanceId) || !SessionAccessLevels.IsKnown(workspace.AccessLevel))
@@ -43,6 +44,9 @@ internal sealed partial class RemoteSessionRuntimeConfiguration
         _config = config;
         _getProvider = getProvider;
     }
+
+    /// <summary>The former node zero's data root this worker takes sessions over from, or null.</summary>
+    internal string? CarriedDataRoot => _config.CarriedDataRoot;
 
     internal RemoteSessionRuntimeIdentity? CurrentPairing()
     {

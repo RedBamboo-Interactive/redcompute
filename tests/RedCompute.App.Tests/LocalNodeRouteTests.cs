@@ -219,6 +219,16 @@ public sealed class LocalNodeRouteTests : IAsyncLifetime
         Assert.Equal(["local-adoption-runtimes", "local-adoption-custody-start"], sent.Select(r => r["verb"]!.GetValue<string>()));
         Assert.Equal(plan.ToJsonString(), sent[0]["runtimes"]!.ToJsonString());
         Assert.Null(sent[0]["server"]); // the pending adoption's own receiving Leaf
+        Assert.Null(sent[0]["sessions"]);
+
+        // With session providers, the worker that takes their sessions over goes with the runtimes.
+        while (_fake.Requests.TryDequeue(out _)) { }
+        var sessions = new JsonObject { ["dataRoot"] = "C:/data", ["providers"] = new JsonArray("codex") };
+        var withSessions = new LocalNodeRoutes(_fake, line => _log.Enqueue(line), () => (JsonArray)plan.DeepClone(),
+            carriedSessions: () => (JsonObject)sessions.DeepClone());
+        Assert.Equal(202, (await SendAsync(withSessions, "POST", "/prepare-adoption", body)).Status);
+        Assert.Equal(sessions.ToJsonString(), _fake.Requests.First()["sessions"]!.ToJsonString());
+        while (_fake.Requests.TryDequeue(out _)) { }
 
         // An older agent (or a refusal) leaves the custody as it was: it still starts.
         while (_fake.Requests.TryDequeue(out _)) { }

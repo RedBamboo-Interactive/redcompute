@@ -483,19 +483,21 @@ now"); keep these stable:
 * Status codes: `200` the report; `404` (`node_not_found`) or `405` (an older RedCompute without the route) make RedLeaf
   fall back to its own setup steps; `429` and `5xx` are transient (retried at its next quiet start); `403` and anything
   else a refusal.
-* Sessions: there is no route to resume a former node zero's sessions on the node. RedLeaf shows them readable, not
-  continuable; a resume route, when added, is announced here with its name and shape.
+* Sessions: a former node zero's Claude Code and Codex sessions resume on the node through the ordinary
+  `POST /ai-session/sessions/{id}/resume` (10.4). RedLeaf shows a session resumable when the node is `attached &&
+  eligible` and lists an `ai-session.v1` runtime with `serving: true` whose `capabilities` include
+  `ai-session.resume-carried.v1`; otherwise readable, not continuable.
 
 Inventory, per kind:
 
 | Kind | Works through RemoteRuntimes | Owner's step | Gaps |
 |---|---|---|---|
 | `comfyui` | yes: carried from node zero (10.1) with its folders and database (10.2), kept up; image and video generation placed on the node | none when carried; else `runtime add comfyui --path … --port 8188 [--output-dir …] [--user-dir …] --keep-running --accept-graphs-run-installed-nodes` | none known |
-| `ai-session.v1` | yes for new sessions: `/ai-session/sessions` with a remote `placement.nodeId` starts on a managed session worker (`/ai-session/execute` stays 422) | `runtime provision ai-session.v1 --port … --api-port … --repositories <checkouts folder> --providers claude-code,codex`, then run the worker it prints (attach-only: nothing starts it) | 1b added `--providers` (it was Codex only). One `--repositories` root. The worker has its own data root: the old `claude.db`/`codex.db` sessions are not its sessions, so they are readable on the new server but not resumable there (open; RedLeaf workstream 5 shows them as such). `leaf-node uninstall` deletes the worker's databases. |
+| `ai-session.v1` | yes: new sessions with a remote `placement.nodeId` start on a managed session worker (`/ai-session/execute` stays 422), and the old zero's Claude Code and Codex sessions resume there (10.4) | none when carried: the adoption provisions the worker (`sessions`, ports from 18820) for node zero's session providers, and leaf-node runs RedCompute's own executable as it and keeps it up. Else `runtime provision ai-session.v1 --port … --api-port … [--repositories <checkouts folder>] --providers claude-code,codex [--carried-data-root <old data root>]`, then run the worker it prints | One `--repositories` root. The worker has its own data root and takes an old session over (a copy of its row, the old database only read) when it is resumed. Under `dotnet RedCompute.dll` the owner runs the worker. `leaf-node uninstall` deletes the worker's databases. |
 | `tts-local`, `stt-local`, `kev-local-quality` | yes: carried from node zero (10.1), started and kept up by leaf-node with node zero's launch; attached when node zero only reached them; TTS custom voices served from their folder (10.2) | none when carried; else `runtime add <kind> --path … --port … --keep-running` (Kev: `--launch-command`; TTS: `--voices-dir`) or `--attach` | none known; Kev reports the model and revisions it serves (10.3) |
 
-Not done (owner decisions, later slices): resuming old sessions on the node. The diarization backend STT calls on
-127.0.0.1:8768 is not a node runtime kind: a diarizing STT on the node needs it started by hand.
+Not done (owner decisions, later slices): OpenCode and Antigravity sessions are not carried. The diarization backend
+STT calls on 127.0.0.1:8768 is not a node runtime kind: a diarizing STT on the node needs it started by hand.
 
 ### 10.1 What node zero ran, carried to its leaf-node and kept up
 
@@ -581,3 +583,63 @@ not be the one the new server's own config pins. So the node says what it serves
   and falls back to its own config for any the node does not give (an older node gives none: as before). A change of
   any of them rebuilds the provider.
 
+### 10.4 Resuming the old zero's sessions on the node
+
+Agreed with RedLeaf workstream 5. There is no new client route: `POST /ai-session/sessions/{id}/resume` stays the only
+call, and RedLeaf (or a person in the dashboard) calls it as for any session.
+
+**Which sessions.** One RedCompute does not know (not its own, not bound to a node) whose RedLeaf entity names a remote
+node in `node_id` (RedLeaf re-tags the old zero's sessions to the adopted node at bind-pc), its native thread in
+`external_session_id`, and `provider` `claude-code` or `codex`. The caller must be signed, the entity's `user_id`, and
+the node's owner; for anyone else, or any other session, the route answers as before (`404 not_found`), so it reveals
+nothing.
+
+**What happens.** The controller picks the node's session workers (`ai-session.v1`, attach, running, listing
+`ai-session.typed-start.v1`) that list `ai-session.resume-carried.v1`, and sends the new session-runtime operation
+`AdoptCarried` (`POST /ai-session/v1/adopt-carried`, grant-signed like the others; NodeHub refuses it to a runtime without
+the capability). The scope is the session's own id at generation 0 with the worker's scratch target (`typed-launch-v1`,
+provider instance = the provider), the request names `carried {sessionId, nativeThreadId}`, and its request id is derived
+from node, runtime, session and owner, so a retry replays it. The worker:
+
+1. reads the session's row in the old data root it was provisioned with (`<root>/plugins/claude-code/claude.db` or
+   `<root>/plugins/codex/codex.db`, read only, never written);
+2. checks the native thread, the owner (a row without one is the owner's) and that the row's folder still exists;
+3. writes its own row under a fresh runtime id: the old folder, native thread, model, effort, title, quality tier and
+   developer instructions, the owner, and access `ask`/`ask` (the managed worker's cap, whatever the old session had);
+4. resumes it there (Claude `--resume`, Codex `thread/resume`) and answers the thread.
+
+The controller commits the binding as a start's, patches the entity (`status: Idle`, `stop_reason: null`, `node_id`,
+`placement {nodeId, sessionRuntime {id, workspace, revision, providerInstanceId}}`) and answers the session. From then
+on it is an ordinary remote session of the node: input, permissions, stop and resume go to the worker.
+
+**Answers.**
+
+| Status | `error` | Meaning |
+|---|---|---|
+| 200 | | the session, `nodeId` the node |
+| 404 | `not_found` | not such a session for this caller (as before) |
+| 404 | `session_not_found` | the old data root has no such row, or it is another person's |
+| 409 | `node_offline` | the node is not eligible (offline, revoked, too old) |
+| 409 | `provider_unavailable_on_node` | no session worker running there, or none serves the provider |
+| 409 | `project_path_missing` | the row's folder is gone; put it back and resume again |
+| 409 | `runtime_identity_mismatch` | the row names another native thread |
+| 422 | `resume_not_supported` | another provider, no native id, or the worker does not take sessions over (an older worker, or one provisioned without the old data root) |
+| 503 | `remote_resume_pending`, `remote_session_unavailable` | retry |
+
+A refusal is not kept by the worker: once its cause is fixed, the same retry takes the session over under the same
+runtime id.
+
+**The worker.** The adoption (10.1) carries `sessions {dataRoot, executable, providers}` beside the runtimes: node zero's
+data root, RedCompute's own executable (only when the process is `RedCompute`, not under `dotnet RedCompute.dll`), and its
+session providers (`claude-code`, `codex`; the active one first). At the pairing the agent records the data root in
+`<data>/node-zero.json` and provisions the worker `sessions` on the first free pair of ports from 18820, with
+`CarriedDataRoot` in its config. With an executable the registration is `keepRunning` and leaf-node runs it
+(`REDCOMPUTE_DATA_ROOT` set to the worker's own folder) and keeps it up as in 10.1; the server still sees an attach
+runtime it never starts or stops (`runtime_not_managed`). Without one the owner runs it. `runtime provision ai-session.v1
+--carried-data-root <folder>` (by default the recorded one) does the same by hand, and changes only that on an existing
+worker. An owner's runtime named `sessions` is left as it is.
+
+Not verified on a real machine: every RedCompute process takes the machine-wide `Global\RedCompute_SingleInstance`
+admission, so the worker leaf-node starts runs only once the old RedCompute has ended (a fenced source's kernel refuses to
+boot and no longer starts it; until then the worker exits and leaf-node restarts it with backoff, at most every 5
+minutes); and a real Claude Code or Codex resume of a thread from the old data root.
