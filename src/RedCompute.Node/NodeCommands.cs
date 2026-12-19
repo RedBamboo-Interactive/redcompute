@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using RedCompute.Node.Assets;
+using RedCompute.Node.Build;
 using RedCompute.Node.Control;
 using RedCompute.Node.Install;
 using RedCompute.Node.Pairing;
@@ -43,6 +44,8 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
                 --accept-graphs-run-installed-nodes
           leaf-node runtime add ai-session.v1 --attach http://127.0.0.1:<port> [--id <id>] [--label <label>]
           leaf-node runtime provision ai-session.v1 --port <port> --api-port <port> [--repositories <folder>] [--id <id>] [--providers codex,claude-code]
+          leaf-node runtime provision build.v1 --recipes <node-recipes.v1 manifest> --repo <name>=<path> [--repo …] [--settings <file>] [--id build]
+                (the server may start only the manifest's recipes, at a clean origin/main commit; a changed manifest needs provisioning again)
           leaf-node runtime add <tts-local|stt-local> --path <folder with server.py> --port <port> [--venv <venv>]
                 [--wsl <distro>] [--model <model>] [--revision <revision>] [--gpu cuda:0] [--keep-running]
                 [--voices-dir <folder>]   (tts-local: your custom voices; also with --attach, with --model)
@@ -425,7 +428,9 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
         switch (sub)
         {
             case "provision":
-                return await ProvisionSessionRuntimeAsync(positional, options, registry, ct);
+                return positional == BuildRuntimeProtocol.Kind
+                    ? await ProvisionBuildRuntimeAsync(args, options, registry, ct)
+                    : await ProvisionSessionRuntimeAsync(positional, options, registry, ct);
             case "add":
             {
                 var kind = positional ?? throw new NodeCommandException("usage", "Which kind? leaf-node runtime add comfyui …", NodeExitCodes.Usage);
@@ -512,7 +517,10 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
                 var id = positional ?? throw new NodeCommandException("usage", $"Which runtime? leaf-node runtime {sub} <id>", NodeExitCodes.Usage);
                 if (sub == "remove")
                 {
+                    var removed = registry.Load().FirstOrDefault(candidate => candidate.Id == id);
                     if (!registry.Remove(id)) throw new NodeCommandException("runtime_unknown", $"No runtime '{id}' is registered here.");
+                    // Removing the build runtime forgets what was provisioned; its finished runs stay in the build root.
+                    if (removed?.Kind == BuildRuntimeProtocol.Kind) File.Delete(BuildProvisioningStore.FileFor(env.Paths, id));
                 }
                 else
                 {
@@ -550,6 +558,8 @@ public sealed partial class NodeCommands(NodeEnvironment env, TextWriter output,
     private RuntimeRegistration RuntimeToAdd(string kind, IReadOnlyDictionary<string, string?> options, RuntimeRegistry registry)
     {
         string? Option(params string[] names) => names.Select(options.GetValueOrDefault).FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
+        if (kind == BuildRuntimeProtocol.Kind)
+            throw new NodeCommandException("usage", "A build runtime is provisioned, not added: leaf-node runtime provision build.v1 --recipes <manifest> --repo <name>=<path>.", NodeExitCodes.Usage);
         var attachUrl = options.TryGetValue("attach", out var url) ? url : null;
         var attach = options.ContainsKey("attach");
         if (string.IsNullOrWhiteSpace(attachUrl))

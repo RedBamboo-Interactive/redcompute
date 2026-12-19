@@ -91,6 +91,7 @@ public sealed class NodeAgent : IAsyncDisposable
     private readonly NodeEnvironment _env;
     private readonly NodeReporter _reporter;
     private readonly RuntimeManager _runtimes;
+    private readonly Build.BuildRuntimeHost _build;
     private readonly ForwardHost _forward;
     private readonly AssetStoreHost _assets;
     private readonly Transfer.TransferHost _transfer;
@@ -113,7 +114,8 @@ public sealed class NodeAgent : IAsyncDisposable
         _env = env;
         _reporter = new NodeReporter(env.Host, env.ProbeRunner ?? new HostProbeRunner(env.Host), env.Time);
         _runtimes = new RuntimeManager(env, env.RuntimeSpec, env.RuntimeProbe);
-        ForwardTarget = new RuntimeForwardTarget(_runtimes, env.Time, ActiveSessionPairing);
+        _build = new Build.BuildRuntimeHost(env);
+        ForwardTarget = new RuntimeForwardTarget(_runtimes, env.Time, ActiveSessionPairing, _build);
         _forward = new ForwardHost(ForwardTarget, audit: entry => env.Audit.Record("forward", entry.Path, entry.Outcome,
             $"{entry.Runtime} {entry.Mode}{(entry.Method is null ? "" : " " + entry.Method)} status {entry.Status?.ToString() ?? "-"}"
             + $" request {entry.RequestBytes} B response {entry.ResponseBytes} B"));
@@ -811,6 +813,7 @@ public sealed class NodeAgent : IAsyncDisposable
     {
         lock (_gate) _linkRun?.Cancel();
         if (Client is { } client) await client.DisposeAsync();
+        _build.Dispose();
         await _runtimes.DisposeAsync();
         await _transfer.DisposeAsync();
         _reporter.Dispose();

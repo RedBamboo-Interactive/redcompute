@@ -15,11 +15,12 @@ public static class RuntimeKinds
     public const string SttLocal = "stt-local";
     public const string Kev = "kev-local-quality";
 
-    public static IReadOnlyList<string> All { get; } = [ComfyUi, SessionRuntimeProtocol.Kind, TtsLocal, SttLocal, Kev];
+    public static IReadOnlyList<string> All { get; } = [ComfyUi, SessionRuntimeProtocol.Kind, BuildRuntimeProtocol.Kind, TtsLocal, SttLocal, Kev];
 
     public static string HealthPath(string kind) => kind switch
     {
         SessionRuntimeProtocol.Kind => SessionRuntimeProtocol.HealthPath,
+        BuildRuntimeProtocol.Kind => "/",
         TtsLocal or SttLocal => "/health",
         Kev => "/v1/models",
         _ => "/system_stats",
@@ -33,6 +34,7 @@ public static class RuntimeKinds
         SttLocal => ["stt"],
         Kev => ["decision"],
         SessionRuntimeProtocol.Kind => [SessionRuntimeProtocol.Kind, SessionRuntimeProtocol.BindingMoveCapability],
+        BuildRuntimeProtocol.Kind => [BuildRuntimeProtocol.Kind],
         _ => [],
     };
 
@@ -161,6 +163,8 @@ public sealed record RuntimeRegistration
         if (Port is < 1 or > 65535) return "The port is 1-65535.";
         if (Kind == SessionRuntimeProtocol.Kind && Managed != HostRuntimeManagement.Attach)
             return $"A {Kind} runtime must be attached to an owner-run loopback service.";
+        if (Kind == BuildRuntimeProtocol.Kind && Managed != HostRuntimeManagement.Attach)
+            return $"A {Kind} runtime runs inside Leaf Node: provision it with leaf-node runtime provision build.v1.";
         if (Managed == HostRuntimeManagement.Spawn && Kind is RuntimeKinds.TtsLocal or RuntimeKinds.SttLocal && string.IsNullOrWhiteSpace(ServerPath))
             return $"A {Kind} that Leaf Node starts needs --path (the folder with server.py); use --attach for one you run yourself.";
         if (Managed == HostRuntimeManagement.Spawn && Kind == RuntimeKinds.Kev && string.IsNullOrWhiteSpace(LaunchCommand))

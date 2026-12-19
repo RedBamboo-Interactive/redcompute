@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using RedCompute.Core.Providers;
 using RedCompute.NodeLink;
+using RedCompute.Node.Build;
 using RedCompute.PluginSdk.Hosting;
 
 namespace RedCompute.Node.Runtimes;
@@ -96,7 +97,9 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
         _env = env;
         _registry = new RuntimeRegistry(env.Host, env.Paths);
         _spec = spec ?? DefaultSpec;
-        _probe = probe ?? DefaultProbeAsync;
+        _probe = probe ?? ((registration, ct) => registration.Kind == BuildRuntimeProtocol.Kind
+            ? Task.FromResult(BuildProvisioningStore.Refusal(env.Paths, registration.Id, out _, out _) is null)
+            : DefaultProbeAsync(registration, ct));
         _helper = env.RuntimeHelper ?? (helper => env.Host.Processes.Start(helper));
     }
 
@@ -766,7 +769,9 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
                 else if (!entry.Managed)
                 {
                     entry.Status = healthy ? BackendStatus.Running : BackendStatus.Stopped;
-                    entry.Detail = healthy ? null : $"Nothing answers at 127.0.0.1:{registration.Port}.";
+                    entry.Detail = healthy ? null : registration.Kind == BuildRuntimeProtocol.Kind
+                        ? BuildProvisioningStore.Refusal(_env.Paths, registration.Id, out _, out _)?.Message
+                        : $"Nothing answers at 127.0.0.1:{registration.Port}.";
                 }
                 // A process a stop could not end stays in error ("did not stop") even while it still answers.
                 else if (entry.Alive && !entry.Stopping && !entry.StopOverdue && !adoptedGone)

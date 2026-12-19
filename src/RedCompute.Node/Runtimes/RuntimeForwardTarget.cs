@@ -5,6 +5,7 @@ using System.Text.Json;
 using RedCompute.NodeLink;
 using RedCompute.Core.Providers;
 using RedCompute.NodeLink.Forward;
+using RedCompute.Node.Build;
 
 namespace RedCompute.Node.Runtimes;
 
@@ -25,7 +26,7 @@ namespace RedCompute.Node.Runtimes;
 /// </list>
 /// </summary>
 public sealed class RuntimeForwardTarget(RuntimeManager runtimes, TimeProvider? time = null,
-    Func<NodePairing?>? activePairing = null) : IForwardTarget
+    Func<NodePairing?>? activePairing = null, BuildRuntimeHost? build = null) : IForwardTarget
 {
     private sealed record Admitted(RuntimeRegistration Runtime, AllowedRoute Route, string? Boundary);
 
@@ -60,6 +61,8 @@ public sealed class RuntimeForwardTarget(RuntimeManager runtimes, TimeProvider? 
         if (route is null) return ForwardDecision.Refuse(ForwardErrorCodes.RouteNotAllowed, refusal ?? "Not on the allowlist.");
         if (route.SessionOperation is not null && activePairing?.Invoke()?.LinkPin is null)
             return ForwardDecision.Refuse(ForwardErrorCodes.RouteNotAllowed, "Session routes require an active pinned pairing.");
+        if (route.BuildOperation is not null && (activePairing?.Invoke()?.LinkPin is null || build is null))
+            return ForwardDecision.Refuse(ForwardErrorCodes.RouteNotAllowed, "Build routes require an active pinned pairing.");
         if (RuntimeRoutes.ContentTypes(open.Headers) > 1)
             return ForwardDecision.Refuse(ForwardErrorCodes.RouteNotAllowed, "A request carries one Content-Type.");
         if (route.NeedsBody && open.BodyBytes == 0)
@@ -83,6 +86,8 @@ public sealed class RuntimeForwardTarget(RuntimeManager runtimes, TimeProvider? 
         if (route.Response == ResponseRule.NodeVoices)
             return new ForwardUpstreamResponse(200, [new("content-type", "application/json"), new("cache-control", "no-store")],
                 new MemoryStream(TtsVoices.VoicesAnswer(runtimes.Host, runtime)));
+        if (route.BuildOperation is { } buildOperation)
+            return await BuildExchangeAsync(runtime, buildOperation, route.MaxBody, requestBody, ct);
         var request = new HttpRequestMessage(new HttpMethod(open.Method!), Uri(runtime, route))
         {
             Version = HttpVersion.Version11,
@@ -151,6 +156,39 @@ public sealed class RuntimeForwardTarget(RuntimeManager runtimes, TimeProvider? 
         if (route.Response == ResponseRule.HistoryOutputs && response.IsSuccessStatusCode && route.PromptId is { } historyOf)
             stream = new HistoryAnswerRecorder(stream, answer => Outputs.Add(runtime.Id, ServerOutputs.FilesOf(answer.Span, historyOf)));
         return new ForwardUpstreamResponse((int)response.StatusCode, headers, stream, response);
+    }
+
+    /// <summary>
+    /// A <c>build.v1</c> command: the grant is checked against the controller key pinned for the current pairing (its own
+    /// domain, this node and runtime, this operation, 60 seconds), then the in-process <see cref="BuildRuntimeHost"/> answers.
+    /// Nothing is sent to any service; there is none.
+    /// </summary>
+    private async Task<ForwardUpstreamResponse> BuildExchangeAsync(RuntimeRegistration runtime, BuildRuntimeOperation operation,
+        long maxBody, Stream body, CancellationToken ct)
+    {
+        var pairing = activePairing?.Invoke();
+        if (pairing?.LinkPin is not { } pin || build is null)
+            throw new ForwardTargetException(ForwardErrorCodes.RouteNotAllowed, "Build routes require an active pinned pairing.");
+        BuildRuntimeGrant? grant;
+        try
+        {
+            var bytes = await RuntimeAnswers.ReadCappedAsync(body, maxBody, "build command", ct);
+            grant = JsonSerializer.Deserialize<BuildRuntimeGrant>(bytes);
+        }
+        catch (JsonException)
+        {
+            throw new ForwardTargetException(ForwardErrorCodes.RouteNotAllowed, "The build command envelope is invalid.");
+        }
+        if (grant is null || !grant.Verify(pin.PublicKeyBytes(), pairing.NodeId, runtime.Id, operation,
+                (time ?? TimeProvider.System).GetUtcNow()) || !ReferenceEquals(pairing, activePairing?.Invoke()))
+            throw new ForwardTargetException(ForwardErrorCodes.RouteNotAllowed, "The build command grant was refused.");
+        var answer = await build.ExecuteAsync(runtime.Id, grant, ct);
+        if (answer.Stream is not null)
+            return new ForwardUpstreamResponse(answer.Status, answer.Headers ?? [], answer.Stream);
+        var json = answer.Json ?? [];
+        return new ForwardUpstreamResponse(answer.Status,
+            [new("content-type", "application/json"), new("content-length", json.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                new("cache-control", "no-store")], new MemoryStream(json));
     }
 
     private async Task<HttpContent> VerifySessionCommandAsync(string runtimeId, SessionRuntimeOperation operation,

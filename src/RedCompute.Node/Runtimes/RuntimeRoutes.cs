@@ -53,11 +53,12 @@ public enum BodyRule
 /// <paramref name="View"/> is the file a <c>/view</c> asks for: one the server's own prompts produced.
 /// </summary>
 public sealed record AllowedRoute(string Path, string Query, long MaxBody, BodyRule Body, string? PromptId = null,
-    ResponseRule Response = ResponseRule.Pass, OutputFile? View = null, SessionRuntimeOperation? SessionOperation = null)
+    ResponseRule Response = ResponseRule.Pass, OutputFile? View = null, SessionRuntimeOperation? SessionOperation = null,
+    BuildRuntimeOperation? BuildOperation = null)
 {
     /// <summary>Whether the route needs a body (its rule reads one): a body-less request there is refused.</summary>
     public bool NeedsBody => Body is BodyRule.ImageUpload or BodyRule.QueueDeleteOnly or BodyRule.PromptSubmit or BodyRule.InterruptOwnPrompt
-        or BodyRule.FreeOnly or BodyRule.VoiceSelect || SessionOperation is not null;
+        or BodyRule.FreeOnly or BodyRule.VoiceSelect || SessionOperation is not null || BuildOperation is not null;
 }
 
 /// <summary>
@@ -95,6 +96,14 @@ public static class RuntimeRoutes
         {
             if (method == "POST" && pairs.Count == 0 && SessionRuntimeProtocol.OperationForPath(rebuiltPath) is { } operation)
                 return new AllowedRoute(rebuiltPath, "", SessionRuntimeProtocol.MaxExchangeBodyBytes, BodyRule.Any, SessionOperation: operation);
+            refusal = $"{method} {path} is not on the {kind} allowlist.";
+            return null;
+        }
+        if (kind == BuildRuntimeProtocol.Kind)
+        {
+            // Six signed commands and nothing else: never a path, a header or a body the node did not parse.
+            if (method == "POST" && pairs.Count == 0 && BuildRuntimeProtocol.OperationForPath(rebuiltPath) is { } build)
+                return new AllowedRoute(rebuiltPath, "", BuildRuntimeProtocol.MaxExchangeBodyBytes, BodyRule.Any, BuildOperation: build);
             refusal = $"{method} {path} is not on the {kind} allowlist.";
             return null;
         }
