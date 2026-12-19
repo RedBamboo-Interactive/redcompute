@@ -1,6 +1,9 @@
 using RedCompute.Core.Sessions;
 using RedCompute.Plugin.ClaudeCode;
+using System.Reflection;
 using RedCompute.PluginSdk;
+using RedCompute.PluginSdk.Hosting;
+using RedCompute.PluginSdk.Hosting.Local;
 using Xunit;
 
 namespace RedCompute.App.Tests;
@@ -98,6 +101,81 @@ public sealed class ClaudeCostBackfillTests : IDisposable
         Assert.False(File.Exists(marker));
     }
 
+    [Fact]
+    public void The_transcripts_and_the_marker_are_read_and_written_through_the_session_host()
+    {
+        WriteTranscript();
+        var local = new LocalExecutionHost("node_test");
+        var recorder = RecordingFiles.Wrap(local.Files, out var files);
+        var (service, store) = CreateService(host: new FilesHost(local, files));
+        store.SaveSession(Session("s1", cost: 0.01));
+        var marker = Path.Combine(_root, "cost-backfill-v1.done");
+
+        Assert.Equal(1, service.BackfillCostsFromTranscripts(marker)!.Raised);
+
+        Assert.Contains("FileExists", recorder.Calls);
+        Assert.Contains("ReadLines", recorder.Calls);
+        Assert.Contains("EnumerateFiles", recorder.Calls);
+        Assert.Contains("ReplaceAtomically", recorder.Calls);
+        Assert.Null(service.BackfillCostsFromTranscripts(marker));
+    }
+
+    [Fact]
+    public void A_host_without_files_makes_the_backfill_a_logged_no_op()
+    {
+        var refusing = DispatchProxy.Create<IHostFileSystem, Refusing>();
+        var logs = new List<string>();
+        var (service, store) = CreateService(host: new FilesHost(new LocalExecutionHost("node_test"), refusing), log: logs.Add);
+        store.SaveSession(Session("s1", cost: 0.01));
+
+        Assert.Null(service.BackfillCostsFromTranscripts(Path.Combine(_root, "cost-backfill-v1.done")));
+
+        Assert.Equal(0.01, store.FindSession("s1")!.CostUsd);
+        Assert.Contains(logs, l => l.Contains("Cost backfill skipped"));
+    }
+
+    private class Refusing : DispatchProxy
+    {
+        protected override object? Invoke(MethodInfo? method, object?[]? args)
+            => throw new RemoteOperationNotAllowedException("node_remote", "IHostFileSystem." + method!.Name);
+    }
+
+    private class RecordingFiles : DispatchProxy
+    {
+        private IHostFileSystem _inner = null!;
+        public List<string> Calls { get; } = [];
+
+        public static RecordingFiles Wrap(IHostFileSystem inner, out IHostFileSystem proxy)
+        {
+            proxy = Create<IHostFileSystem, RecordingFiles>();
+            var self = (RecordingFiles)(object)proxy;
+            self._inner = inner;
+            return self;
+        }
+
+        protected override object? Invoke(MethodInfo? method, object?[]? args)
+        {
+            lock (Calls) Calls.Add(method!.Name);
+            try { return method.Invoke(_inner, args); }
+            catch (TargetInvocationException ex) { throw ex.InnerException!; }
+        }
+    }
+
+    private sealed class FilesHost(IExecutionHost inner, IHostFileSystem files) : IExecutionHost
+    {
+        public string NodeId => inner.NodeId;
+        public HostPath Path(string value) => inner.Path(value);
+        public IHostPathRules PathRules => inner.PathRules;
+        public IHostProcesses Processes => inner.Processes;
+        public IHostContainment Containment => inner.Containment;
+        public IHostFileSystem Files => files;
+        public IHostNetwork Network => inner.Network;
+        public IHostPlatform Platform => inner.Platform;
+        public IHostHardware Hardware => inner.Hardware;
+        public IHostQueries Queries => inner.Queries;
+        public IHostRuntimes Runtimes => inner.Runtimes;
+    }
+
     private ClaudeSessionRecord Session(string id, double? cost, string model = "claude-opus-5-5") => new()
     {
         Id = id, ProjectName = "proj", ProjectPath = Project, ClaudeSessionId = CliId, Model = model,
@@ -125,14 +203,14 @@ public sealed class ClaudeCostBackfillTests : IDisposable
     private static string Reply(string id, string model, string usage)
         => $$"""{"type":"assistant","message":{"model":"{{model}}","id":"{{id}}","type":"message","role":"assistant","content":[],"usage":""" + usage + "}}";
 
-    private (ClaudeSessionService Service, ClaudeBackgroundWorkTests.RecordingStore Store) CreateService(Pricing? pricing = null)
+    private (ClaudeSessionService Service, ClaudeBackgroundWorkTests.RecordingStore Store) CreateService(Pricing? pricing = null, IExecutionHost? host = null, Action<string>? log = null)
     {
         var claudePath = Path.Combine(_root, "claude.exe");
         if (!File.Exists(claudePath)) File.WriteAllText(claudePath, "");
         var store = new ClaudeBackgroundWorkTests.RecordingStore();
         var service = new ClaudeSessionService(new ClaudeConfig { ClaudePath = claudePath },
             new ClaudeBackgroundWorkTests.MemoryJobTracker(), store, pricing ?? new Pricing(priced: true),
-            () => null, (_, _) => { }, action => action())
+            () => null, (m, _) => log?.Invoke(m), action => action(), host)
         {
             ProjectsRootOverride = Path.Combine(_root, "projects"),
         };

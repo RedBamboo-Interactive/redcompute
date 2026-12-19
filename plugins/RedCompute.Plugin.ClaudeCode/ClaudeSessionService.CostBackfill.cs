@@ -1,4 +1,5 @@
 using RedCompute.Core.Sessions;
+using RedCompute.PluginSdk.Hosting;
 
 namespace RedCompute.Plugin.ClaudeCode;
 
@@ -28,9 +29,21 @@ public partial class ClaudeSessionService
     /// of the session's current CLI id (and its subagents') is found: one written under an earlier id
     /// is not counted. A session without a transcript or without model pricing is skipped, and the
     /// read-time token floor stays its fallback. Returns null when <paramref name="markerPath"/> says
-    /// it already ran; it is written unless no session could be priced (pricing not loaded yet).
+    /// it already ran, and when the session host offers no files (a remote node) it logs and does nothing;
+    /// the marker is written unless no session could be priced (pricing not loaded yet).
     /// </summary>
     internal CostBackfillResult? BackfillCostsFromTranscripts(string? markerPath = null)
+    {
+        try { return Backfill(markerPath); }
+        catch (RemoteOperationNotAllowedException ex)
+        {
+            // A host that offers no files (a remote Leaf Node's) has no transcripts to read from here.
+            _log($"[Claude] Cost backfill skipped: {ex.Message}", null);
+            return null;
+        }
+    }
+
+    private CostBackfillResult? Backfill(string? markerPath)
     {
         if (markerPath is not null && _host.Files.FileExists(_host.Path(markerPath))) return null;
         int raised = 0, priced = 0, withoutTranscript = 0, withoutPricing = 0;
@@ -67,7 +80,7 @@ public partial class ClaudeSessionService
         _log($"[Claude] Cost backfill: raised {raised} of {priced} priced session(s) from their transcripts (+${added:0.00}); "
              + $"{withoutTranscript} without a transcript, {withoutPricing} without model pricing", null);
         if (markerPath is not null && (priced > 0 || withoutPricing == 0))
-            _host.Files.WriteAllText(_host.Path(markerPath), DateTimeOffset.UtcNow.ToString("O"));
+            _host.Files.ReplaceAtomically(_host.Path(markerPath), DateTimeOffset.UtcNow.ToString("O"));
         return new(raised, priced, withoutTranscript, withoutPricing, added);
     }
 
