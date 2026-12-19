@@ -91,6 +91,12 @@ public sealed class NodeBuildEndpointsTests : IAsyncLifetime
         // (name, allowed)
         yield return ["the owner, in person", true];
         yield return ["an Agent working for the owner", true];
+        // Release Manager is a plugin: the kernel signs its /compute calls for the person it runs for. RedLeaf's actor kinds for
+        // such calls are user (a person's request), app (the browser-initiated token) and automation (a re-signed background run).
+        yield return ["a plugin call signed for the owner", true];
+        yield return ["a plugin's browser-initiated call signed for the owner", true];
+        yield return ["a plugin's background run re-signed for the owner", true];
+        yield return ["a plugin call signed for an admin who is not the owner", false];
         yield return ["an admin who is not the owner, in person", false];
         yield return ["an Agent working for an admin who is not the owner", false];
         yield return ["another user", false];
@@ -106,6 +112,10 @@ public sealed class NodeBuildEndpointsTests : IAsyncLifetime
     {
         "the owner, in person" => User(Owner),
         "an Agent working for the owner" => Execution(Owner, "nova", "agent", "user"),
+        "a plugin call signed for the owner" => Execution(Owner, "release-manager", "user", "user"),
+        "a plugin's browser-initiated call signed for the owner" => Execution(Owner, "release-manager", "app", "user"),
+        "a plugin's background run re-signed for the owner" => Execution(Owner, "release-manager", "automation", "user"),
+        "a plugin call signed for an admin who is not the owner" => Execution(Admin, "release-manager", "user", "admin"),
         "an admin who is not the owner, in person" => User(Admin, "admin"),
         "an Agent working for an admin who is not the owner" => Execution(Admin, "nova", "agent", "admin"),
         "another user" => User(Stranger),
