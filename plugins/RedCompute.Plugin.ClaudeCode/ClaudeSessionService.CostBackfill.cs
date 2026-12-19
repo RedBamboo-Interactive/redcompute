@@ -32,7 +32,7 @@ public partial class ClaudeSessionService
     /// </summary>
     internal CostBackfillResult? BackfillCostsFromTranscripts(string? markerPath = null)
     {
-        if (markerPath is not null && File.Exists(markerPath)) return null;
+        if (markerPath is not null && _host.Files.FileExists(_host.Path(markerPath))) return null;
         int raised = 0, priced = 0, withoutTranscript = 0, withoutPricing = 0;
         var added = 0d;
         foreach (var record in _sessionStore.GetRecentSessions([], int.MaxValue, includeDismissed: true))
@@ -67,7 +67,7 @@ public partial class ClaudeSessionService
         _log($"[Claude] Cost backfill: raised {raised} of {priced} priced session(s) from their transcripts (+${added:0.00}); "
              + $"{withoutTranscript} without a transcript, {withoutPricing} without model pricing", null);
         if (markerPath is not null && (priced > 0 || withoutPricing == 0))
-            File.WriteAllText(markerPath, DateTimeOffset.UtcNow.ToString("O"));
+            _host.Files.WriteAllText(_host.Path(markerPath), DateTimeOffset.UtcNow.ToString("O"));
         return new(raised, priced, withoutTranscript, withoutPricing, added);
     }
 
