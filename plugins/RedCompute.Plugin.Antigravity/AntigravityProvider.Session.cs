@@ -86,7 +86,13 @@ public sealed partial class AntigravityProvider
     private async Task FinishTurnAsync(Session session, AntigravityTurn turn, Task<JsonElement> response)
     {
         string? outcome;
-        try { outcome = (await response).Text("stopReason"); }
+        JsonElement usage = default;
+        try
+        {
+            var result = await response;
+            outcome = result.Text("stopReason");
+            usage = result.Field("usage");
+        }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or OperationCanceledException)
         {
             outcome = ex is AcpException ? "failed" : "disconnected";
@@ -121,6 +127,7 @@ public sealed partial class AntigravityProvider
             info.LastTurnEndedAt = DateTimeOffset.UtcNow;
             info.LastTurnError = info.LastTurnOutcome == SessionTurnOutcomes.Failed ? "Antigravity did not complete the turn." : null;
             info.MessageCount += parts.Count;
+            AddUsage(info, usage);
             session.Saved = session.Saved with { PendingUid = null };
             _store.Save(session.Saved, parts);
             if (outcome is null or "failed")
@@ -135,6 +142,21 @@ public sealed partial class AntigravityProvider
             CloseWithGate(session, SessionStopReasons.OrphanedOnRestart);
         }
         finally { session.Gate.Release(); }
+    }
+
+    /// <summary>
+    /// Adds one turn's ACP <c>PromptResponse.usage</c> to the session's totals. Per ACP's token-usage
+    /// RFD <c>inputTokens</c> includes cached input and <c>outputTokens</c> includes thoughts, which is
+    /// how the shared estimator counts them. Its <c>usage_update</c> notifications carry only context
+    /// occupancy, so they are not billed tokens.
+    /// </summary>
+    internal static void AddUsage(UnifiedSessionInfo info, JsonElement usage)
+    {
+        static int? Add(int? total, int? turn)
+            => turn is not { } tokens ? total : (int)Math.Min(int.MaxValue, (long)(total ?? 0) + Math.Max(0, tokens));
+        info.InputTokens = Add(info.InputTokens, usage.Integer("inputTokens"));
+        info.CachedInputTokens = Add(info.CachedInputTokens, usage.Integer("cachedReadTokens"));
+        info.OutputTokens = Add(info.OutputTokens, usage.Integer("outputTokens"));
     }
 
     public InterruptResult InterruptSession(string sessionId)

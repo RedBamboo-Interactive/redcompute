@@ -175,18 +175,21 @@ internal sealed class AntigravitySessionStore
         var info = session.Info;
         if (parts is { Count: > 0 } && parts[0].Role != "user")
             SuiteMirror.PublishCompletedMessages(parts);
-        SuiteMirror.PublishSession(new AiSessionSnapshot
-        {
-            Id = info.Id, Provider = info.Provider, ProviderEntity = info.ProviderEntity,
-            ProjectPath = info.ProjectPath, ProjectName = info.ProjectName, RepositoryId = info.RepositoryId,
-            Placement = info.Placement?.ToJsonString(), NodeId = info.NodeId, StartedAt = info.StartedAt,
-            Status = info.Status.ToString(), StopReason = info.StopReason, Model = info.Model, Effort = info.Effort,
-            ExternalSessionId = info.ProviderSessionId, JobId = info.JobId, MessageCount = info.MessageCount,
-            UserId = info.UserId, Dismissed = info.Dismissed, QualityTier = info.QualityTier, Source = info.Source,
-        });
+        SuiteMirror.PublishSession(Snapshot(info));
         if (parts is { Count: > 0 } && parts[0].Role == "user")
             SuiteMirror.PublishMessages(parts);
     }
+
+    internal static AiSessionSnapshot Snapshot(UnifiedSessionInfo info) => new()
+    {
+        Id = info.Id, Provider = info.Provider, ProviderEntity = info.ProviderEntity,
+        ProjectPath = info.ProjectPath, ProjectName = info.ProjectName, RepositoryId = info.RepositoryId,
+        Placement = info.Placement?.ToJsonString(), NodeId = info.NodeId, StartedAt = info.StartedAt,
+        Status = info.Status.ToString(), StopReason = info.StopReason, Model = info.Model, Effort = info.Effort,
+        ExternalSessionId = info.ProviderSessionId, JobId = info.JobId, MessageCount = info.MessageCount,
+        UserId = info.UserId, Dismissed = info.Dismissed, QualityTier = info.QualityTier, Source = info.Source,
+        InputTokens = info.InputTokens, OutputTokens = info.OutputTokens, CacheReadInputTokens = info.CachedInputTokens,
+    };
 
     private SqliteConnection Open()
     {

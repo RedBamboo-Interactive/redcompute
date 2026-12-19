@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using RedCompute.Core.Configuration;
 using RedCompute.Core.Jobs;
@@ -243,6 +244,60 @@ public sealed class AntigravityProviderTests
             await legacy.ForceKillAsync(session.Id, SessionStopReasons.MaintenanceRestart);
             return session;
         }
+    }
+
+    [Fact]
+    public async Task Prompt_usage_adds_up_per_session_survives_a_reopen_and_reaches_the_snapshot()
+    {
+        using var fixture = new ProbeHarness("antigravity-usage");
+        var script = Replied();
+        // The shape agy acp answers session/prompt with (ACP token-usage RFD): input includes cached.
+        script["rpc"]!["results"]!["session/prompt"] = JsonNode.Parse("""
+            { "stopReason": "end_turn", "usage": { "inputTokens": 1200, "outputTokens": 80, "totalTokens": 1280,
+              "cachedReadTokens": 1000, "cachedWriteTokens": 0, "thoughtTokens": 30 } }
+            """);
+        var config = Configure(fixture, AntigravityProvider.ApiKey, script);
+        var jobs = new JobTracker();
+        var storage = Path.Combine(fixture.Root, "state");
+        string id;
+        await using (var provider = Create(config, jobs, storage))
+        {
+            var started = await Start(provider, fixture.Root, Provenance());
+            Assert.NotNull(started);
+            id = started.Id;
+            Assert.Null(provider.GetSessionInfo(id)!.InputTokens);
+            foreach (var uid in new[] { "turn-1", "turn-2" })
+            {
+                var idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                void OnStream(string _, UnifiedStreamEvent item)
+                {
+                    if (item is { Type: "status", Content: "idle" } && item.MessageUid == uid) idle.TrySetResult();
+                }
+                provider.SessionStreamEvent += OnStream;
+                Assert.Equal(SessionInputDeliveryStatus.Accepted,
+                    (await provider.TrySendInputAsync(id, [SessionInputPart.TextPart("hi")], null, uid)).Status);
+                await idle.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                provider.SessionStreamEvent -= OnStream;
+            }
+            await provider.ForceKillAsync(id, SessionStopReasons.MaintenanceRestart);
+        }
+
+        await using var reopened = Create(config, jobs, storage);
+        var info = reopened.GetSessionInfo(id)!;
+        Assert.Equal((2400, 2000, 160), (info.InputTokens, info.CachedInputTokens, info.OutputTokens));
+        var snapshot = AntigravitySessionStore.Snapshot(info);
+        Assert.Equal((2400, 2000, 160), (snapshot.InputTokens, snapshot.CacheReadInputTokens, snapshot.OutputTokens));
+        Assert.Equal(Model, snapshot.Model);
+    }
+
+    [Fact]
+    public void A_turn_without_usage_leaves_the_totals_unknown()
+    {
+        var info = new UnifiedSessionInfo { Id = "s", Provider = AntigravityProvider.Id, ProjectName = "p", ProjectPath = "p" };
+        AntigravityProvider.AddUsage(info, default);
+        Assert.Equal((null, null, null), (info.InputTokens, info.CachedInputTokens, info.OutputTokens));
+        AntigravityProvider.AddUsage(info, JsonDocument.Parse("""{ "inputTokens": 5, "outputTokens": 2, "totalTokens": 7 }""").RootElement);
+        Assert.Equal((5, null, 2), (info.InputTokens, info.CachedInputTokens, info.OutputTokens));
     }
 
     private static ProviderConfig Configure(ProbeHarness fixture, string mode, JsonObject script) => new()
