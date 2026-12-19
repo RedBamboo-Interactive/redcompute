@@ -14,6 +14,8 @@ public sealed class BackgroundTaskInfo
     /// <summary><see cref="BackgroundTaskStatuses"/>.</summary>
     public required string Status { get; init; }
     public string? Description { get; init; }
+    /// <summary>A shell task's command line, from the tool call that launched it; null when unknown.</summary>
+    public string? Command { get; init; }
     public string? AgentType { get; init; }
     public string? Summary { get; init; }
     public BackgroundTaskUsage? Usage { get; init; }

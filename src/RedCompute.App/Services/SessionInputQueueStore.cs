@@ -131,7 +131,9 @@ public sealed record SessionTurnRecord(
     string? InterruptSource, string? InterruptedByMessageUid,
     // The provider's error, recorded only for a failed turn.
     string? Error = null,
-    SessionTurnFailureMetadata? Failure = null, string? AssistantMessageUid = null, SessionTurnTextProof? FinalText = null)
+    SessionTurnFailureMetadata? Failure = null, string? AssistantMessageUid = null, SessionTurnTextProof? FinalText = null,
+    // The turn's final answer as the canonical transcript recorded it while the turn was open.
+    SessionTurnFinalAnswer? FinalAnswer = null)
 {
     public bool Interrupted => Outcome == SessionTurnOutcomes.Interrupted;
 
@@ -155,6 +157,32 @@ public sealed record SessionTurnRecord(
 }
 
 public sealed record SessionTurnFailureMetadata(SessionTurnFailure Kind, SessionAuthenticationTarget? Target);
+
+/// <summary>
+/// A turn's final answer: the top-level (never a subagent's) assistant text of phase final_answer the
+/// canonical transcript recorded while the turn was open, assembled by identity: the parts of one
+/// messageUid in transcript sequence order, each sequence once. A later messageUid in the same turn (a
+/// steer opens a new assistant message) replaces an earlier one; nothing is chosen by length or timing.
+/// Bounded to <see cref="MaxChars"/>; <see cref="Truncated"/> says the text was cut.
+/// </summary>
+public sealed record SessionTurnFinalAnswer(string MessageUid, string Text, bool Truncated)
+{
+    public const int MaxChars = 6000;
+    // Stored parts: enough for any real answer, bounded so a pathological stream cannot grow the row.
+    internal const int MaxParts = 64;
+
+    internal sealed record Part(long Sequence, string Text);
+    internal sealed record Stored(string MessageUid, List<Part> Parts, bool Dropped);
+
+    internal static SessionTurnFinalAnswer? From(Stored? stored)
+    {
+        if (stored is null || stored.Parts.Count == 0) return null;
+        var text = string.Concat(stored.Parts.OrderBy(part => part.Sequence).Select(part => part.Text));
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        var truncated = stored.Dropped || text.Length > MaxChars;
+        return new(stored.MessageUid, text.Length > MaxChars ? text[..MaxChars] : text, truncated);
+    }
+}
 
 /// <summary>The session state a turn ended in, as handed to <see cref="SessionInputQueueStore.CloseTurn"/>.</summary>
 public sealed record SessionTurnEnd(string Status, string? StopReason, string? ProviderOutcome,
@@ -1538,7 +1566,7 @@ public sealed partial class SessionInputQueueStore
         cmd.CommandText = "PRAGMA table_info(SessionTurns)";
         using (var reader = cmd.ExecuteReader())
             while (reader.Read()) turnColumns.Add(reader.GetString(1));
-        foreach (var column in new[] { "Error", "FailureMetadata", "AssistantMessageUid", "FinalTextProof" })
+        foreach (var column in new[] { "Error", "FailureMetadata", "AssistantMessageUid", "FinalTextProof", "FinalAnswer" })
         {
             if (turnColumns.Contains(column)) continue;
             cmd.CommandText = $"ALTER TABLE SessionTurns ADD COLUMN {column} TEXT NULL";
@@ -1813,9 +1841,75 @@ public sealed partial class SessionInputQueueStore
                 Text("InterruptSource"), Text("InterruptedByMessageUid"), Text("Error"),
                 Text("FailureMetadata") is { } failure ? JsonSerializer.Deserialize<SessionTurnFailureMetadata>(failure) : null,
                 Text("AssistantMessageUid"),
-                Text("FinalTextProof") is { } proof ? JsonSerializer.Deserialize<SessionTurnTextProof>(proof) : null));
+                Text("FinalTextProof") is { } proof ? JsonSerializer.Deserialize<SessionTurnTextProof>(proof) : null,
+                SessionTurnFinalAnswer.From(ReadFinalAnswer(Text("FinalAnswer")))));
         }
         return turns;
+    }
+
+    private static SessionTurnFinalAnswer.Stored? ReadFinalAnswer(string? json)
+    {
+        if (json is null) return null;
+        try { return JsonSerializer.Deserialize<SessionTurnFinalAnswer.Stored>(json); }
+        catch (JsonException) { return null; }
+    }
+
+    /// <summary>
+    /// The canonical transcript stamped one assistant text record. A top-level final_answer part is
+    /// recorded on the session's running turn, keyed by its messageUid and transcript sequence, so the
+    /// turn's reports can carry the answer however the turn is reported and after a restart. Anything
+    /// else (commentary, a subagent's text, no running turn) is ignored. Never throws.
+    /// </summary>
+    internal void RecordTranscriptText(string sessionId, string messageUid, long sequence, string? phase,
+        string? parentToolUseId, string? text)
+    {
+        if (phase != "final_answer" || !string.IsNullOrEmpty(parentToolUseId) || string.IsNullOrEmpty(text)
+            || string.IsNullOrEmpty(messageUid)) return;
+        try
+        {
+            using var connection = Open();
+            using var transaction = connection.BeginTransaction(deferred: false);
+            using var select = connection.CreateCommand();
+            select.Transaction = transaction;
+            select.CommandText = "SELECT TurnId, FinalAnswer FROM SessionTurns WHERE SessionId=$sessionId AND EndedAt IS NULL AND ActiveSeen=1 ORDER BY OpenedAt DESC LIMIT 1";
+            Add(select, "$sessionId", sessionId);
+            string? turnId = null, json = null;
+            using (var reader = select.ExecuteReader())
+                if (reader.Read())
+                {
+                    turnId = reader.GetString(0);
+                    json = reader.IsDBNull(1) ? null : reader.GetString(1);
+                }
+            if (turnId is null) return;
+            var stored = ReadFinalAnswer(json);
+            if (stored is null || stored.MessageUid != messageUid) stored = new(messageUid, [], false);
+            if (stored.Parts.Any(part => part.Sequence == sequence)) return;
+            var parts = stored.Parts;
+            var dropped = stored.Dropped;
+            if (parts.Count >= SessionTurnFinalAnswer.MaxParts) dropped = true;
+            else parts.Add(new(sequence, text.Length > SessionTurnFinalAnswer.MaxChars + 1 ? text[..(SessionTurnFinalAnswer.MaxChars + 1)] : text));
+            using var update = connection.CreateCommand();
+            update.Transaction = transaction;
+            update.CommandText = "UPDATE SessionTurns SET FinalAnswer=$answer WHERE SessionId=$sessionId AND TurnId=$turnId AND EndedAt IS NULL";
+            Add(update, "$answer", JsonSerializer.Serialize(stored with { Parts = parts, Dropped = dropped }));
+            Add(update, "$sessionId", sessionId); Add(update, "$turnId", turnId);
+            update.ExecuteNonQuery();
+            transaction.Commit();
+        }
+        catch (Exception)
+        {
+            // The transcript write path must never fail on this bookkeeping; the report omits the text.
+        }
+    }
+
+    /// <summary>The inputs a turn carried (the claimed batch and any input steered into it).</summary>
+    internal async Task<IReadOnlyList<SessionInputQueueItem>> FindTurnInputsAsync(string sessionId, string turnId, CancellationToken ct = default)
+    {
+        await using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT * FROM SessionQueuedInputs WHERE SessionId=$session AND TurnId=$turn AND InferenceChangeJson IS NULL AND BindingChangeJson IS NULL ORDER BY Sequence";
+        Add(command, "$session", sessionId); Add(command, "$turn", turnId);
+        return await ReadItemsAsync(command, ct);
     }
 
     private static void Add(SqliteCommand command, string name, object value) => command.Parameters.AddWithValue(name, value);

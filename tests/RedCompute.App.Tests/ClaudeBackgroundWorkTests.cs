@@ -399,6 +399,27 @@ public sealed class ClaudeBackgroundWorkTests : IDisposable
         Assert.DoesNotContain(h.Live, e => e.Type == "task");
     }
 
+    // A stalled-background report names what is waiting (2026-12-19: `gpu_lock.py --wait`): the command
+    // comes from the Bash call that launched the shell, whose durable record precedes the task.
+    [Fact]
+    public async Task A_background_shell_carries_the_command_of_the_call_that_launched_it()
+    {
+        var h = Start();
+        Assert.True(await h.Service.SendInput(h.Id, [SessionInputPart.TextPart("launch")], messageUid: "user-1"));
+        h.Store.AddMessage(new ClaudeMessageRecord
+        {
+            SessionId = h.Id, Role = "assistant", EventType = "tool_use", ToolName = "Bash", MessageId = "toolu_lock",
+            ToolInput = """{"command":"python tools/gpu_lock.py --wait","run_in_background":true}""",
+        });
+        h.Feed("""{"type":"system","subtype":"task_started","task_id":"blk1","run_id":"r1","tool_use_id":"toolu_lock","description":"Wait for the GPU lock","task_type":"local_bash"}""");
+        h.Feed("""{"type":"system","subtype":"task_started","task_id":"agent1","run_id":"r2","tool_use_id":"toolu_lock","description":"Research","task_type":"local_agent"}""");
+
+        var tasks = h.Service.GetBackgroundTasks(h.Id);
+        Assert.Equal("python tools/gpu_lock.py --wait", Assert.Single(tasks, t => t.TaskId == "blk1").Command);
+        // Only a shell has a command.
+        Assert.Null(Assert.Single(tasks, t => t.TaskId == "agent1").Command);
+    }
+
     private static Predicate<JsonElement> IsSubtype(string subtype) => line =>
         line.GetProperty("type").GetString() == "system"
         && line.TryGetProperty("subtype", out var s) && s.GetString() == subtype;

@@ -44,6 +44,7 @@ internal sealed class ClaudeBackgroundTaskTracker
         public string Kind { get; set; } = BackgroundTaskKinds.Other;
         public string Status { get; set; } = BackgroundTaskStatuses.Running;
         public string? Description { get; set; }
+        public string? Command { get; set; }
         public string? AgentType { get; set; }
         public string? Summary { get; set; }
         public BackgroundTaskUsage? Usage { get; set; }
@@ -67,6 +68,7 @@ internal sealed class ClaudeBackgroundTaskTracker
             Kind = Kind,
             Status = Status,
             Description = Description,
+            Command = Command,
             AgentType = AgentType,
             Summary = Summary,
             Usage = Usage,
@@ -106,7 +108,9 @@ internal sealed class ClaudeBackgroundTaskTracker
         lock (_gate) return _taskIdsByRunId.GetValueOrDefault(runId);
     }
 
-    public Change Started(JsonElement root, Func<string, string?> resolveMessageUid, DateTimeOffset now)
+    /// <param name="resolveCommand">A shell task's command from the tool call that launched it (by tool use id).</param>
+    public Change Started(JsonElement root, Func<string, string?> resolveMessageUid, DateTimeOffset now,
+        Func<string, string?>? resolveCommand = null)
     {
         if (Str(root, "task_id") is not { } taskId) return Change.None;
         lock (_gate)
@@ -118,7 +122,7 @@ internal sealed class ClaudeBackgroundTaskTracker
                 if (!_foreground.TryGetValue(taskId, out var foreground))
                     _foreground[taskId] = foreground = new TaskState { TaskId = taskId, StartedAt = now };
                 Apply(foreground, root);
-                Attribute(foreground, root, resolveMessageUid);
+                Attribute(foreground, root, resolveMessageUid, resolveCommand);
                 return Change.None;
             }
 
@@ -127,7 +131,7 @@ internal sealed class ClaudeBackgroundTaskTracker
             var previousRun = task.RunId;
             Apply(task, root);
             if (task.TerminalRecorded && Reopen(task, previousRun)) return new(ChangeKind.Lifecycle, []);
-            Attribute(task, root, resolveMessageUid);
+            Attribute(task, root, resolveMessageUid, resolveCommand);
             if (task.StartRecorded || task.TerminalRecorded) return new(ChangeKind.Lifecycle, []);
             task.StartRecorded = true;
             if (!BackgroundTaskStatuses.IsTerminal(task.Status)) _running.Add(taskId);
@@ -258,11 +262,13 @@ internal sealed class ClaudeBackgroundTaskTracker
         return new(ChangeKind.Lifecycle, [task.ToInfo()]);
     }
 
-    private static void Attribute(TaskState task, JsonElement root, Func<string, string?> resolveMessageUid)
+    private static void Attribute(TaskState task, JsonElement root, Func<string, string?> resolveMessageUid,
+        Func<string, string?>? resolveCommand)
     {
         if (Str(root, "tool_use_id") is not { } toolUseId) return;
         task.ParentToolUseId = toolUseId;
         task.MessageUid ??= resolveMessageUid(toolUseId);
+        if (task.Kind == BackgroundTaskKinds.Shell) task.Command ??= resolveCommand?.Invoke(toolUseId);
     }
 
     /// <summary>
@@ -315,6 +321,7 @@ internal sealed class ClaudeBackgroundTaskTracker
         }
         if (Str(source, "task_type") is { } taskType) task.Kind = Kind(taskType);
         task.Description = Str(source, "description") ?? task.Description;
+        task.Command = Str(source, "command") ?? task.Command;
         task.AgentType = Str(source, "subagent_type") ?? task.AgentType;
         task.ParentTaskId = Str(source, "parent_task_id") ?? task.ParentTaskId;
     }

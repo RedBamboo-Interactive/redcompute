@@ -23,12 +23,21 @@ namespace RedCompute.App.Services;
 /// The hold is derived from the delegate's live state on every check, so a delegate that ends,
 /// parks or is stopped releases it without any bookkeeping.
 /// </para>
+/// <para>
+/// The same sweep keeps a third clock: a session Idle with background work still alive whose
+/// transcript has not moved (no event, no task output or notification) for <see cref="DefaultStallAfter"/>
+/// may be stuck (2026-12-19: a background `gpu_lock.py --wait` behind a dead holder never ended, so the
+/// settled signal never came). <see cref="BackgroundStalled"/> fires once per background stretch; any turn
+/// ends the stretch. It only reports: nothing is parked, stopped or killed because of it.
+/// </para>
 /// </remarks>
 public sealed class IdleSessionParkingCoordinator
 {
     private static readonly TimeSpan DefaultSweepInterval = TimeSpan.FromMinutes(1);
     /// <summary>Well above the provider's wake latency (Claude CLI 2.1.309: 0.5-1.9 s observed).</summary>
     internal static readonly TimeSpan DefaultSettleAfter = TimeSpan.FromSeconds(10);
+    /// <summary>Background work with no transcript activity for this long is reported as stalled.</summary>
+    internal static readonly TimeSpan DefaultStallAfter = TimeSpan.FromMinutes(20);
     private readonly CapabilityRegistry _registry;
     private readonly SessionInputQueueService _inputQueue;
     private readonly TimeSpan _idleTimeout;
@@ -41,12 +50,24 @@ public sealed class IdleSessionParkingCoordinator
     private readonly ConcurrentDictionary<string, DateTimeOffset> _eligibleSince = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _settled = new(StringComparer.Ordinal);
     private readonly TimeSpan _settleAfter;
+    private readonly TimeSpan _stallAfter;
+    private readonly Func<string, DateTimeOffset?> _lastActivity;
+    // Background stretch: since when the session has been Idle with live background work, and
+    // whether this stretch was already reported stalled.
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _backgroundSince = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _stalled = new(StringComparer.Ordinal);
 
     /// <summary>
     /// A session has been continuously Idle with nothing running and nothing queued for the settle
     /// window: (providerId, sessionId). Raised once per eligible period.
     /// </summary>
     public event Action<string, string>? Settled;
+
+    /// <summary>
+    /// A session has been Idle with live background work and no transcript activity for the stall
+    /// window: (providerId, sessionId, quiet since). Raised once per background stretch.
+    /// </summary>
+    public event Action<string, string, DateTimeOffset>? BackgroundStalled;
 
     public IdleSessionParkingCoordinator(
         CapabilityRegistry registry,
@@ -57,11 +78,15 @@ public sealed class IdleSessionParkingCoordinator
         Func<DateTimeOffset>? utcNow = null,
         Func<UnifiedSessionInfo, bool>? keepResident = null,
         TimeSpan? settleAfter = null,
-        Func<string, IReadOnlyCollection<Guid>>? supervisedJobs = null)
+        Func<string, IReadOnlyCollection<Guid>>? supervisedJobs = null,
+        Func<string, DateTimeOffset?>? lastActivity = null,
+        TimeSpan? stallAfter = null)
     {
         if (idleTimeout <= TimeSpan.Zero && idleTimeout != Timeout.InfiniteTimeSpan)
             throw new ArgumentOutOfRangeException(nameof(idleTimeout));
         _settleAfter = settleAfter ?? DefaultSettleAfter;
+        _stallAfter = stallAfter ?? DefaultStallAfter;
+        _lastActivity = lastActivity ?? (_ => null);
         _registry = registry;
         _inputQueue = inputQueue;
         _idleTimeout = idleTimeout;
@@ -111,6 +136,8 @@ public sealed class IdleSessionParkingCoordinator
         {
             _eligibleSince.Clear();
             _settled.Clear();
+            _backgroundSince.Clear();
+            _stalled.Clear();
             return;
         }
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -122,6 +149,7 @@ public sealed class IdleSessionParkingCoordinator
                 ct.ThrowIfCancellationRequested();
                 var key = Key(provider.ProviderId, candidate.Id);
                 seen.Add(key);
+                ObserveBackgroundStretch(provider.ProviderId, candidate, key, now);
 
                 if (!IsProviderEligible(candidate) || await _inputQueue.HasQueuedInputAsync(candidate.Id, ct))
                 {
@@ -167,7 +195,30 @@ public sealed class IdleSessionParkingCoordinator
 
         foreach (var key in _eligibleSince.Keys)
             if (!seen.Contains(key)) Forget(key);
+        foreach (var key in _backgroundSince.Keys)
+            if (!seen.Contains(key)) ForgetStretch(key);
     }
+
+    private void ObserveBackgroundStretch(string providerId, UnifiedSessionInfo candidate, string key, DateTimeOffset now)
+    {
+        if (!IsBackgroundOnly(candidate)) { ForgetStretch(key); return; }
+        var since = _backgroundSince.GetOrAdd(key, now);
+        // Quiet since the stretch began or the transcript last moved, whichever is later.
+        var quietSince = _lastActivity(candidate.Id) is { } activity && activity > since ? activity : since;
+        if (now - quietSince < _stallAfter || !_stalled.TryAdd(key, 0)) return;
+        _log($"[IdleParking] {providerId} session {candidate.Id}: background work has made no progress since {quietSince:O}", candidate.JobId);
+        try { BackgroundStalled?.Invoke(providerId, candidate.Id, quietSince); }
+        catch (Exception ex) { _log($"[IdleParking] BackgroundStalled handler failed for {candidate.Id}: {ex.Message}", candidate.JobId); }
+    }
+
+    private void ForgetStretch(string key)
+    {
+        _backgroundSince.TryRemove(key, out _);
+        _stalled.TryRemove(key, out _);
+    }
+
+    private static bool IsBackgroundOnly(UnifiedSessionInfo session)
+        => session.Status == SessionStatus.Idle && SessionWorkStates.RunningBackgroundTasks(session.BackgroundTasks) > 0;
 
     private void Forget(string key)
     {
@@ -215,6 +266,11 @@ public sealed class IdleSessionParkingCoordinator
             _eligibleSince.TryAdd(key, _utcNow());
         else
             Forget(key);
+        // A turn (or the work ending) ends the background stretch; a new one starts at its next Idle.
+        if (IsBackgroundOnly(session))
+            _backgroundSince.TryAdd(key, _utcNow());
+        else
+            ForgetStretch(key);
     }
 
     private static string Key(string providerId, string sessionId) => $"{providerId}\n{sessionId}";

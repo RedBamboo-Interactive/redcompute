@@ -21,6 +21,7 @@ public sealed class IdleSessionParkingCoordinatorTests : IDisposable
     private readonly SessionInputQueueStore _store;
     private readonly SessionInputQueueService _queue;
     private readonly ParkingProvider _runtime;
+    private readonly CapabilityRegistry _registry;
     private readonly IdleSessionParkingCoordinator _coordinator;
     private DateTimeOffset _now;
     private Func<bool> _keepResident = () => false;
@@ -34,7 +35,7 @@ public sealed class IdleSessionParkingCoordinatorTests : IDisposable
         _store = new(_config, _attachments);
         var provider = DispatchProxy.Create<ITestProvider, ParkingProvider>();
         _runtime = (ParkingProvider)(object)provider;
-        var registry = new CapabilityRegistry();
+        var registry = _registry = new CapabilityRegistry();
         registry.Register("ai-session",
             new CapabilityDefinition { Slug = "ai-session", DisplayName = "Test" },
             new CapabilityConfig(),
@@ -83,6 +84,95 @@ public sealed class IdleSessionParkingCoordinatorTests : IDisposable
         Assert.Equal(["session", "session"], settled);
         Assert.Equal(0, _runtime.Parks);
     }
+
+    // 2026-12-19: a background `gpu_lock.py --wait` behind a dead holder never ended, so the session
+    // never settled and nobody heard anything for 90 minutes.
+    [Fact]
+    public async Task Background_work_silent_for_twenty_minutes_is_reported_stalled_once_per_stretch()
+    {
+        DateTimeOffset? activity = null;
+        var (coordinator, stalled) = StallCoordinator(() => activity);
+        var start = DateTimeOffset.Parse("2026-12-19T15:17:00Z");
+        _now = start;
+        _runtime.Info.BackgroundTasks = [Running("b1")];
+        _runtime.Emit("session.updated");
+
+        await coordinator.SweepAsync(start.AddMinutes(19).AddSeconds(59));
+        Assert.Empty(stalled);
+        await coordinator.SweepAsync(start.AddMinutes(20));
+        Assert.Equal([("session", start)], stalled);
+        // Not twice in one stretch, however long it lasts.
+        await coordinator.SweepAsync(start.AddMinutes(21));
+        await coordinator.SweepAsync(start.AddMinutes(90));
+        Assert.Single(stalled);
+        Assert.Equal(0, _runtime.Parks);
+        Assert.Equal(SessionStatus.Idle, _runtime.Info.Status);
+
+        // A turn runs (Laurent typed) and ends with the wait still running: a new stretch, reported in turn.
+        _now = start.AddMinutes(93);
+        _runtime.Info.Status = SessionStatus.Active; _runtime.Emit("session.updated");
+        _runtime.Info.Status = SessionStatus.Idle; _runtime.Emit("session.updated");
+        await coordinator.SweepAsync(start.AddMinutes(94));
+        await coordinator.SweepAsync(start.AddMinutes(112));
+        Assert.Single(stalled);
+        await coordinator.SweepAsync(start.AddMinutes(113));
+        Assert.Equal(2, stalled.Count);
+        Assert.Equal(start.AddMinutes(93), stalled[1].QuietSince);
+    }
+
+    [Fact]
+    public async Task Background_work_that_keeps_producing_output_is_never_reported_stalled()
+    {
+        DateTimeOffset? activity = null;
+        var (coordinator, stalled) = StallCoordinator(() => activity);
+        var start = DateTimeOffset.Parse("2026-12-19T15:17:00Z");
+        _now = start;
+        _runtime.Info.BackgroundTasks = [Running("b1")];
+        _runtime.Emit("session.updated");
+
+        // A subagent or a monitored log moves the transcript every ten minutes for two hours.
+        for (var minute = 10; minute <= 120; minute += 10)
+        {
+            activity = start.AddMinutes(minute);
+            await coordinator.SweepAsync(start.AddMinutes(minute + 9));
+        }
+        Assert.Empty(stalled);
+        // It falls silent: twenty minutes after its last output, and only then, it is reported.
+        await coordinator.SweepAsync(start.AddMinutes(139));
+        Assert.Empty(stalled);
+        await coordinator.SweepAsync(start.AddMinutes(140));
+        Assert.Equal([("session", start.AddMinutes(120))], stalled);
+    }
+
+    [Fact]
+    public async Task Only_an_idle_session_with_live_background_work_can_stall()
+    {
+        var (coordinator, stalled) = StallCoordinator(() => null);
+        var start = DateTimeOffset.Parse("2026-12-19T15:17:00Z");
+        _now = start;
+        // Every task ended: that is the settled signal's case, never a stall.
+        _runtime.Info.BackgroundTasks = [new BackgroundTaskInfo { TaskId = "b1", Kind = "shell", Status = "completed" }];
+        _runtime.Emit("session.updated");
+        await coordinator.SweepAsync(start.AddHours(2));
+        // A long turn with the work running is working, not stalled.
+        _runtime.Info.BackgroundTasks = [Running("b1")];
+        _runtime.Info.Status = SessionStatus.Active; _runtime.Emit("session.updated");
+        await coordinator.SweepAsync(start.AddHours(3));
+        await coordinator.SweepAsync(start.AddHours(4));
+        Assert.Empty(stalled);
+    }
+
+    private (IdleSessionParkingCoordinator, List<(string SessionId, DateTimeOffset QuietSince)>) StallCoordinator(
+        Func<DateTimeOffset?> activity)
+    {
+        var coordinator = new IdleSessionParkingCoordinator(_registry, _queue, TimeSpan.FromHours(10), (_, _) => { },
+            utcNow: () => _now, lastActivity: id => id == "session" ? activity() : null);
+        var stalled = new List<(string, DateTimeOffset)>();
+        coordinator.BackgroundStalled += (_, id, since) => stalled.Add((id, since));
+        return (coordinator, stalled);
+    }
+
+    private static BackgroundTaskInfo Running(string id) => new() { TaskId = id, Kind = "shell", Status = "running" };
 
     [Fact]
     public async Task Running_background_work_or_queued_input_keeps_a_session_unsettled()

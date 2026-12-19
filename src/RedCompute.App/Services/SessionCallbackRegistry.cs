@@ -172,6 +172,20 @@ public class SessionCallbackRegistry
         if (_durable is not null) _ = ObserveSafelyAsync(sessionId, settled: true);
     }
 
+    /// <summary>
+    /// The session's background work has made no visible progress for the stall window. Durable prompt
+    /// registrations armed for the turn that work would wake report it once per background stretch.
+    /// </summary>
+    public void OnBackgroundStalled(string sessionId, DateTimeOffset quietSince)
+    {
+        if (_durable is not { } durable) return;
+        _ = Task.Run(async () =>
+        {
+            try { await durable.BackgroundStalledAsync(sessionId, quietSince); }
+            catch (Exception ex) { _log($"[Callbacks] Background stall report for session {sessionId} failed: {ex.Message}", null); }
+        });
+    }
+
     public void OnQuestionResolved(string sessionId, string requestId)
     {
         foreach (var key in _questionsNotified.Keys.Where(k => k.Item1 == sessionId && k.Item2 == requestId))

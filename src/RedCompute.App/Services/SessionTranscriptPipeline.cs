@@ -39,6 +39,28 @@ public sealed partial class SessionTranscriptPipeline
     internal VoiceAnswerDrafts VoiceDrafts { get; } = new();
     internal ITranscriptSequenceStore Sequences => _sequences;
     private readonly ConcurrentDictionary<string, DateTimeOffset> _livePayloads = new();
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _lastActivity = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Every assistant text record the canonical transcript stamps: (sessionId, messageUid, sequence,
+    /// phase, parentToolUseId, content). The turn ledger keeps a turn's final answer from it.
+    /// </summary>
+    internal Action<string, string, long, string?, string?, string?>? TranscriptTextRecorded { get; set; }
+
+    /// <summary>
+    /// When the session's transcript last moved: a live event (deltas, task progress and notifications
+    /// included) or a durable record. In memory; null before the first since this process started.
+    /// </summary>
+    internal DateTimeOffset? LastActivity(string sessionId)
+        => _lastActivity.TryGetValue(sessionId, out var at) ? at : null;
+
+    private void ObserveRecord(AiMessageSnapshot message, TranscriptStamp stamp)
+    {
+        _lastActivity[message.SessionId] = DateTimeOffset.UtcNow;
+        if (message is not { Role: "assistant", EventType: "text", MessageUid: { Length: > 0 } uid }) return;
+        try { TranscriptTextRecorded?.Invoke(message.SessionId, uid, stamp.Sequence, message.Phase, message.ParentToolUseId, message.Content); }
+        catch (Exception ex) { _log($"[Transcript] Final answer bookkeeping failed for {message.SessionId}: {ex.Message}", null); }
+    }
 
     public SessionTranscriptPipeline(
         RedLeafStreamClient streams,
@@ -87,6 +109,7 @@ public sealed partial class SessionTranscriptPipeline
         }
         var stamp = _sequences.Next(provider, sessionId);
         evt = WithStamp(evt, stamp, originProvider);
+        _lastActivity[sessionId] = DateTimeOffset.UtcNow;
         VoiceDrafts.Observe(sessionId, evt);
 
         if (evt.Type == "image")
@@ -207,6 +230,7 @@ public sealed partial class SessionTranscriptPipeline
 
     private TranscriptPayloadRef? PersistCompletedMessage(AiMessageSnapshot message, TranscriptStamp stamp)
     {
+        ObserveRecord(message, stamp);
         if (message.EventType == "image")
         {
             var image = DecodeImage(message.AttachmentsJson);
@@ -296,6 +320,7 @@ public sealed partial class SessionTranscriptPipeline
     // must then be absorbed rather than stored as a second copy of the event.
     private void AppendInline(AiMessageSnapshot message, TranscriptStamp stamp)
     {
+        ObserveRecord(message, stamp);
         try
         {
             PersistSynchronously(() => _streams.AppendForEntityAsync("session-messages",

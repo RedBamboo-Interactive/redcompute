@@ -19,6 +19,10 @@ public interface IClaudeSessionStore
     string? FindToolUseMessageUid(string sessionId, string toolUseId)
         => GetMessages(sessionId).LastOrDefault(message =>
             message.EventType == "tool_use" && message.MessageId == toolUseId)?.MessageUid;
+    /// <summary>The input (JSON) of a persisted tool call: a background shell's command.</summary>
+    string? FindToolUseInput(string sessionId, string toolUseId)
+        => GetMessages(sessionId).LastOrDefault(message =>
+            message.EventType == "tool_use" && message.MessageId == toolUseId)?.ToolInput;
     string? GetForkTarget(string sessionId) => null;
     void SetForkTarget(string sessionId, string? targetJson) { }
     /// <summary>Marks this user message and everything after it. They leave every read and stay on disk.</summary>

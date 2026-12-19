@@ -51,7 +51,11 @@ internal sealed class SessionPromptCallbacks
         // since, and whether a trailing report is owed at the window's end.
         DateTimeOffset? LastBackgroundNoticeAt = null, int CoalescedTurns = 0, bool NoticeHeld = false,
         // Why RedCompute created this registration itself (restart-continuation); reported as trigger.
-        string? Trigger = null);
+        string? Trigger = null,
+        // A person's turn (an input they typed, which no registration of its own covers) this
+        // registration reports with trigger "person"; the turn its last report named; and the
+        // background stretch (the turn that began it) a background-stalled report already went out for.
+        string? PersonTurnId = null, string? ReportedTurnId = null, string? StalledTurnId = null);
     private const string KindSession = "session";
     /// <summary>
     /// At most one "still working in the background" report per registration in this window. A worker
@@ -64,6 +68,13 @@ internal sealed class SessionPromptCallbacks
     internal static readonly TimeSpan DefaultBackgroundNoticeWindow = TimeSpan.FromMinutes(30);
     private readonly TimeSpan _backgroundWindow;
     private const string KindUnprompted = "unprompted";
+    // One background-stalled report: its own outbox row, so it never consumes or re-arms a registration.
+    private const string KindStalled = "stalled";
+    internal const string TriggerPerson = "person";
+    internal const string TriggerBackgroundStalled = "background-stalled";
+    // Bounds of a background-stalled report's task list.
+    internal const int MaxStalledCommandChars = 300;
+    private const int MaxStalledTasks = 20;
     private readonly SessionCallbackStore _store;
     private readonly SessionInputQueueStore _queue;
     private readonly Func<string, UnifiedSessionInfo?> _current;
@@ -294,7 +305,13 @@ internal sealed class SessionPromptCallbacks
             int? pendingInputs = null; // Read once per observation, only when a payload is built.
             foreach (var entry in _entries.Values.Where(e => e.SessionId == sessionId).ToArray())
             {
-                if (entry.QuestionRequestId is not null || entry.Kind == KindUnprompted)
+                // A background-stalled report is stale once a turn runs again: that turn reports instead.
+                if (entry.Kind == KindStalled && (observedActive || session?.Status == SessionStatus.Active))
+                {
+                    _entries.Remove((sessionId, entry.CallbackId)); _store.Remove(sessionId, entry.CallbackId);
+                    continue;
+                }
+                if (entry.QuestionRequestId is not null || entry.Kind is KindUnprompted or KindStalled)
                 {
                     if (entry.NextAttemptAt is null || entry.NextAttemptAt <= _now()) deliver.Add(entry);
                     continue;
@@ -302,6 +319,23 @@ internal sealed class SessionPromptCallbacks
                 if (entry.Kind == KindSession) continue;
                 var prompt = await _queue.FindPromptAsync(sessionId, entry.PromptMessageUid, ct);
                 if (prompt is null || prompt.OwnerUserId != entry.UserId) continue;
+                if (await PersonTurnAsync(sessionId, entry, prompt, session, observedActive, ct) is { PersonTurnId: { } personTurnId } person)
+                {
+                    // The person's turn is reported from its ledger record once it ended, whatever the
+                    // session does next; until then this registration waits for it.
+                    if (_queue.GetTurn(sessionId, personTurnId) is { EndedAt: not null } personTurn)
+                    {
+                        pendingInputs ??= await _queue.CountPendingAsync(sessionId, ct);
+                        var answered = Completion(sessionId, person, prompt, personTurn.Status ?? nameof(SessionStatus.Idle), null,
+                            personTurn.StopReason, true,
+                            personTurn.BackgroundTasksRunning > 0 ? SessionWorkStates.Background : SessionWorkStates.Idle,
+                            pendingInputs.Value, personTurn);
+                        var reported = WithReport(person, answered, personTurn.BackgroundTasksRunning);
+                        Save(reported); deliver.Add(reported);
+                    }
+                    else if (person != entry) Save(person);
+                    continue;
+                }
                 // The window after the last background report ran out while the session is still
                 // working in the background: send the one trailing report for the turns absorbed.
                 if (entry.NoticeHeld && entry.Payload is null && session is { Status: SessionStatus.Idle } held
@@ -452,6 +486,36 @@ internal sealed class SessionPromptCallbacks
     }
 
     /// <summary>
+    /// The registration with the person's turn it reports, or null. A registration re-armed for the turn
+    /// its background work would wake (its own turn already reported, nothing pending) adopts a turn
+    /// that a person started by typing into the session (an input its owner typed in their own browser
+    /// page, <see cref="RedCompute.PluginSdk.SessionPersonInput.IsPersonTyped"/>) when no registration of that input's own
+    /// covers it. It is found while the turn runs, or, when the turn started and ended between two
+    /// observations, as the latest ended turn after the one this registration last reported. A turn
+    /// the provider started itself (unprompted) or an Agent's input is never a person's.
+    /// </summary>
+    private async Task<Entry?> PersonTurnAsync(string sessionId, Entry entry, SessionInputQueueItem prompt,
+        UnifiedSessionInfo? session, bool observedActive, CancellationToken ct)
+    {
+        if (entry.Payload is not null) return null;
+        if (entry.PersonTurnId is not null) return entry;
+        if (entry.BackgroundDeliveries == 0 || entry.PauseReason is not null || entry.ActiveSeen
+            || prompt.State != SessionInputQueueState.Delivered || session is null) return null;
+        var candidate = observedActive || session.Status == SessionStatus.Active
+            ? _queue.GetOpenWorkspaceWriterTurn(sessionId)
+            : entry.ReportedTurnId is { } reported && _queue.GetLastEndedTurn(sessionId) is { } last && last.TurnId != reported
+                ? last : null;
+        if (candidate is null || candidate.TurnId == prompt.TurnId || candidate.TurnId == entry.ReportedTurnId) return null;
+        var inputs = await _queue.FindTurnInputsAsync(sessionId, candidate.TurnId, ct);
+        if (!inputs.Any(input => input.State is SessionInputQueueState.Delivering or SessionInputQueueState.Delivered
+                && RedCompute.PluginSdk.SessionPersonInput.IsPersonTyped(input.Provenance, input.OwnerUserId))) return null;
+        // An input registered on its own reports this turn itself.
+        if (inputs.Any(input => _entries.Values.Any(other => other.SessionId == sessionId && other.Kind is null
+                && other.QuestionRequestId is null && other.PromptMessageUid == input.MessageUid))) return null;
+        return entry with { PersonTurnId = candidate.TurnId };
+    }
+
+    /// <summary>
     /// A background-turn report inside the window after the last one is absorbed: the registration
     /// re-arms exactly as an acknowledged report would, and owes one trailing report at the window's
     /// end if the session is still in the background then. An interrupted turn always reports.
@@ -469,28 +533,98 @@ internal sealed class SessionPromptCallbacks
     /// <summary>
     /// The outbox row for a built completion. Additive fields appear only when they say something:
     /// coalescedTurns (background turns absorbed since the last report), trigger (a registration
-    /// RedCompute made itself) and autoContinue (RedCompute continues this prompt after the restart).
+    /// RedCompute made itself, or "person" for a person's turn) and autoContinue (RedCompute
+    /// continues this prompt after the restart).
     /// </summary>
     private Entry WithReport(Entry entry, object completion, int backgroundRunning, int? priorDeliveries = null,
         bool autoContinue = false)
     {
         var payload = SessionCallbackRegistry.WithTurnIdentity(completion, backgroundRunning,
             priorDeliveries ?? entry.BackgroundDeliveries);
-        if (entry.CoalescedTurns > 0 || entry.Trigger is not null || autoContinue)
+        var node = System.Text.Json.Nodes.JsonNode.Parse(payload)!.AsObject();
+        var reportedTurnId = node["turnId"]?.GetValue<string>();
+        var trigger = entry.PersonTurnId is not null && entry.PersonTurnId == reportedTurnId ? TriggerPerson : entry.Trigger;
+        if (entry.CoalescedTurns > 0 || trigger is not null || autoContinue)
         {
-            var node = System.Text.Json.Nodes.JsonNode.Parse(payload)!.AsObject();
             if (entry.CoalescedTurns > 0) node["coalescedTurns"] = entry.CoalescedTurns;
-            if (entry.Trigger is not null) node["trigger"] = entry.Trigger;
+            if (trigger is not null) node["trigger"] = trigger;
             if (autoContinue) node["autoContinue"] = true;
             payload = node.ToJsonString();
         }
         return entry with
         {
             Payload = payload, Attempts = 0, NextAttemptAt = null, NoticeHeld = false,
+            PersonTurnId = null, ReportedTurnId = reportedTurnId ?? entry.ReportedTurnId,
             LastBackgroundNoticeAt = backgroundRunning > 0 ? _now() : entry.LastBackgroundNoticeAt,
             CoalescedTurns = backgroundRunning > 0 ? 0 : entry.CoalescedTurns,
         };
     }
+
+    /// <summary>
+    /// The session has been in the background with no transcript activity since <paramref name="quietSince"/>
+    /// (the idle parking coordinator's clock decides when). Each registration re-armed for the turn its
+    /// background work would wake gets one background-stalled report per background stretch, keyed by the
+    /// turn that began the stretch: its own outbox row, so the registration is neither consumed nor
+    /// re-armed and the turn that eventually runs still reports normally. Nothing is stopped or killed.
+    /// </summary>
+    internal async Task BackgroundStalledAsync(string sessionId, DateTimeOffset quietSince, CancellationToken ct = default)
+    {
+        var deliver = new List<Entry>();
+        await _gate.WaitAsync(ct);
+        try
+        {
+            if (!_entries.Values.Any(e => e.SessionId == sessionId && e.Kind is null)) return;
+            if (_current(sessionId) is not { Status: SessionStatus.Idle } session
+                || SessionWorkStates.Derive(session.Status, PendingQuestions(sessionId).Count, session.BackgroundTasks) != SessionWorkStates.Background)
+                return;
+            var live = session.BackgroundTasks.Where(task => !BackgroundTaskStatuses.IsTerminal(task.Status))
+                .OrderBy(task => task.StartedAt).ToArray();
+            var stretch = _queue.GetLastEndedTurn(sessionId);
+            var stretchId = stretch?.TurnId ?? "none";
+            int? pendingInputs = null;
+            foreach (var entry in _entries.Values.Where(e => e.SessionId == sessionId && e.Kind is null
+                         && e.QuestionRequestId is null && e.Payload is null).ToArray())
+            {
+                if (entry.BackgroundDeliveries == 0 || entry.PauseReason is not null || entry.PersonTurnId is not null
+                    || entry.StalledTurnId == stretchId) continue;
+                var prompt = await _queue.FindPromptAsync(sessionId, entry.PromptMessageUid, ct);
+                if (prompt is not { State: SessionInputQueueState.Delivered } || prompt.OwnerUserId != entry.UserId) continue;
+                pendingInputs ??= await _queue.CountPendingAsync(sessionId, ct);
+                var row = new Entry(sessionId, $"background-stalled:{entry.CallbackId}:{stretchId}", entry.PromptMessageUid,
+                    entry.Url, entry.UserId, Payload: StalledPayload(sessionId, entry, prompt, session, stretch, live,
+                        quietSince, pendingInputs.Value), Kind: KindStalled);
+                Save(entry with { StalledTurnId = stretchId });
+                if (_entries.ContainsKey((sessionId, row.CallbackId))) continue;
+                Save(row); deliver.Add(row);
+                _log($"[Callbacks] Session {sessionId}: no progress for {(int)(_now() - quietSince).TotalMinutes} min with "
+                    + $"{live.Length} background task(s) running; reporting to {entry.CallbackId}", null);
+            }
+        }
+        finally { _gate.Release(); }
+        foreach (var entry in deliver) Schedule(entry, ct);
+    }
+
+    private string StalledPayload(string sessionId, Entry entry, SessionInputQueueItem prompt, UnifiedSessionInfo session,
+        SessionTurnRecord? stretch, IReadOnlyList<BackgroundTaskInfo> live, DateTimeOffset quietSince, int pendingInputs)
+        => JsonSerializer.Serialize(new
+        {
+            sessionId, callbackId = entry.CallbackId, promptMessageUid = entry.PromptMessageUid,
+            status = nameof(SessionStatus.Idle), reason = (string?)null, stopReason = session.StopReason, userId = entry.UserId,
+            deliveredMessageUid = prompt.DeliveredMessageUid, executionObserved = true,
+            workState = SessionWorkStates.Background, pendingInputs,
+            // The turn whose end began this background stretch: the report's key.
+            turnId = stretch?.TurnId,
+            trigger = TriggerBackgroundStalled,
+            stalledForSeconds = (long)Math.Max(0, (_now() - quietSince).TotalSeconds),
+            backgroundTasksRunning = live.Count,
+            backgroundTasks = live.Take(MaxStalledTasks).Select(task => new
+            {
+                id = task.TaskId,
+                description = task.Description,
+                command = task.Command is { Length: > MaxStalledCommandChars } command ? command[..MaxStalledCommandChars] : task.Command,
+                startedAt = task.StartedAt,
+            }),
+        });
 
     /// <summary>A delegated prompt still waiting for its completion: nothing final was built for it.</summary>
     internal sealed record AwaitingPrompt(string SessionId, string CallbackId, string PromptMessageUid, string Url,
@@ -555,7 +689,8 @@ internal sealed class SessionPromptCallbacks
     /// </summary>
     private static object Completion(string sessionId, Entry entry, SessionInputQueueItem prompt, string status,
         string? reason, string? stopReason, bool executionObserved, string workState, int pendingInputs, SessionTurnRecord? turn)
-        => new
+    {
+        var node = JsonSerializer.SerializeToNode(new
         {
             sessionId, callbackId = entry.CallbackId, promptMessageUid = entry.PromptMessageUid,
             status, reason, stopReason, userId = entry.UserId,
@@ -566,7 +701,22 @@ internal sealed class SessionPromptCallbacks
             interruptedBy = InterruptedBy(turn),
             turnError = TurnError(turn),
             turnErrorKind = turn?.Summary.ErrorKind,
-        };
+        })!.AsObject();
+        AddFinalAnswer(node, turn);
+        return node;
+    }
+
+    /// <summary>
+    /// The reported turn's final answer (finalText, finalTextTruncated when cut, finalMessageUid), from
+    /// the turn ledger. Absent when the turn has not ended or gave no final answer.
+    /// </summary>
+    private static void AddFinalAnswer(System.Text.Json.Nodes.JsonObject node, SessionTurnRecord? turn)
+    {
+        if (turn is not { EndedAt: not null, FinalAnswer: { } answer }) return;
+        node["finalText"] = answer.Text;
+        if (answer.Truncated) node["finalTextTruncated"] = true;
+        node["finalMessageUid"] = answer.MessageUid;
+    }
 
     private static string? TurnError(SessionTurnRecord? turn)
         => turn is { EndedAt: not null, Outcome: SessionTurnOutcomes.Failed } ? turn.Error : null;
@@ -609,6 +759,7 @@ internal sealed class SessionPromptCallbacks
                 node["turnError"] = error;
                 node["turnErrorKind"] = turn.Summary.ErrorKind;
             }
+            AddFinalAnswer(node, turn);
         }
         node["backgroundTasksRunning"] = endedReason is null && session?.Status == SessionStatus.Idle
             ? SessionWorkStates.RunningBackgroundTasks(session.BackgroundTasks) : 0;
@@ -682,6 +833,12 @@ internal sealed class SessionPromptCallbacks
             {
                 _entries.Remove(key); _store.Remove(entry.SessionId, entry.CallbackId);
                 _log($"[Callbacks] Unprompted turn reported for session {entry.SessionId} ({entry.CallbackId})", null);
+                return;
+            }
+            if (latest.Kind == KindStalled)
+            {
+                _entries.Remove(key); _store.Remove(entry.SessionId, entry.CallbackId);
+                _log($"[Callbacks] Background stall reported for session {entry.SessionId} ({entry.CallbackId})", null);
                 return;
             }
             using var doc = JsonDocument.Parse(entry.Payload!);

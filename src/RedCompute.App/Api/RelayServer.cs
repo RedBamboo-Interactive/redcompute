@@ -396,6 +396,8 @@ public class RelayServer
             var active = binding.Active.Native;
             sessionMirror.Requeue(SessionConfidentialityKey(active.Target.ProviderId, active.RuntimeSessionId));
         };
+        // A turn's final answer, kept by the turn ledger from the canonical records, for its callbacks.
+        transcriptPipeline.TranscriptTextRecorded = inputQueueStore.RecordTranscriptText;
         SuiteMirror.MessagesAdded = transcriptPipeline.MirrorMessages;
         SuiteMirror.CompletedMessagesAdded = transcriptPipeline.MirrorCompletedMessages;
         // Providers recover in their constructors, before these hooks existed. Flush the durable
@@ -612,8 +614,11 @@ public class RelayServer
             _log,
             keepResident: session => session.JobId is { } jobId
                 && _jobTracker.GetJob(jobId)?.KeepResident == true,
-            supervisedJobs: sessionId => _jobTracker.GetSupervisedJobs(sessionId).Select(job => job.Id).ToArray());
+            supervisedJobs: sessionId => _jobTracker.GetSupervisedJobs(sessionId).Select(job => job.Id).ToArray(),
+            lastActivity: transcriptPipeline.LastActivity);
         idleParking.Settled += (_, sessionId) => _callbacks.OnSessionSettled(sessionId);
+        // Background work silent for the stall window: armed delegations hear it once per stretch.
+        idleParking.BackgroundStalled += (_, sessionId, quietSince) => _callbacks.OnBackgroundStalled(sessionId, quietSince);
         _ = idleParking.RunAsync(ct);
 
         // Tunnel and autostart endpoints are skipped: the Leaf kernel owns the one tunnel

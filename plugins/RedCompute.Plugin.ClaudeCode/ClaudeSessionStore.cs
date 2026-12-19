@@ -182,6 +182,16 @@ public class ClaudeSessionStore : IClaudeSessionStore
             .FirstOrDefault();
     }
 
+    public string? FindToolUseInput(string sessionId, string toolUseId)
+    {
+        using var db = new ClaudeDbContext();
+        return db.Messages
+            .Where(m => m.SessionId == sessionId && m.EventType == "tool_use" && m.MessageId == toolUseId)
+            .OrderByDescending(m => m.Id)
+            .Select(m => m.ToolInput)
+            .FirstOrDefault();
+    }
+
     public List<ClaudeSessionRecord> GetRecentSessions(HashSet<string> excludeIds, int limit = 20, bool includeDismissed = false)
     {
         using var db = new ClaudeDbContext();

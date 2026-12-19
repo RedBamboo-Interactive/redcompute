@@ -2609,7 +2609,10 @@ public static partial class UnifiedSessionEndpoints
             "With questionUrl, RedCompute also POSTs once per parked question (sessionId, title, requestId, questions with options, askedAt, expiresAt); the completion callback is unaffected. " +
             "A turn that ends Idle while background tasks still run is reported with backgroundTasksRunning (count) and deliverySequence, and the registration stays armed for the turn that background work wakes; " +
             "every later delivery of that registration carries the next deliverySequence under the same callbackId, while retries of one delivery repeat it unchanged. " +
-            "Every completion payload also carries workState (working, awaiting_answer, background or idle) at delivery time.", async (HttpContext ctx, string id) =>
+            "Every completion payload also carries workState (working, awaiting_answer, background or idle) at delivery time. " +
+            "A reported turn that gave a final answer carries it as finalText (the top-level final_answer text of that turn, assembled by messageUid and transcript sequence, at most 6000 characters, finalTextTruncated: true when cut) and finalMessageUid. " +
+            "While a registration waits for the turn its background work would wake, a turn a person starts by typing into the session is reported with trigger \"person\"; " +
+            "and once per background stretch, when background tasks are still live but the transcript has not moved for 20 minutes, a report with trigger \"background-stalled\", stalledForSeconds and backgroundTasks [{id, description, command, startedAt}] is sent without consuming or re-arming the registration.", async (HttpContext ctx, string id) =>
         {
             if (_callbacks == null)
                 return Error(503, "not_configured", "Callback registry not available");

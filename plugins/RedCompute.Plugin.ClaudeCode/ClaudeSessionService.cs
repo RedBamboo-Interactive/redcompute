@@ -2783,6 +2783,27 @@ public partial class ClaudeSessionService
     /// from before this process (none in practice: tasks die with their process) is looked up in
     /// the durable history. Never mints: an unresolvable child stays unattached to any turn.
     /// </summary>
+    /// <summary>
+    /// The command of the Bash call that launched a background shell. The tool call's durable record
+    /// is written before the CLI runs it, so it exists when the task starts. Never throws.
+    /// </summary>
+    private string? ResolveToolCommand(ManagedSession session, string toolUseId)
+    {
+        try
+        {
+            if (_sessionStore.FindToolUseInput(session.Info.Id, toolUseId) is not { Length: > 0 } input) return null;
+            using var doc = JsonDocument.Parse(input);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("command", out var command) && command.ValueKind == JsonValueKind.String
+                ? command.GetString() : null;
+        }
+        catch (Exception ex)
+        {
+            _log($"[Claude] Could not read the command of tool call {toolUseId}: {ex.Message}", null);
+            return null;
+        }
+    }
+
     private string? ResolveLaunchUid(ManagedSession session, string toolUseId)
     {
         if (session.ToolTurnUids.TryGetValue(toolUseId, out var uid)) return uid;
@@ -3198,7 +3219,8 @@ public partial class ClaudeSessionService
 
             case "task_started":
                 ApplyBackgroundChange(session,
-                    session.BackgroundTasks.Started(root, toolUseId => ResolveLaunchUid(session, toolUseId), now));
+                    session.BackgroundTasks.Started(root, toolUseId => ResolveLaunchUid(session, toolUseId), now,
+                        toolUseId => ResolveToolCommand(session, toolUseId)));
                 return;
 
             case "task_progress":
