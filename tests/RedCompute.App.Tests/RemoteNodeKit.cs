@@ -124,7 +124,7 @@ internal sealed class MemoryRuntime : IForwardTarget
         {
             case ["blob", var size] when open.Method == "GET":
                 return new ForwardUpstreamResponse(200, [new("content-type", "application/octet-stream")], new MemoryStream(Blob(int.Parse(size))));
-            case ["ai-session" or "build", "v1", "start"] when open.Method == "POST":
+            case ["ai-session", "v1", "start"] or ["build", "v1", _] when open.Method == "POST":
             {
                 using var envelope = new MemoryStream();
                 await requestBody.CopyToAsync(envelope, ct);

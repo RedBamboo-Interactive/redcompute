@@ -16,8 +16,8 @@ namespace RedCompute.App.Api.Endpoints;
 /// <summary>
 /// The <c>build.v1</c> node runtime's API (W21): a RedLeaf extension (Release Manager) starts a named recipe on a paired
 /// node, follows it, cancels it and fetches what it produced, through the kernel's <c>/compute</c> proxy. Every route
-/// needs a caller <see cref="NodeAccess"/> lets place on the node (its owner, or an admin in person; an Agent counts as
-/// its person); anyone else, the kernel without a person included, gets the same 404 <c>node_not_found</c> as for an
+/// needs the node's owner: only its owner, in person or through the owner's own
+/// Agent (an admin who is not the owner is refused, as is the kernel with no person); anyone else gets the same 404 <c>node_not_found</c> as for an
 /// unknown node. The recipes themselves are the node owner's, provisioned on that machine (<c>leaf-node runtime provision
 /// build.v1</c>): the server sends a recipe name, the expected recipe commit and typed parameters, never a path or a
 /// program. Each call is one signed command to the node (<see cref="BuildRuntimeGrant"/>); the node's own answer and
@@ -60,7 +60,7 @@ public static partial class NodeBuildEndpoints
             .WithParam("parameters", "object", location: ParamLocation.Body, description: "The recipe's typed parameters");
 
         endpoints.MapGet("/nodes/{id}/build/runs/{runId}",
-            "One build run on the node: {runId, recipe, state (running|succeeded|failed|cancelled|timed_out), step, exitCode, startedAt, endedAt, expectedCommit, manifestSha256, errorCode, errorMessage, lastEventSeq, ackedThrough, result (the recipe's result.json, when it wrote one and the run ended), artifacts [{name, size, sha256}]}. 404 run_unknown.",
+            "One build run on the node: {runId, recipe, state (running|succeeded|failed|cancelled; a run past its time limit is failed with errorCode run_timed_out), step, exitCode, startedAt, endedAt, expectedCommit, manifestSha256, errorCode, errorMessage, lastEventSeq, ackedThrough, result (the recipe's result.json, when it wrote one and the run ended), artifacts [{name, size, sha256}]}. 404 run_unknown.",
             async Task<IResult> (string id, string runId, HttpContext context) =>
                 RunId(runId) is { } refused ? refused
                 : await CallAsync(hub, context, id, BuildRuntimeOperation.Inspect, NewRequestId(), Payload(new JsonObject { ["runId"] = runId })));

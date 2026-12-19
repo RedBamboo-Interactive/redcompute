@@ -127,18 +127,18 @@ internal sealed class BuildRig : IAsyncDisposable
         },
     });
 
-    public BuildRuntimeHost NewHost()
+    public BuildRuntimeHost NewHost(TimeSpan? timeout = null)
     {
-        var host = new BuildRuntimeHost(Env) { SettleTimeout = TimeSpan.FromSeconds(30) };
+        var host = new BuildRuntimeHost(Env) { SettleTimeout = TimeSpan.FromSeconds(30), TimeoutOverride = timeout };
         _hosts.Add(host);
         return host;
     }
 
     /// <summary>The node restarts: the running host is gone (its files closed) and a new one opens the same folders.</summary>
-    public BuildRuntimeHost Restart()
+    public BuildRuntimeHost Restart(TimeSpan? timeout = null)
     {
         Host.Dispose();
-        Host = NewHost();
+        Host = NewHost(timeout);
         return Host;
     }
 

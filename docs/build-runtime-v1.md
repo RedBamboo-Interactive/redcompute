@@ -63,7 +63,7 @@ commit or parameters is `request_conflict` (409). The server's route requires th
 ```json
 {
   "runId": "32 hex", "recipe": "build-component",
-  "state": "running | succeeded | failed | cancelled | timed_out",
+  "state": "running | succeeded | failed | cancelled",
   "step": "compiling", "exitCode": 0,
   "startedAt": "...", "endedAt": "...",
   "expectedCommit": "40 hex", "manifestSha256": "64 hex",
@@ -124,9 +124,10 @@ killed. One run at a time per node.
 ## The server
 
 `NodeHub.SendBuildCommandAsync` (`NodeHub.BuildRuntimes.cs`) issues the grant with the link's controller key and posts it over
-the forward. The caller must be allowed to place on the node (`NodeAccess` `NodeUse.Place`: the node's owner, or an admin in
-person; an Agent counts as its person); anyone else, the kernel with no person included, gets the same `node_not_found` as for
-an unknown node. The node must be remote, not revoked and eligible, its link encrypted with the key pinned, and it must report
+the forward. The caller must be **the node's owner**: the owner's own person session, or the owner's own Agent (an execution
+token carries the person it works for, `NodeAccess.Subject`). A recipe runs code on the owner's PC and drives signing and
+publication, so this is narrower than `NodeUse.Place`: an admin who is not the owner, another person's Agent, a service and
+the kernel with no person are all answered `node_not_found`, exactly as for an unknown node. The node must be remote, not revoked and eligible, its link encrypted with the key pinned, and it must report
 an enabled, running `build.v1` runtime (`build_runtime_unavailable`, 409; with several, name one with `?runtime=`). The grant's
 `ownerId` is the node's owner whoever asked.
 

@@ -45,7 +45,6 @@ public static class BuildRunStates
     public const string Succeeded = "succeeded";
     public const string Failed = "failed";
     public const string Cancelled = "cancelled";
-    public const string TimedOut = "timed_out";
 
     public static bool IsTerminal(string state) => state != Running;
 }
@@ -104,6 +103,9 @@ public sealed class BuildRuntimeHost : IDisposable
 
     /// <summary>Tests: the <c>git</c> program the commit rule runs.</summary>
     public string Git { get; init; } = "git";
+
+    /// <summary>Tests: replaces every recipe's <c>timeoutMinutes</c>.</summary>
+    public TimeSpan? TimeoutOverride { get; init; }
 
     /// <summary>How long a cancelled run's exit is waited for.</summary>
     public TimeSpan SettleTimeout { get; init; } = TimeSpan.FromSeconds(30);
@@ -435,7 +437,9 @@ public sealed class BuildRuntimeHost : IDisposable
         {
             try
             {
-                var finished = await Task.WhenAny(exited.Task, Task.Delay(TimeSpan.FromMinutes(recipe.TimeoutMinutes)));
+                using var limit = new CancellationTokenSource();
+                var finished = await Task.WhenAny(exited.Task, Task.Delay(TimeoutOverride ?? TimeSpan.FromMinutes(recipe.TimeoutMinutes), limit.Token));
+                limit.Cancel();
                 if (finished != exited.Task)
                 {
                     run.TimedOut = true;
@@ -605,8 +609,9 @@ public sealed class BuildRuntimeHost : IDisposable
         catch (InvalidOperationException)
         {
         }
+        // A run that hit its time limit is failed with a timeout code (below), never succeeded whatever the code it was killed with.
         var state = run.CancelRequested ? BuildRunStates.Cancelled
-            : run.TimedOut ? BuildRunStates.TimedOut
+            : run.TimedOut ? BuildRunStates.Failed
             : code == 0 ? BuildRunStates.Succeeded : BuildRunStates.Failed;
         lock (run.Gate)
         {
@@ -633,15 +638,15 @@ public sealed class BuildRuntimeHost : IDisposable
             run.Record.State = state;
             run.Record.Step = null;
             run.Record.EndedAt = _env.Time.GetUtcNow();
-            if (state == BuildRunStates.Failed && run.Record.ErrorCode is null)
+            if (run.TimedOut && !run.CancelRequested)
+            {
+                run.Record.ErrorCode = "run_timed_out";
+                run.Record.ErrorMessage = "The recipe exceeded its time limit and its process tree was killed.";
+            }
+            else if (state == BuildRunStates.Failed && run.Record.ErrorCode is null)
             {
                 run.Record.ErrorCode = "recipe_failed";
                 run.Record.ErrorMessage = code is null ? "The recipe ended without an exit code." : $"The recipe exited with code {code}.";
-            }
-            else if (state == BuildRunStates.TimedOut)
-            {
-                run.Record.ErrorCode = "run_timed_out";
-                run.Record.ErrorMessage = "The recipe exceeded its time limit and was stopped.";
             }
         }
         AppendEvent(run, "state", state: state, text: run.Record.ErrorMessage ?? (code is null ? null : $"exit code {code}"));

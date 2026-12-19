@@ -80,7 +80,7 @@ duplicate names and a manifest over 256 KiB are refused. A recipe name is `a-z 0
 | `executable` | Required. A bare program name resolved on the node's `PATH`, or an absolute path. |
 | `arguments` | Fixed leading arguments (at most 16 strings of 1-200 characters, no control characters). |
 | `script` | Required. A relative path of plain segments inside the repository (no root, drive, `\`, `..`, empty or `.` segment). It must exist at provisioning and at every run, and no part of it may be a link. |
-| `timeoutMinutes` | 1 to 1440 (default 240). The tree is killed at the limit and the run ends `timed_out`. |
+| `timeoutMinutes` | 1 to 1440 (default 240). The tree is killed at the limit and the run ends `failed` with `errorCode: run_timed_out` and a final `state` event saying so. |
 | `parameters` | The typed parameters below (at most 24). |
 | `description` | At most 400 characters. |
 
@@ -128,8 +128,8 @@ Working directory: the recipe repository. Environment: the node's, plus the owne
 - Artefacts are **flat files** directly in the artefact folder: a name of `A-Z a-z 0-9 . _ + -` (starting with a letter or
   digit, at most 128, no `..`), at most 256 files of at most 16 GiB each. Links and other names are ignored. Their sizes and
   SHA-256 are computed when the run ends.
-- The exit code decides the state: `0` is `succeeded`, anything else `failed`; a cancel is `cancelled` and the time limit
-  `timed_out`.
+- The exit code decides the state: `0` is `succeeded`, anything else `failed`; a cancel is `cancelled`; the time limit is `failed` with
+  `errorCode: run_timed_out`.
 
 ## The recipe commit rule
 

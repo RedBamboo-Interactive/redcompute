@@ -306,6 +306,41 @@ public sealed class BuildRuntimeTests
     }
 
     [Fact]
+    public async Task A_run_past_its_time_limit_has_its_tree_killed_and_fails_with_a_timeout_code()
+    {
+        await using var rig = await BuildRig.CreateAsync();
+        // The recipe's own limit is minutes; the test shortens it. Long enough for the script to start its child.
+        var host = rig.Restart(TimeSpan.FromSeconds(12));
+        var runId = (await rig.StartAsync("hang", host: host))["runId"]!.GetValue<string>();
+        var childFile = Path.Combine(rig.RunFolder(runId), "work", "child.pid");
+        await WaitUntilAsync(() => File.Exists(childFile) && File.ReadAllText(childFile).Trim().Length > 0);
+        var childPid = int.Parse(File.ReadAllText(childFile).Trim());
+        try
+        {
+            Assert.True(IsAlive(childPid), "The recipe's child runs before the limit.");
+
+            var view = await rig.WaitFinishedAsync(runId, host);
+
+            Assert.Equal("failed", view["state"]!.GetValue<string>());
+            Assert.Equal("run_timed_out", view["errorCode"]!.GetValue<string>());
+            await WaitUntilAsync(() => !IsAlive(childPid));
+            Assert.False(IsAlive(childPid), "The time limit kills the whole tree, the child included.");
+            var (_, events) = await rig.SendAsync(BuildRuntimeOperation.ReadEvents, new { runId, after = 0 }, host: host);
+            var last = events!["events"]!.AsArray().Last()!;
+            Assert.Equal("state", last["kind"]!.GetValue<string>());
+            Assert.Equal("failed", last["state"]!.GetValue<string>());
+            Assert.Contains("time limit", last["text"]!.GetValue<string>());
+            // The lock is free again.
+            var next = await rig.StartAsync("ok", host: host);
+            Assert.Equal("succeeded", (await rig.WaitFinishedAsync(next["runId"]!.GetValue<string>(), host))["state"]!.GetValue<string>());
+        }
+        finally
+        {
+            KillIfAlive(childPid);
+        }
+    }
+
+    [Fact]
     public async Task The_machine_lock_keeps_another_holder_from_running_a_build()
     {
         await using var rig = await BuildRig.CreateAsync();

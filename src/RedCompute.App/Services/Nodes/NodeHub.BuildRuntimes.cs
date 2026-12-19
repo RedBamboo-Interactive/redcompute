@@ -12,8 +12,10 @@ public sealed partial class NodeHub
 {
     /// <summary>
     /// Sends one <c>build.v1</c> command to the node's build runtime over its pinned, encrypted link: the caller must be
-    /// allowed to place on the node (its owner, or an admin in person, as <see cref="NodeAccess"/> decides everywhere), the
-    /// node must be eligible and its build runtime enabled and running; the command is a <see cref="BuildRuntimeGrant"/>
+    /// be the node's owner: a person's own session or the owner's own Agent (an execution token carries the person it works
+    /// for), never an admin who is not the owner, never the kernel with no person. A recipe runs code on the owner's PC and
+    /// drives signing and publication, so the rule is narrower than <see cref="NodeUse.Place"/>, which also lets an admin
+    /// place. Anyone else is answered exactly as for an unknown node. The node must be eligible and its build runtime enabled and running; the command is a <see cref="BuildRuntimeGrant"/>
     /// signed with the link's controller key (its own domain, 60 seconds), posted over the port forward. The caller disposes
     /// the response; an artefact's body is read from it as it streams.
     /// </summary>
@@ -21,7 +23,8 @@ public sealed partial class NodeHub
         BuildRuntimeOperation operation, string requestId, byte[] payload, bool streamBody, CancellationToken ct)
     {
         if (_registry.Find(nodeId) is not { Kind: NodeKind.Remote } node || !NodeAccess.Allows(caller, node, NodeUse.Place)
-            || node.OwnerUserId is not { Length: > 0 } ownerId)
+            || node.OwnerUserId is not { Length: > 0 } ownerId
+            || NodeAccess.Subject(caller) is not { } subject || !string.Equals(subject, ownerId, StringComparison.OrdinalIgnoreCase))
             throw new NodeHubException("node_not_found", "No accessible node has that id.");
         if (Server.IsRevoked(node.Id) || _registry.Placement(node) is { Eligible: false })
             throw new NodeHubException("node_unavailable", "The node is unavailable.");
