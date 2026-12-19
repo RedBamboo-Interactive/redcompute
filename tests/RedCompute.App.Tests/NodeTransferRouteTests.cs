@@ -117,9 +117,14 @@ public sealed class NodeTransferRouteTests : NodeAssetRouteRig
     {
         await StartAsync(nodeAllows: false);
         var routes = Routes();
+        var before = _hub.Server.FindSession(_node);
         var armed = await ArmAsync(routes, true);
         Assert.Equal(200, armed.Status);
         Assert.False(armed.Json!["link"]!["negotiated"]!.GetValue<bool>());
+        // Arming renegotiates the link (close 4012, the node redials): the arm answer cannot wait for a feature this node
+        // never lists, so wait for the observable end of the relink, a new attached, encrypted session, before calling.
+        await WaitAsync(() => _hub.Server.FindSession(_node) is { IsAttached: true, ControllerKeyId: not null } now
+                              && !ReferenceEquals(now, before), "the renegotiated link", 20_000);
         var answer = await CallAsync(routes, "/describe");
         Assert.Equal(409, answer.Status);
         Assert.Equal("feature_not_negotiated", answer.Error);

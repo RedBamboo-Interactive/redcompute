@@ -122,6 +122,7 @@ public sealed class NodeTransferRoutes
             await RefuseAsync(context, new(StatusCodes.Status409Conflict, "node_revoked", "This node was revoked."));
             return;
         }
+        var before = _hub.Server.FindSession(request.NodeId);
         NodeTransferLease? lease = null;
         try
         {
@@ -141,7 +142,10 @@ public sealed class NodeTransferRoutes
         while (true)
         {
             session = _hub.Server.FindSession(request.NodeId) is { IsAttached: true } live ? live : null;
-            if (session?.HasFeature(LinkFeatures.LeafTransferV1) == request.Armed || DateTimeOffset.UtcNow >= deadline) break;
+            // Done when the node came back with what is offered now, or (a node whose owner never lists the feature cannot
+            // match) with a session other than the one the change ended: its hello already carries the current offer.
+            if (session is not null && (session.HasFeature(LinkFeatures.LeafTransferV1) == request.Armed || !ReferenceEquals(session, before))
+                || DateTimeOffset.UtcNow >= deadline) break;
             try { await Task.Delay(100, context.RequestAborted); }
             catch (OperationCanceledException) { return; }
         }

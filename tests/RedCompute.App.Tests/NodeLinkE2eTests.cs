@@ -493,8 +493,10 @@ public sealed class NodeLinkE2eTests : IAsyncLifetime
 
         await using var node = new PipedNode(_hub, _node, secure: Pinned(), nodeHandler: new StorageReportHandler(_node),
             features: [LinkFeatures.DescribeV1, NodeStorageLocationsProtocol.Feature]);
-        await WaitAsync(() => _hub.Server.FindSession(_node)?.HasFeature(NodeStorageLocationsProtocol.Feature) == true,
-            "the storage report feature");
+        // A session lists its features from the hello, before its transport is attached: wait for the attached link too.
+        await WaitAsync(() => _hub.Server.FindSession(_node) is { IsAttached: true, ControllerKeyId: not null } session
+                              && session.HasFeature(NodeStorageLocationsProtocol.Feature)
+                              && _registry.Find(_node)?.Status == NodeStatus.Online, "the storage report feature", 20_000);
         Assert.Equal(404, (await ReadAsync(stranger)).Status);
         foreach (var caller in new[] { owner, RedLeafService(jwt) })
         {
