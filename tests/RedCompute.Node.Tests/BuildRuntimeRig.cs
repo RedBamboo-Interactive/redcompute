@@ -36,7 +36,11 @@ internal sealed class BuildRig : IAsyncDisposable
         Set-Content -Path $env:LEAF_BUILD_RESULT_PATH -Value ('{"mode":"' + $Mode + '","count":' + $Count + ',"commit":"' + $env:LEAF_BUILD_EXPECTED_COMMIT + '"}')
         [IO.File]::WriteAllBytes((Join-Path $env:LEAF_BUILD_ARTIFACT_DIR 'out.bin'), [byte[]](1..200))
         if ($Mode -eq 'hang') {
-            $child = [Diagnostics.Process]::Start('ping.exe', '-n 300 127.0.0.1')
+            $psi = [Diagnostics.ProcessStartInfo]::new('ping.exe', '-n 300 127.0.0.1')
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $child = [Diagnostics.Process]::Start($psi)
             Set-Content (Join-Path $env:LEAF_BUILD_WORK_DIR 'child.pid') $child.Id
             Start-Sleep -Seconds 300
         }
@@ -193,7 +197,7 @@ internal sealed class BuildRig : IAsyncDisposable
 
     public static string Git(string repo, params string[] args)
     {
-        var start = new ProcessStartInfo("git") { WorkingDirectory = repo, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+        var start = new ProcessStartInfo("git") { WorkingDirectory = repo, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
         foreach (var arg in new[] { "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false" }.Concat(args))
             start.ArgumentList.Add(arg);
         using var process = Process.Start(start)!;
