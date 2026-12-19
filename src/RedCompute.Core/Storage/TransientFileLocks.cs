@@ -29,6 +29,9 @@ static class TransientFileLocks
     /// <summary>For a small state, marker or segment file.</summary>
     public static readonly TimeSpan SmallFile = TimeSpan.FromSeconds(2);
 
+    /// <summary>For a folder moved or deleted right after files in it were written (every file in it must be free).</summary>
+    public static readonly TimeSpan Folder = TimeSpan.FromSeconds(10);
+
     private const int AccessDenied = unchecked((int)0x80070005);
     private const int SharingViolation = unchecked((int)0x80070020);
     private const int LockViolation = unchecked((int)0x80070021);

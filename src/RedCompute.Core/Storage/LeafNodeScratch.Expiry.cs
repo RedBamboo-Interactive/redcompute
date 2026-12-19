@@ -119,7 +119,9 @@ public sealed partial class LeafNodeScratch
                 if (!MatchesIdentity(directory, terminal.Identity) || !ContainsOnlyRegularEntries(directory)) return false;
                 CreatePrivateDirectory(quarantine);
                 CheckDirectoryTree(quarantine);
-                Directory.Move(directory, retired);
+                // A session's files were written just before: the indexer or antivirus may still have one open for a moment,
+                // and Windows refuses to rename a folder while any file in it is open. Waited out for a bounded time.
+                TransientFileLocks.Retry(() => Directory.Move(directory, retired), TransientFileLocks.Folder);
             }
             else if (!hasRetired)
             {
@@ -134,9 +136,9 @@ public sealed partial class LeafNodeScratch
                         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
                     continue;
                 if ((File.GetAttributes(entry) & FileAttributes.Directory) != 0)
-                    Directory.Delete(entry, recursive: true);
+                    TransientFileLocks.Retry(() => Directory.Delete(entry, recursive: true), TransientFileLocks.Folder);
                 else
-                    File.Delete(entry);
+                    TransientFileLocks.Retry(() => File.Delete(entry), TransientFileLocks.SmallFile);
             }
             DurableFile.WriteAllText(reclaimed, terminal.Identity, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             return FinishReclaim(retired, terminal.Identity);
@@ -162,9 +164,9 @@ public sealed partial class LeafNodeScratch
         if (entries.Length != 0)
         {
             if (entries.Length != 1 || !MatchesIdentity(directory, identity)) return false;
-            File.Delete(Path.Combine(directory, AllocationIdentityFile));
+            TransientFileLocks.Retry(() => File.Delete(Path.Combine(directory, AllocationIdentityFile)), TransientFileLocks.SmallFile);
         }
-        Directory.Delete(directory);
+        TransientFileLocks.Retry(() => Directory.Delete(directory), TransientFileLocks.Folder);
         return true;
     }
 

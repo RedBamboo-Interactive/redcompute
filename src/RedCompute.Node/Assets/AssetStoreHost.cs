@@ -107,6 +107,12 @@ public sealed class AssetStoreHost
     /// <summary>Tests only: called with the offset before each read of a range's file.</summary>
     internal Action<long>? BeforeRangeRead { get; set; }
 
+    /// <summary>
+    /// <see cref="BadBlockDrain"/>, on the host's clock. Settable for tests where the drain, not its bound, is what is
+    /// tested: a loaded machine must not end it before the blocks sent before a bad one were acknowledged.
+    /// </summary>
+    internal TimeSpan BadBlockDrainBound { get; set; } = BadBlockDrain;
+
     /// <summary>Tests only: the per-link replay guard (filled directly to reach its capacity).</summary>
     internal AssetReplayGuard ReplayGuard => _replay;
 
@@ -489,13 +495,13 @@ public sealed class AssetStoreHost
 
         /// <summary>
         /// The refusal of block <paramref name="index"/>, once the blocks already sent were acknowledged (at most
-        /// <see cref="BadBlockDrain"/>): a RESET discards what is still queued, and the server is owed the verified
+        /// <see cref="BadBlockDrainBound"/>): a RESET discards what is still queued, and the server is owed the verified
         /// blocks before the bad one. None of the bad block's bytes was queued.
         /// </summary>
-        private static async Task<AssetRefusedException> BadBlockAsync(LinkChannelHandle channel, long index, CancellationToken ct)
+        private async Task<AssetRefusedException> BadBlockAsync(LinkChannelHandle channel, long index, CancellationToken ct)
         {
-            using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            bound.CancelAfter(BadBlockDrain);
+            using var drain = new CancellationTokenSource(Host.BadBlockDrainBound, Host._time);
+            using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct, drain.Token);
             try
             {
                 await channel.WhenSentAcknowledgedAsync(bound.Token);

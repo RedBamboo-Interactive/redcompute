@@ -58,16 +58,23 @@ public sealed class TranscriptSequenceStoreTests : IDisposable
     public async Task Numbers_inside_a_reserved_block_need_no_database_write()
     {
         var path = Path.Combine(_directory, "held.db");
-        var store = new TranscriptSequenceStore(path);
+        // A busy timeout far beyond the test: a write attempted while the writer below holds the database can end only
+        // when the writer commits, never by giving up. With the default 5 s, a refill gave up (SqliteException) while a
+        // starved thread pool held back the 300 ms timer it was raced against, and the refill "finished" first.
+        var store = new TranscriptSequenceStore(path, busyTimeoutSeconds: 600);
         Assert.Equal(1, store.Next("codex", "session-1").Sequence);
 
-        // Another writer holds the database: only a refill has to wait for it.
+        // Another writer holds the database: only a refill has to wait for it. An in-block number that tried to write
+        // would wait here until the writer commits, which happens only after this loop: it would never return.
         using var writer = OpenRaw(path);
         Execute(writer, "BEGIN IMMEDIATE");
-        var clock = System.Diagnostics.Stopwatch.StartNew();
-        for (var expected = 2; expected <= Block; expected++)
-            Assert.Equal(expected, store.Next("codex", "session-1").Sequence);
-        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), $"in-block numbers took {clock.Elapsed}");
+        var inBlock = Task.Run(() =>
+        {
+            for (var expected = 2; expected <= Block; expected++)
+                Assert.Equal(expected, store.Next("codex", "session-1").Sequence);
+        });
+        Assert.Same(inBlock, await Task.WhenAny(inBlock, Task.Delay(TimeSpan.FromSeconds(60))));
+        await inBlock;
 
         var refill = Task.Run(() => store.Next("codex", "session-1"));
         Assert.NotSame(refill, await Task.WhenAny(refill, Task.Delay(TimeSpan.FromMilliseconds(300))));

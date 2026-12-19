@@ -317,6 +317,9 @@ public sealed class AssetStoreRangeHostTests : AssetStoreRig
         var onDisk = File.ReadAllBytes(path);
         onDisk[2 * AssetBlocks.BlockSize + 1000] ^= 0x01;
         File.WriteAllBytes(path, onDisk);
+        // What is tested is that the node waits for block 1's acknowledgment before refusing block 2, not how long it would
+        // wait: a drain bound a loaded machine cannot outlast, so block 1 is never reset away before the client has it.
+        Agent.Assets.BadBlockDrainBound = TimeSpan.FromMinutes(5);
 
         var range = await RangeAsync(session, asset, 1, 3);
 
@@ -529,7 +532,7 @@ public sealed class AssetStoreRangeHostTests : AssetStoreRig
         var gates = new[] { new AssetStoreTests.GatedStream(), new AssetStoreTests.GatedStream() };
         var reads = gates.Select(gate => AssetStoreClient.ReadAsync(session, Open(Grant(session, moved)), gate, CancellationToken.None, window: 16 * 1024))
             .ToArray();
-        await Task.WhenAll(gates.Select(g => g.FirstWrite)).WaitAsync(TimeSpan.FromSeconds(10));
+        await Task.WhenAll(gates.Select(g => g.FirstWrite)).WaitAsync(TimeSpan.FromSeconds(30));
         Assert.Equal(AssetStoreHost.MaxConcurrent, Agent.Assets.ActiveOperations);
         Assert.Equal(Slice(asset, 2, 3), (await RangeAsync(session, asset, 2, 3)).Bytes);
         Assert.Equal(AssetErrors.Busy, (await ReadAsync(session, Open(Grant(session, moved)))).Code);

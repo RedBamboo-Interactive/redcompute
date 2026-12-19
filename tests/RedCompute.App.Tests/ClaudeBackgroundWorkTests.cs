@@ -158,10 +158,10 @@ public sealed class ClaudeBackgroundWorkTests : IDisposable
                     // The task is already dead: the CLI still answers success.
                     var first = h.Service.TryStopBackgroundTaskAsync(h.Id, agentTask);
                     h.Feed(ControlResponse(await h.StopRequestId(1)));
-                    stopResults.Add(await first.WaitAsync(TimeSpan.FromSeconds(5)));
+                    stopResults.Add(await first.WaitAsync(Ceiling));
                     var second = h.Service.TryStopBackgroundTaskAsync(h.Id, agentTask);
                     h.Feed(ControlResponse(await h.StopRequestId(2)));
-                    stopResults.Add(await second.WaitAsync(TimeSpan.FromSeconds(5)));
+                    stopResults.Add(await second.WaitAsync(Ceiling));
                 }
                 continue;
             }
@@ -222,7 +222,7 @@ public sealed class ClaudeBackgroundWorkTests : IDisposable
             h.Feed(line);
         }
 
-        Assert.Equal(BackgroundTaskStopStatus.Accepted, (await stop!.WaitAsync(TimeSpan.FromSeconds(5))).Status);
+        Assert.Equal(BackgroundTaskStopStatus.Accepted, (await stop!.WaitAsync(Ceiling)).Status);
         var records = h.Store.Messages;
         var launchUid = Single(records, r => r is { EventType: "tool_use", MessageId: firstAgentTool }).MessageUid;
         Assert.Equal(launchUid, Single(records, r => r is { EventType: "tool_use", MessageId: secondAgentTool }).MessageUid);
@@ -652,6 +652,10 @@ public sealed class ClaudeBackgroundWorkTests : IDisposable
     {
         var store = new RecordingStore();
         var service = CreateService(store);
+        // A stop_task is confirmed by the control_response the test feeds only once the CLI stand-in (powershell.exe, which
+        // starts slowly on a loaded machine) has copied the request into the capture file. The CLI's 10 s confirmation
+        // bound is not what these tests are about, so it must not run out before that copy lands.
+        service.BackgroundTaskStopTimeout = TimeSpan.FromMinutes(5);
         var capturePath = capture ? Path.Combine(_root, $"stdin-{Guid.NewGuid():N}.jsonl") : null;
         Process? current = null;
         service.LaunchSessionProcess = HostSeams.From(_ =>
@@ -692,9 +696,12 @@ public sealed class ClaudeBackgroundWorkTests : IDisposable
         new(new ClaudeConfig { ClaudePath = ClaudePath() }, new MemoryJobTracker(), store, new NullQualityModes(),
             () => null, (_, _) => { }, action => action());
 
+    /// <summary>How long a test waits for the service or its child process: a ceiling for a loaded machine, never a bound under test.</summary>
+    private static readonly TimeSpan Ceiling = TimeSpan.FromSeconds(60);
+
     private static async Task WaitUntil(Func<bool> condition)
     {
-        var deadline = DateTime.UtcNow.AddSeconds(15);
+        var deadline = DateTime.UtcNow + Ceiling;
         while (!condition())
         {
             if (DateTime.UtcNow > deadline) throw new TimeoutException("Condition was not reached");

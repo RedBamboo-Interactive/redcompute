@@ -18,7 +18,8 @@ namespace RedCompute.App.Services;
 /// </summary>
 internal sealed class SessionSnapshotMirror(
     Func<AiSessionSnapshot, (string Slug, string Name, object Data)?> prepare,
-    Action<string, string, object> enqueue)
+    Action<string, string, object> enqueue,
+    TimeProvider? time = null)
 {
     private readonly ConcurrentDictionary<string, AiSessionSnapshot> _latest = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, object> _gates = new(StringComparer.OrdinalIgnoreCase);
@@ -88,7 +89,7 @@ internal sealed class SessionSnapshotMirror(
         var clean = await SessionMirrorSettle.BoundedAsync(async token =>
         {
             if (prepare(sent) is { } upsert) await write(upsert, token);
-        }, bound, log, ct);
+        }, bound, log, ct, time);
         try { Requeue(key, clean ? sent : null); }
         catch (Exception ex) { log($"[Mirror] Could not queue the latest session snapshot again ({ex.Message})"); }
         return clean;

@@ -227,7 +227,7 @@ public sealed class LeafNodeScratchTests : IDisposable
         var due = DateTimeOffset.UtcNow;
         Assert.True(scratch.RecordRetirement("node", "runtime", "session", 0, due));
         var moved = original + "-original";
-        Directory.Move(original, moved);
+        MoveFolder(original, moved);
         Directory.CreateDirectory(original);
         var unrelated = Path.Combine(original, "unrelated.txt");
         File.WriteAllText(unrelated, "keep");
@@ -269,12 +269,36 @@ public sealed class LeafNodeScratchTests : IDisposable
         var quarantine = Directory.CreateDirectory(Path.Combine(
             Path.GetDirectoryName(allocation)!, ".leaf-node-scratch-retired")).FullName;
         var retired = Path.Combine(quarantine, Path.GetFileName(allocation));
-        Directory.Move(allocation, retired);
+        MoveFolder(allocation, retired);
         File.WriteAllText(Path.Combine(retired, "scratch.txt"), "expired");
 
         Assert.True(new LeafNodeScratch(_home.Paths.Data).TryExpire("node", "runtime", "session", 0, due));
         Assert.False(Directory.Exists(retired));
         Assert.False(Directory.Exists(allocation));
+    }
+
+    /// <summary>
+    /// The test's own rename of an allocation whose identity file was just written: the indexer or antivirus may hold that
+    /// file for a moment, and Windows refuses to rename a folder while any file in it is open. Waited out as the product
+    /// waits it out (TransientFileLocks, which this assembly sees twice, through Core and through NodeLink's linked copy).
+    /// </summary>
+    private static void MoveFolder(string source, string target)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (true)
+        {
+            try
+            {
+                Directory.Move(source, target);
+                return;
+            }
+            catch (Exception error) when (OperatingSystem.IsWindows() && DateTime.UtcNow < deadline
+                                          && error is UnauthorizedAccessException
+                                              or IOException { HResult: unchecked((int)0x80070005) or unchecked((int)0x80070020) })
+            {
+                Thread.Sleep(50);
+            }
+        }
     }
 
     public void Dispose() => _home.Dispose();

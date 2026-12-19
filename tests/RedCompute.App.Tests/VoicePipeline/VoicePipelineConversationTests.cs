@@ -108,7 +108,7 @@ public sealed class VoicePipelineConversationTests
         finally { await provider.CloseVoiceSessionAsync(id, default); }
     }
 
-    [Theory(Timeout = 30_000)]
+    [Theory(Timeout = 120_000)]
     [InlineData(true)]
     [InlineData(false)]
     public async Task Parallel_work_starts_before_Luna_and_receives_scoped_updates_while_she_keeps_talking(bool accepted)
@@ -142,15 +142,14 @@ public sealed class VoicePipelineConversationTests
         };
         using var peer = new FakePeer(manualPlayback: true);
         var log = new EventLog();
-        var (provider, id) = await OpenAsync(calls, peer, log, options =>
-        {
-            Enable(options);
-            options["conversationTimeoutMs"] = 5_000;
-        }, parallelConversation: true);
+        // Luna's first decision is held until the test has seen the work start, and no response budget is what this test
+        // is about: they run on a clock that never moves, so a loaded machine cannot end her decision (conversation_timeout)
+        // or her first sentence's audio (direct_audio_fallback) before the test releases them, which left nothing to play.
+        var (provider, id) = await OpenAsync(calls, peer, log, Enable, parallelConversation: true, time: new ManualClock());
         try
         {
             peer.Say();
-            var work = await log.WaitForType("session.delegation.created");
+            var work = await log.WaitForType("session.delegation.created", Ceiling);
             Assert.Empty(log.Of("session.output_transcript.delta"));
             Assert.Equal(task, work.Delta);
             var user = Assert.Single(log.Of("session.input_transcript.delta"));
@@ -167,7 +166,7 @@ public sealed class VoicePipelineConversationTests
             await DrainItemAsync(peer, log, "Exactly.");
             calls.SttDefaultText = scope;
             peer.Say();
-            var steer = await log.WaitForType("session.delegation.steer");
+            var steer = await log.WaitForType("session.delegation.steer", Ceiling);
             Assert.Equal(work.DelegationId, steer.DelegationId);
             Assert.Equal(scope, steer.Delta);
             await DrainItemAsync(peer, log, "VPS only.");
@@ -180,7 +179,7 @@ public sealed class VoicePipelineConversationTests
             if (accepted) await DrainItemAsync(peer, log, final);
             else
             {
-                await log.WaitAsync(e => e.Type == "session.notice" && e.ErrorCode == "answer_in_chat");
+                await log.WaitAsync(e => e.Type == "session.notice" && e.ErrorCode == "answer_in_chat", Ceiling);
                 Assert.DoesNotContain(final, calls.SpokenTexts);
             }
         }
@@ -742,10 +741,13 @@ public sealed class VoicePipelineConversationTests
         }
     }
 
+    /// <summary>How long a test waits for the pipeline to get somewhere: a ceiling for a loaded machine, never a bound under test.</summary>
+    private const int Ceiling = 30_000;
+
     private static async Task DrainItemAsync(FakePeer peer, EventLog log, string text)
     {
-        Assert.True(await UntilAsync(() => peer.Playback.QueuedSamples > 0));
-        var caption = log.WaitAsync(e => e.Type == "session.output_transcript.delta" && e.Delta == text + " ");
+        Assert.True(await UntilAsync(() => peer.Playback.QueuedSamples > 0, Ceiling));
+        var caption = log.WaitAsync(e => e.Type == "session.output_transcript.delta" && e.Delta == text + " ", Ceiling);
         var frame = new short[PlaybackBuffer.FrameSamples];
         while (!caption.IsCompleted)
         {

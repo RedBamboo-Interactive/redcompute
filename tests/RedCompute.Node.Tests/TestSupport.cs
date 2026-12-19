@@ -135,7 +135,8 @@ internal static class Wait
         }
     }
 
-    public static async Task UntilAsync(Func<bool> condition, string what, int timeoutMs = 10_000)
+    /// <summary>Waits for <paramref name="condition"/>; the default ceiling is for a loaded machine, never a bound under test.</summary>
+    public static async Task UntilAsync(Func<bool> condition, string what, int timeoutMs = 30_000)
     {
         var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
         while (!condition())

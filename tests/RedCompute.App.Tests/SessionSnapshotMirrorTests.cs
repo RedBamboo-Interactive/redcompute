@@ -21,7 +21,8 @@ public sealed class SessionSnapshotMirrorTests
         public string Entity = "none";
         public readonly SessionSnapshotMirror Mirror;
 
-        public Rig() => Mirror = new(s => ("slug", "name", s.Status), (slug, _, data) => Pending[slug] = (string)data);
+        public Rig(TimeProvider? time = null)
+            => Mirror = new(s => ("slug", "name", s.Status), (slug, _, data) => Pending[slug] = (string)data, time);
 
         /// <summary>One tick of the 500 ms flush.</summary>
         public void Flush()
@@ -62,25 +63,38 @@ public sealed class SessionSnapshotMirrorTests
     [Fact]
     public async Task A_timed_out_write_that_RedLeaf_applies_late_is_followed_by_the_newest_snapshot()
     {
-        var rig = new Rig();
+        // The bound runs on a clock the test moves once the newer save has flushed: on the real clock a loaded machine could
+        // end the 100 ms bound first, and the re-queue would then carry "Idle" into a flush that "Active" overwrote.
+        var clock = new ManualClock();
+        var bound = TimeSpan.FromMilliseconds(100);
+        var rig = new Rig(clock);
         rig.Mirror.Publish(Snap("Stopped")); rig.Flush();
         rig.Mirror.Publish(Snap("Idle"));                       // the resume's save, sent by the awaited write
         var lateApply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Task? late = null;
+        var cancelledWith = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // The PUT is cancelled by the bound, but RedLeaf still applies it, later.
+        var late = Task.Run(async () =>
+        {
+            var data = await cancelledWith.Task;
+            await lateApply.Task;
+            rig.Entity = data;
+        });
 
         var settle = rig.Mirror.SettleAsync(Key, (upsert, ct) =>
         {
-            // The PUT is cancelled by the bound, but RedLeaf still applies it, later.
-            ct.Register(() => late = Task.Run(async () => { await lateApply.Task; rig.Entity = (string)upsert.Data; }));
+            ct.Register(() => cancelledWith.TrySetResult((string)upsert.Data));
             return Task.Delay(Timeout.Infinite, ct);
-        }, TimeSpan.FromMilliseconds(100), _ => { }, default);
+        }, bound, _ => { }, default);
         rig.Mirror.Publish(Snap("Active"));                     // newer save, already flushed before the bound ends
         rig.Flush();
         Assert.Equal("Active", rig.Entity);
+        Assert.False(settle.IsCompleted);
 
+        clock.Advance(bound);
         Assert.False(await settle);
+        Assert.Equal("Idle", await cancelledWith.Task);
         lateApply.SetResult();
-        await late!;
+        await late;
         Assert.Equal("Idle", rig.Entity);                       // the late write put the older state back...
         rig.Flush();                                            // ...and the re-queued newest lands after it
         Assert.Equal("Active", rig.Entity);

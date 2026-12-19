@@ -17,11 +17,12 @@ internal static class SessionMirrorSettle
     public static readonly TimeSpan DefaultBound = TimeSpan.FromSeconds(2);
 
     /// <returns>true when the write completed within the bound; false when it timed out, failed or the caller left.</returns>
+    /// <param name="time">The clock of <paramref name="bound"/> (the system's unless a test gives one).</param>
     public static async Task<bool> BoundedAsync(Func<CancellationToken, Task> write, TimeSpan bound,
-        Action<string> log, CancellationToken ct)
+        Action<string> log, CancellationToken ct, TimeProvider? time = null)
     {
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(bound);
+        using var deadline = new CancellationTokenSource(bound, time ?? TimeProvider.System);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
         try
         {
             await write(cts.Token);

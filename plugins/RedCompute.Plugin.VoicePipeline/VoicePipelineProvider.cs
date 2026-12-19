@@ -58,6 +58,9 @@ public sealed partial class VoicePipelineProvider : IPluginProvider, IVoiceRoomS
     /// <summary>Measures of the pipeline (bench): session id, mark, time. Never any content.</summary>
     internal Action<string, string, DateTimeOffset>? Trace { get; set; }
 
+    /// <summary>The clock of each session's response budgets (tests give one that does not move).</summary>
+    internal TimeProvider Time { get; init; } = TimeProvider.System;
+
     public string Name => _config.DisplayName ?? "Leaf Voice";
     public string DisplayName => Name;
     public string ProviderType => ProviderTypeName;
@@ -186,11 +189,11 @@ public sealed partial class VoicePipelineProvider : IPluginProvider, IVoiceRoomS
             var providerSessionId = $"vp_{Guid.NewGuid():N}"[..19];
             var conversation = request.AcceptsExactTurnResults && settings.InferenceTarget is not null
                 ? new PipelineConversation(_calls, request, settings,
-                    stage => _log($"[voice-pipeline] {providerSessionId}: stage={stage}")) : null;
+                    stage => _log($"[voice-pipeline] {providerSessionId}: stage={stage}"), Time) : null;
             var speech = new SpeechCapabilities(_calls, request.CallAuthorization, settings, ttsProvider, voice,
                 parallelFinals: conversation is not null);
             session = new PipelineSession(providerSessionId, settings, peer, speech, onEvent, _log, Trace, conversation,
-                request.ParallelConversation);
+                request.ParallelConversation, Time);
             var answer = await peer.NegotiateAsync(request.OfferSdp, ct).ConfigureAwait(false);
             if (!_sessions.TryAdd(providerSessionId, session)) throw new InvalidOperationException("duplicate session id");
             registered = true;

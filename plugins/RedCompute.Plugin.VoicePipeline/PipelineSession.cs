@@ -107,6 +107,8 @@ internal sealed class PipelineSession
     private readonly Action<string, string, DateTimeOffset>? _trace;
     private readonly PipelineConversation? _conversation;
     private readonly Stopwatch _clock = Stopwatch.StartNew();
+    // The clock of the response budgets (ClockBudget); _clock above only measures.
+    private readonly TimeProvider _time;
     private readonly CancellationTokenSource _life = new();
     private readonly Channel<OutgoingEvent> _events = Channel.CreateUnbounded<OutgoingEvent>(new() { SingleReader = true });
     private readonly Channel<VoicePeerFrame> _rx = Channel.CreateBounded<VoicePeerFrame>(new BoundedChannelOptions(150) { FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true });
@@ -162,9 +164,10 @@ internal sealed class PipelineSession
 
     public PipelineSession(string id, VoicePipelineSettings settings, IVoicePeer peer, SpeechCapabilities speech,
         Func<VoiceProviderEvent, Task> onEvent, Action<string> log, Action<string, string, DateTimeOffset>? trace = null,
-        PipelineConversation? conversation = null, bool parallelConversation = false)
+        PipelineConversation? conversation = null, bool parallelConversation = false, TimeProvider? time = null)
     {
         _id = id;
+        _time = time ?? TimeProvider.System;
         _settings = settings;
         _peer = peer;
         _speech = speech;
@@ -1155,8 +1158,7 @@ internal sealed class PipelineSession
             firstSentenceLife = CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
             var audio = StartSentence(sentences[0], speech.Voice, speech.Settings.TtsLanguage, firstSentenceLife.Token,
                 () => Mark("direct_first_tts_audio", job.UtteranceId), directFirstSentence: true, emotion: emotion);
-            using var budget = CancellationTokenSource.CreateLinkedTokenSource(routing.Token);
-            budget.CancelAfter(SpeechAudioTimeout);
+            using var budget = new ClockBudget(routing.Token, SpeechAudioTimeout, _time);
             if (!await audio.Reader.WaitToReadAsync(budget.Token).ConfigureAwait(false))
             {
                 Mark("direct_audio_fallback", job.UtteranceId);
@@ -1920,8 +1922,7 @@ internal sealed class PipelineSession
         {
             try
             {
-                using var budget = directFirstSentence ? CancellationTokenSource.CreateLinkedTokenSource(ct) : null;
-                budget?.CancelAfter(SpeechAudioTimeout);
+                using var budget = directFirstSentence ? new ClockBudget(ct, SpeechAudioTimeout, _time) : null;
                 var synthesisToken = budget?.Token ?? ct;
                 int remaining = directFirstSentence ? 12 * PlaybackBuffer.SampleRate : int.MaxValue;
                 int produced = 0;
@@ -1934,7 +1935,7 @@ internal sealed class PipelineSession
                     produced += chunk.Length;
                     synthesisToken.ThrowIfCancellationRequested();
                     // Keep the deadline on audio progress so a reply can finish as PCM arrives.
-                    budget?.CancelAfter(SpeechAudioTimeout);
+                    budget?.Restart(SpeechAudioTimeout);
                     onFirstAudio?.Invoke();
                     onFirstAudio = null;
                     channel.Writer.TryWrite(chunk);

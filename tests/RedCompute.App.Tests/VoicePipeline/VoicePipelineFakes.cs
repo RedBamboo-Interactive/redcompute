@@ -265,9 +265,10 @@ internal sealed class EventLog
 internal static class VoicePipelineTestKit
 {
     /// <summary>A provider with its own session slots: the limit is process-wide in production, a test must not depend on another one's leftovers.</summary>
+    /// <remarks><paramref name="time"/> is the clock of the sessions' response budgets (the system's unless a test gives one).</remarks>
     public static VoicePipelineProvider NewProvider(ProviderConfig config, Action<string> log, IVoiceCapabilityCalls? calls,
-        Func<VoicePipelineSettings, IVoicePeer> peerFactory)
-        => new(config, log, calls, peerFactory, new SessionSlots());
+        Func<VoicePipelineSettings, IVoicePeer> peerFactory, TimeProvider? time = null)
+        => new(config, log, calls, peerFactory, new SessionSlots()) { Time = time ?? TimeProvider.System };
 
     public static ProviderConfig Config(Action<Dictionary<string, object?>>? tweak = null)
     {
@@ -297,9 +298,9 @@ internal static class VoicePipelineTestKit
 
     public static async Task<(VoicePipelineProvider Provider, string SessionId)> OpenAsync(FakeCalls calls, FakePeer peer, EventLog log,
         Action<Dictionary<string, object?>>? tweak = null, string voice = "tts-test/Serena",
-        bool acceptsExactTurnResults = true, CancellationToken ct = default, bool parallelConversation = false)
+        bool acceptsExactTurnResults = true, CancellationToken ct = default, bool parallelConversation = false, TimeProvider? time = null)
     {
-        var provider = VoicePipelineTestKit.NewProvider(Config(tweak), _ => { }, calls, _ => peer);
+        var provider = VoicePipelineTestKit.NewProvider(Config(tweak), _ => { }, calls, _ => peer, time);
         await provider.StartAsync();
         var created = await provider.CreateVoiceSessionAsync(Request(voice, acceptsExactTurnResults: acceptsExactTurnResults, parallelConversation: parallelConversation),
             log.Sink, ct);
