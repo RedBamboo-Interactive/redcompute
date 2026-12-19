@@ -92,6 +92,10 @@ public class ClaudeCodeProvider : IPluginProvider, IPluginEventSource, IJobExten
         };
         _cliVersionManager = CreateCliVersionManager(host);
         _claude.LaunchGate = _cliVersionManager;
+        // Once per store: costs lost to CLI restarts before 810f238, recovered from the transcripts.
+        _claude.ScheduleCostBackfill(Path.Combine(Path.GetDirectoryName(ClaudeDbContext.DbPath)!,
+            runtimeOwner is null ? "cost-backfill-v1.done"
+                : $"cost-backfill-v1-{ClaudeTranscriptPaths.ProjectSlug(runtimeOwner)}.done"));
         WireSessionEvents();
     }
 

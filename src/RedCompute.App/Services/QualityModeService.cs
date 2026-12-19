@@ -306,6 +306,11 @@ public class QualityModeService : IProviderQualityModeResolver
         return true;
     }
 
+    ModelTokenPricing? IProviderQualityModeResolver.GetModelPricing(string model)
+    {
+        lock (_lock) { return _modelPricing.GetValueOrDefault(model); }
+    }
+
     bool IProviderQualityModeResolver.TryResolveRequested(
         string qualityTier,
         string? preferredProvider,

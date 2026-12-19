@@ -1,3 +1,5 @@
+using RedCompute.Core.Sessions;
+
 namespace RedCompute.PluginSdk;
 
 /// <summary>
@@ -22,4 +24,10 @@ public interface IProviderQualityModeResolver
         string qualityTier,
         string? preferredProvider,
         out ProviderQualityMode? resolved);
+
+    /// <summary>
+    /// The per-million token rates of <paramref name="model"/> from the inference-model entities
+    /// (<c>cost_input</c>, <c>cost_cached_input</c>, <c>cost_output</c>), or null when it has none.
+    /// </summary>
+    ModelTokenPricing? GetModelPricing(string model) => null;
 }
