@@ -214,12 +214,14 @@ public static class GlobalEndpoints
             .WithParam("offset", "integer", description: "Pagination offset", defaultValue: 0, location: ParamLocation.Query);
 
         endpoints.MapGet("/jobs/concurrency",
-            "How many jobs of each capability ran at once, bucket by bucket over [since, until): {since, until, bucketSeconds, buckets, now, "
-            + "capabilities: {<slug>: [{peak, byNode: {<nodeId>: jobs}, failures}, one per bucket]}}. A job is in flight from startedAt to "
-            + "completedAt (now while it runs); peak is the most in flight at any instant of the bucket and byNode its split at that instant; "
-            + "failures counts jobs that failed or timed out in the bucket. Only capabilities with activity are listed. An AI session open "
-            + "and waiting for input does not count, nor a job stamped in the future by a clock jump, nor a confidential job the caller "
-            + "may not read. Bucket i starts at since + i x bucketSeconds; the last one may end after until. 400 for an unreadable or "
+            "Job activity by capability and time bucket: {since, until, bucketSeconds, buckets, now, includesStarts, "
+            + "capabilities: {<slug>: [{peak, byNode: {<nodeId>: jobs}, failures, startedByNode?: {<nodeId>: jobs}}, one per bucket]}}. "
+            + "A job is in flight from startedAt to completedAt (now while it runs); peak is the most in flight at any instant "
+            + "of the bucket and byNode its split at that instant. An AI session waiting for input is excluded from the peak. "
+            + "startedByNode counts each job once in its start bucket, including idle sessions that started then, and is omitted "
+            + "when no job started. failures counts jobs that failed or timed out in the bucket. Only capabilities with activity "
+            + "are listed. Jobs stamped in the future by a clock jump and confidential jobs the caller may not read are excluded. "
+            + "Bucket i starts at since + i x bucketSeconds; the last one may end after until. 400 for an unreadable or "
             + "reversed range, a range over 31 days, a bucket under 10 s or over 1000 buckets.",
             (HttpContext ctx, string? since, string? until, int? bucketSeconds) =>
         {
@@ -264,6 +266,7 @@ public static class GlobalEndpoints
                 bucketSeconds = (int)bucket.TotalSeconds,
                 buckets = count,
                 now,
+                includesStarts = true,
                 capabilities = series,
             });
         })

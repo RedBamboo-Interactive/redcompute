@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using RedCompute.Core.Jobs;
 
 namespace RedCompute.App.Services.Jobs;
@@ -12,8 +13,10 @@ public sealed record JobConcurrencyCandidate(
     string? NodeId,
     bool Confidential);
 
-/// <summary>One bucket of a capability's series: the most jobs in flight at once, how that peak split across nodes, and the failures.</summary>
-public sealed record JobConcurrencyBucket(int Peak, IReadOnlyDictionary<string, int> ByNode, int Failures)
+/// <summary>One bucket's peak and node split, failures, and jobs started by node.</summary>
+public sealed record JobConcurrencyBucket(int Peak, IReadOnlyDictionary<string, int> ByNode, int Failures,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyDictionary<string, int>? StartedByNode = null)
 {
     public static readonly JobConcurrencyBucket Empty = new(0, new Dictionary<string, int>(), 0);
 }
@@ -40,9 +43,9 @@ public static class JobConcurrency
 
     /// <summary>
     /// The series of every capability that ran or failed in [since, since + count × bucket). Jobs stamped later
-    /// than <paramref name="latestPlausible"/> (a clock jump wrote them) and running jobs in
-    /// <paramref name="excludeRunning"/> (open AI sessions waiting for input) are left out. A job with no node
-    /// counts on <paramref name="resolveNode"/>'s answer for null.
+    /// than <paramref name="latestPlausible"/> (a clock jump wrote them) are left out. An open AI session waiting
+    /// for input counts once in its start bucket and is excluded from the in-flight peak. A job with no node counts
+    /// on <paramref name="resolveNode"/>'s answer for null.
     /// </summary>
     public static IReadOnlyDictionary<string, JobConcurrencyBucket[]> Series(
         IEnumerable<JobConcurrencyCandidate> jobs,
@@ -60,6 +63,7 @@ public static class JobConcurrency
         var nowTicks = now.UtcTicks;
 
         var failures = new Dictionary<string, int[]>(StringComparer.Ordinal);
+        var starts = new Dictionary<string, Dictionary<string, int>?[]>(StringComparer.Ordinal);
         var events = new Dictionary<string, List<(long At, int Delta, string Node)>>(StringComparer.Ordinal);
 
         foreach (var job in jobs)
@@ -77,19 +81,26 @@ public static class JobConcurrency
                 }
             }
 
-            if (job.StartedAt is not { } started) continue;
-            if (job.Status == JobStatus.Queued) continue;
-            if (job.Status == JobStatus.Running && excludeRunning?.Contains(job.Id) == true) continue;
-
+            if (job.StartedAt is not { } started || job.Status == JobStatus.Queued) continue;
             var from = started.UtcTicks;
+            if (from >= end) continue;
+
+            var node = resolveNode(job.NodeId);
+            if (from >= first && from <= nowTicks)
+            {
+                if (!starts.TryGetValue(job.CapabilitySlug, out var counts))
+                    starts[job.CapabilitySlug] = counts = new Dictionary<string, int>?[count];
+                var byNode = counts[(from - first) / size] ??= new Dictionary<string, int>(StringComparer.Ordinal);
+                byNode[node] = byNode.GetValueOrDefault(node) + 1;
+            }
+
+            if (job.Status == JobStatus.Running && excludeRunning?.Contains(job.Id) == true) continue;
             // A running job runs at least until now; a job that has not ended yet but is no longer Running
             // (a state written without its end) ends where it started.
             var to = job.CompletedAt?.UtcTicks
                 ?? (job.Status == JobStatus.Running ? Math.Max(nowTicks, from) : from);
             if (to <= from) to = from + TimeSpan.TicksPerMillisecond;
-            if (to <= first || from >= end) continue;
-
-            var node = resolveNode(job.NodeId);
+            if (to <= first) continue;
             if (!events.TryGetValue(job.CapabilitySlug, out var list))
                 events[job.CapabilitySlug] = list = [];
             list.Add((from, +1, node));
@@ -97,10 +108,11 @@ public static class JobConcurrency
         }
 
         var result = new Dictionary<string, JobConcurrencyBucket[]>(StringComparer.Ordinal);
-        foreach (var slug in events.Keys.Union(failures.Keys))
+        foreach (var slug in events.Keys.Union(failures.Keys).Union(starts.Keys))
         {
             var buckets = new JobConcurrencyBucket[count];
             failures.TryGetValue(slug, out var failed);
+            starts.TryGetValue(slug, out var started);
             var list = events.TryGetValue(slug, out var l) ? l : [];
             // Ends before starts at the same instant: back-to-back jobs are sequential, not parallel.
             list.Sort((x, y) => x.At != y.At ? x.At.CompareTo(y.At) : x.Delta.CompareTo(y.Delta));
@@ -126,9 +138,12 @@ public static class JobConcurrency
                     }
                 }
                 var f = failed?[b] ?? 0;
-                buckets[b] = peak == 0 && f == 0 ? JobConcurrencyBucket.Empty : new JobConcurrencyBucket(peak, byNode, f);
+                var startedByNode = started?[b];
+                buckets[b] = peak == 0 && f == 0 && startedByNode is null
+                    ? JobConcurrencyBucket.Empty
+                    : new JobConcurrencyBucket(peak, byNode, f, startedByNode);
             }
-            if (buckets.Any(x => x.Peak > 0 || x.Failures > 0)) result[slug] = buckets;
+            if (buckets.Any(x => x != JobConcurrencyBucket.Empty)) result[slug] = buckets;
 
             void Apply((long At, int Delta, string Node) ev)
             {

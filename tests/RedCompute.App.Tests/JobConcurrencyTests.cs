@@ -68,6 +68,31 @@ public sealed class JobConcurrencyTests : IDisposable
             Job("tts", JobStatus.Completed, 1.5, 1.9),
         ]);
         Assert.Equal(1, series["tts"][1].Peak);
+        Assert.Equal(2, series["tts"][1].StartedByNode![Zero]);
+    }
+
+    [Fact]
+    public void Starts_count_once_in_the_start_bucket_across_nodes_including_idle_sessions()
+    {
+        var idle = Job("ai-session", JobStatus.Running, 1, null, Remote);
+        var series = Series([
+            Job("ai-session", JobStatus.Completed, -1, 0.5),
+            Job("ai-session", JobStatus.Completed, 1, 3.5),
+            Job("ai-session", JobStatus.Running, 1.5, null),
+            new(Guid.NewGuid(), "ai-session", JobStatus.Failed, null, Since.AddMinutes(1.9), Zero, false),
+            Job("ai-session", JobStatus.Running, 10, null),
+            idle,
+        ], new HashSet<Guid> { idle.Id });
+
+        var ai = series["ai-session"];
+        Assert.Equal(new Dictionary<string, int> { [Zero] = 2, [Remote] = 1 }, ai[1].StartedByNode);
+        Assert.Equal(new Dictionary<string, int> { [Zero] = 2 }, ai[1].ByNode);
+        Assert.Equal(1, ai[1].Failures);
+        Assert.All(ai.Where((_, i) => i != 1), bucket => Assert.Null(bucket.StartedByNode));
+
+        var onlyIdle = Series([idle], new HashSet<Guid> { idle.Id })["ai-session"][1];
+        Assert.Equal(0, onlyIdle.Peak);
+        Assert.Equal(1, onlyIdle.StartedByNode![Remote]);
     }
 
     [Fact]
