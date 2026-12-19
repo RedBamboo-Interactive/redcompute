@@ -205,6 +205,57 @@ public sealed class NodeLinkE2eTests : IAsyncLifetime
             hub.SendSessionRuntimeCommandAsync(caller, scope, SessionRuntimeOperation.Start, "command-1", payload, CancellationToken.None);
     }
 
+    [Fact]
+    public async Task Build_commands_are_signed_for_their_own_domain_and_reach_only_callers_nodeaccess_lets_place_on_the_node()
+    {
+        var registry = NewRegistry();
+        registry.ApplyKernelNodes([Paired(required: false)]);
+        await using var hub = new NodeHub(registry, _ => { }, new NodeHubOptions { LinkKeys = _keys });
+        var handler = new RuntimeNodeHandler();
+        var runtime = RuntimeNodeHandler.ComfyUi(managed: "attach", status: "running");
+        runtime["kind"] = BuildRuntimeProtocol.Kind;
+        runtime["capabilities"] = new JsonArray(BuildRuntimeProtocol.Kind);
+        handler.Runtimes.Clear();
+        handler.Runtimes.Add(runtime);
+        var payload = System.Text.Encoding.UTF8.GetBytes("{\"recipe\":\"build-component\",\"expectedCommit\":\"" + new string('a', 40) + "\",\"parameters\":{}}");
+        var owner = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", Owner)], "test-signed"));
+        var stranger = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "other")], "test-signed"));
+        var kernel = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "service:redleaf")], "test-signed"));
+
+        await using (var unpinned = new PipedNode(hub, _node, nodeHandler: handler, features: RuntimeNodeHandler.Phase4Features))
+        {
+            await WaitAsync(() => registry.RuntimesOf(_node).Count > 0 && hub.Server.IsOnline(_node), "the plaintext runtime");
+            var refused = await Assert.ThrowsAsync<NodeHubException>(() => SendAsync(owner));
+            Assert.Equal("secure_node_link_required", refused.Code);
+        }
+
+        await using var node = new PipedNode(hub, _node, nodeHandler: handler, features: RuntimeNodeHandler.Phase4Features, secure: Pinned());
+        await WaitAsync(() => hub.Server.FindSession(_node)?.ControllerKeyId is not null && registry.Find(_node)?.Status == NodeStatus.Online
+            && registry.RuntimesOf(_node).Count > 0, "the encrypted runtime");
+        // Anyone else is told the node does not exist; the kernel itself, with no person, places nothing on a remote node.
+        foreach (var caller in new[] { stranger, kernel })
+            Assert.Equal("node_not_found", (await Assert.ThrowsAsync<NodeHubException>(() => SendAsync(caller))).Code);
+        Assert.Empty(handler.Runtime.Opens);
+
+        using (var answer = await SendAsync(owner))
+        {
+            Assert.Equal(HttpStatusCode.OK, answer.Response.StatusCode);
+            var grant = JsonSerializer.Deserialize<BuildRuntimeGrant>(await answer.Response.Content.ReadAsByteArrayAsync())!;
+            var key = _keys.Keys()[0];
+            Assert.True(grant.Verify(key.PublicKey, _node, MemoryRuntime.Id, BuildRuntimeOperation.Start, DateTimeOffset.UtcNow));
+            // The node's owner is the grant's owner whoever asked, and a build grant is never an AI Session one.
+            Assert.Equal(new BuildRuntimeScope(_node, MemoryRuntime.Id, Owner), grant.Scope);
+            Assert.False(grant.Verify(key.PublicKey, _node, MemoryRuntime.Id, BuildRuntimeOperation.Cancel, DateTimeOffset.UtcNow));
+            Assert.Equal(payload, grant.Payload);
+            Assert.Equal("request-1", grant.RequestId);
+            Assert.Equal("/build/v1/start", Assert.Single(handler.Runtime.Opens).Path);
+        }
+        // Admins and Agents are decided by NodeAccess, whose matrix NodeAccessTests pins (the same NodeUse.Place rule).
+
+        Task<BuildCommandResponse> SendAsync(ClaimsPrincipal caller) =>
+            hub.SendBuildCommandAsync(caller, _node, null, BuildRuntimeOperation.Start, "request-1", payload, false, CancellationToken.None);
+    }
+
     // ================================================================= kernel and registry
 
     [Fact]

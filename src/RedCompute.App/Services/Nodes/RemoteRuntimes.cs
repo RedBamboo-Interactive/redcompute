@@ -29,6 +29,7 @@ public static class RemoteRuntimeKinds
         SessionRuntimeProtocol.Kind => [SessionRuntimeProtocol.Kind, SessionRuntimeProtocol.BindingMoveCapability,
             SessionRuntimeProtocol.ManagedStartCapability, SessionRuntimeProtocol.ScratchFinalizationCapability,
             SessionRuntimeProtocol.ResumeCarriedCapability],
+        BuildRuntimeProtocol.Kind => [BuildRuntimeProtocol.Kind],
         _ => [],
     };
 
@@ -117,7 +118,7 @@ public static partial class RemoteRuntimeReport
         var id = Text("id", ForwardOpen.MaxRuntimeLength);
         if (!ForwardOpen.IsRuntimeId(id)) return null;
         var kind = Text("kind", 32);
-        if (kind is null || (kind != SessionRuntimeProtocol.Kind && !KindPattern().IsMatch(kind))) return null;
+        if (kind is null || (kind is not (SessionRuntimeProtocol.Kind or BuildRuntimeProtocol.Kind) && !KindPattern().IsMatch(kind))) return null;
         HostRuntimeManagement managed;
         switch (Text("managed", 8))
         {
@@ -127,7 +128,7 @@ public static partial class RemoteRuntimeReport
         }
         // A session worker is always attached. Speech servers and Kev may be either: a former node zero's leaf-node starts
         // and keeps up the ones its RedCompute launched (transfer slice 1b, docs/leaf-transfer-node-link.md section 10.1).
-        if (kind == SessionRuntimeProtocol.Kind && managed != HostRuntimeManagement.Attach) return null;
+        if (kind is SessionRuntimeProtocol.Kind or BuildRuntimeProtocol.Kind && managed != HostRuntimeManagement.Attach) return null;
         if (!entry.TryGetProperty("enabled", out var enabledValue) || enabledValue.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return null;
         if (Status(Text("status", 16)) is not { } status) return null;

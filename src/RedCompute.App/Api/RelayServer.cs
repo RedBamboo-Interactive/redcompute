@@ -705,6 +705,7 @@ public class RelayServer
         NodeEndpoints.Map(registry, nodes, _registry, _hardwareMonitor.GetSnapshot, hub, sync,
             history: history, localDisk: () => recorder.LocalDisk,
             sessionDefault: () => _config.Capabilities.GetValueOrDefault(UnifiedSessionEndpoints.SessionCapability)?.DefaultNodeId);
+        NodeBuildEndpoints.Map(registry, hub);
         NodeHub.MapRoute(_app!, hub);
         NodeHub.MapLinkKeyRoute(_app!, linkKeys);
         // S8: the kernel's node storage (switch, machines, read, write, delete); the asset routes refuse until the kernel arms it.
