@@ -59,6 +59,11 @@ public sealed class ExecutionHostGuardTests
             "RedCompute.Node.Assets.ConfinedFile",
             "RedCompute.Node.Assets.ConfinedFolder",
         ]),
+        ("node-side: the build.v1 runtime runs the owner's provisioned recipes on the machine Leaf Node runs as: it reads the owner's manifest, keeps run folders, events and artefacts under the owner's build root, and asks git about the owner's recipe checkout (W21)", [
+            "RedCompute.Node.Build.BuildProvisioningStore",
+            "RedCompute.Node.Build.BuildRuntimeHost",
+            "RedCompute.Node.Build.RecipeCommitRule",
+        ]),
         ("node-side: the Agent workspace adapter checks for WinFsp, owns its mount directory, and identifies the local writing process for save notices", [
             "RedCompute.Node.Workspaces.RemoteWorkspaceFileSystem",
             "RedCompute.Node.Workspaces.WinFspWorkspaceMount",
