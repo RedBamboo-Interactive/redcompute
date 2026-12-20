@@ -10,6 +10,8 @@ public sealed record AcpProbe(AcpModel[] Models, string? Error = null);
 
 public interface IAcpProfiles
 {
+    // The shared client can outlive the owning extension. Check before every process launch.
+    Func<CancellationToken, Task<bool>> CanLaunchAsync { set; }
     IReadOnlyList<AcpProfile> Profiles { get; }
     Task<AcpProbe> ProbeAsync(AcpLaunch launch, CancellationToken ct);
     Task<AcpProfile> SaveAsync(AcpProfile draft, string owner, bool restore, CancellationToken ct);

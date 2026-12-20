@@ -338,7 +338,18 @@ public sealed class AntigravityProviderTests
         var launch = new AcpLaunch(fixture.Install("vibe-acp", results), [], new() { ["VIBE_HOME"] = fixture.Root });
         var jobs = new JobTracker();
         var storage = Path.Combine(fixture.Root, "profiles");
-        AcpProvider CreateHost() => new("ai-session", jobs, (_, _) => { }, LocalExecutionHost.Shared, storage);
+        var extension = new ProviderConfigServiceTests.EntityHandler(
+            ProviderConfigServiceTests.AcpSeed, """{"items":[]}""");
+        using var providerHttp = new System.Net.Http.HttpClient(extension);
+        var catalog = new Services.ProviderConfigService(
+            new RedComputeConfig { RedLeafUrl = "http://fixture.invalid" }, (_, _) => { }, providerHttp);
+        await catalog.RefreshAsync();
+        AcpProvider CreateHost()
+        {
+            var host = new AcpProvider("ai-session", jobs, (_, _) => { }, LocalExecutionHost.Shared, storage);
+            catalog.AttachAcp(host);
+            return host;
+        }
         var user = Provenance() with { Assurance = JobProvenanceAssurance.Verified };
         var draft = new AcpProfile("", "Vibe", 0, true, launch, new() { ["deep"] = Model }, [], "");
         string id;
@@ -352,12 +363,19 @@ public sealed class AntigravityProviderTests
             Assert.NotEqual(slug, two.Slug);
             Assert.Equal(2, one.Models.Length);
             Assert.Empty(jobs.Created);
-            var catalog = new Services.ProviderConfigService(new RedComputeConfig(), (_, _) => { }) { LocalAcp = host };
             using var http = new System.Net.Http.HttpClient(new QualityModeServiceTests.CatalogHandler());
             var modes = new Services.QualityModeService(new RedComputeConfig(), (_, _) => { }, catalog,
                 http, Path.Combine(storage, "quality.json"), TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(2));
             await modes.RefreshAsync();
             Assert.Equal("acp", catalog.Resolve(slug).Backend);
+            Assert.DoesNotContain(catalog.GetAll(), p => p.Slug == "acp");
+            extension.Disabled = true;
+            Assert.NotNull((await host.ProbeAsync(launch, default)).Error);
+            Assert.Null(catalog.FindAcp(slug));
+            Assert.Empty(catalog.GetAll());
+            extension.Disabled = false;
+            Assert.True(await catalog.CheckAcpExtensionAsync(default));
+            Assert.Equal(2, catalog.GetAll().Count);
             Assert.Equal(Model, modes.Resolve("deep", slug).Model);
             Assert.Null(modes.Resolve("research", slug).Model);
             Assert.Equal(2, modes.GetAll().Count(m => m.Provider == slug || m.Provider == two.Slug));
@@ -396,6 +414,9 @@ public sealed class AntigravityProviderTests
         await using var restored = CreateHost();
         Assert.Equal(2, restored.Profiles.Count);
         Assert.Null(await restored.ResumeSessionAsync(id, Provenance()));
+        extension.Disabled = true;
+        Assert.Null(await restored.ResumeSessionAsync(id, user));
+        extension.Disabled = false;
         Assert.Equal(job, (await restored.ResumeSessionAsync(id, user))!.JobId);
         Assert.Equal("Vibe · v1", (await restored.GetInferenceOptionsAsync(id, default)).CredentialLabel);
         Assert.Equal(5, restored.GetSession(id).History.Count);
@@ -409,7 +430,8 @@ public sealed class AntigravityProviderTests
     {
         using var fixture = new ProbeHarness("acp-invalid");
         var jobs = new JobTracker();
-        await using var host = new AcpProvider("ai-session", jobs, (_, _) => { }, LocalExecutionHost.Shared, fixture.Root);
+        await using var host = new AcpProvider("ai-session", jobs, (_, _) => { }, LocalExecutionHost.Shared, fixture.Root)
+            { CanLaunchAsync = _ => Task.FromResult(true) };
         var script = Replied();
         script["rpc"]!["results"]!["initialize"]!["agentCapabilities"] = new JsonObject();
         var launch = new AcpLaunch(fixture.Install("vibe-acp", script), [], []);
@@ -437,7 +459,8 @@ public sealed class AntigravityProviderTests
         results["session/set_config_option"] = new JsonObject { ["configOptions"] = new JsonArray(model) };
         var command = fixture.Install("acp-test", script);
         var jobs = new JobTracker();
-        await using var host = new AcpProvider("ai-session", jobs, (_, _) => { }, LocalExecutionHost.Shared, fixture.Root);
+        await using var host = new AcpProvider("ai-session", jobs, (_, _) => { }, LocalExecutionHost.Shared, fixture.Root)
+            { CanLaunchAsync = _ => Task.FromResult(true) };
         var profile = await host.SaveAsync(new AcpProfile("", "Local", 0, true, new(command, [], []),
             new() { ["deep"] = "gemini-4-carbon" }, [], ""), Owner, false, default);
         var user = Provenance() with { Assurance = JobProvenanceAssurance.Verified };

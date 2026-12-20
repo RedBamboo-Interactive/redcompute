@@ -393,7 +393,8 @@ public static partial class UnifiedSessionEndpoints
         endpoints.MapGet("/ai-session/providers",
             "List all registered AI session providers with their capabilities and models", () =>
         {
-            var providers = registry.FindProviders<ISessionProvider>().Select(p => new
+            var providers = registry.FindProviders<ISessionProvider>()
+                .Where(p => p is not IAcpProfiles || _providerConfig?.LocalAcp != null).Select(p => new
             {
                 providerId = p.ProviderId,
                 displayName = p.ProviderDisplayName,
@@ -2818,7 +2819,9 @@ public static partial class UnifiedSessionEndpoints
                 return Error(503, "not_configured", "Provider and quality mode services are not available");
 
             // The default can change in RedLeaf (onboarding, Settings) after this process loaded it.
-            await _providerConfig.RefreshDefaultProviderAsync(TimeSpan.FromSeconds(2), ctx.RequestAborted);
+            await Task.WhenAll(
+                _providerConfig.RefreshDefaultProviderAsync(TimeSpan.FromSeconds(2), ctx.RequestAborted),
+                _providerConfig.CheckAcpExtensionAsync(ctx.RequestAborted));
             var defaultSlug = _providerConfig.DefaultProviderSlug;
             var entry = registry.Get("ai-session");
             var providers = FilterInferenceProviders(_providerConfig.GetAll(), _quality.GetAll())

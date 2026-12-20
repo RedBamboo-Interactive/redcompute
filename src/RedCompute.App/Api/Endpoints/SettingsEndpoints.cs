@@ -276,17 +276,20 @@ public static class SettingsEndpoints
     private static void MapAcpProfiles(EndpointRegistry endpoints, ProviderConfigService config)
     {
         const string route = "/ai-session/acp-profiles";
-        endpoints.MapGet(route, "List this administrator's local ACP launch profiles.", (HttpContext ctx) =>
+        endpoints.MapGet(route, "List this administrator's local ACP launch profiles.", async (HttpContext ctx) =>
         {
             if (!CanEditAcp(ctx)) return Results.StatusCode(403);
+            if (!await config.CheckAcpExtensionAsync(ctx.RequestAborted) || config.LocalAcp is not { } acp)
+                return Results.StatusCode(503);
             var owner = NodeAccess.Subject(ctx.User);
-            return Results.Json(config.LocalAcp?.Profiles.Where(p => p.Owner == owner) ?? []);
+            return Results.Json(acp.Profiles.Where(p => p.Owner == owner));
         });
         endpoints.MapPost(route + "/{action}", "Test, save or restore a local ACP profile. Requires a signed-in administrator.",
             async (HttpContext ctx, string action) =>
         {
             if (!CanEditAcp(ctx)) return Results.StatusCode(403);
-            if (config.LocalAcp is not { } acp) return Results.StatusCode(503);
+            if (!await config.CheckAcpExtensionAsync(ctx.RequestAborted) || config.LocalAcp is not { } acp)
+                return Results.StatusCode(503);
             if (action is not ("test" or "save" or "restore")) return Results.NotFound();
             if (ctx.Request.ContentLength > 65536 || !ctx.Request.HasJsonContentType()) return Results.BadRequest();
             try

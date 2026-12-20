@@ -15,6 +15,7 @@ namespace RedCompute.Plugin.Antigravity;
 /// interactive administrator's profile, never from a session request or entity settings.</summary>
 public sealed class AcpProvider : AcpSessionProvider, IAcpProfiles
 {
+    public Func<CancellationToken, Task<bool>> CanLaunchAsync { internal get; set; } = _ => Task.FromResult(false);
     public override string ProviderId => "acp";
     public static string ProviderTypeName => "Acp";
     public override string ProviderType => ProviderTypeName;
@@ -31,7 +32,7 @@ public sealed class AcpProvider : AcpSessionProvider, IAcpProfiles
 
     internal AcpProvider(string capabilitySlug, IJobTracker jobs, Action<string, Guid?> log,
         IExecutionHost host, string storage, string? nodeId = null)
-        : base(new ProviderConfig { Type = ProviderTypeName, EntitySlug = "acp" },
+        : base(new ProviderConfig { Type = ProviderTypeName, EntitySlug = "acp", DisplayName = "ACP agents" },
             capabilitySlug, jobs, log, host, storage, nodeId)
     {
         _profiles = _store.ReadProfiles();

@@ -133,8 +133,40 @@ public sealed class ProviderConfigServiceTests
            + (defaultProvider is null ? "" : $"\"default_provider\":\"{defaultProvider}\"")
            + "}}]}";
 
-    private sealed class EntityHandler(string providersJson, string suiteConfigJson) : HttpMessageHandler
+    internal const string AcpSeed = """
+        {"items":[{"id":"transport","slug":"acp","data":{"status":"active","provider_type":"Acp",
+        "backend":"acp","owner_plugin":"acp-owner","runtime_binding":"shared","capabilities":["ai-inference"]}}]}
+        """;
+
+    [Fact]
+    public async Task Acp_requires_its_enabled_owner_and_is_never_a_default_model_or_an_entity_launch_config()
     {
+        var handler = new EntityHandler(AcpSeed, SuiteConfig("transport"));
+        var service = Create(handler);
+        Assert.True(await service.InitialSyncAsync());
+        Assert.True(service.LoadedFromRedLeaf);
+        Assert.True(await service.CheckAcpExtensionAsync(default));
+        Assert.Empty(service.GetAll());
+        Assert.Empty(service.DefaultProviderSlug);
+        var config = new RedComputeConfig();
+        service.ApplyToConfig(config);
+        Assert.DoesNotContain(config.Capabilities.Values, cap => cap.Providers.ContainsKey("acp"));
+
+        handler.Disabled = true;
+        Assert.False(await service.CheckAcpExtensionAsync(default));
+        handler.Disabled = false;
+        foreach (var invalid in new[] { AcpSeed.Replace("acp-owner", "some-other-plugin"),
+            AcpSeed.Replace("active", "disabled"), """{"items":[]}""" })
+        {
+            handler.ProvidersJson = invalid;
+            await service.RefreshAsync();
+            Assert.False(await service.CheckAcpExtensionAsync(default));
+        }
+    }
+
+    internal sealed class EntityHandler(string providersJson, string suiteConfigJson) : HttpMessageHandler
+    {
+        public bool Disabled { get; set; }
         public string ProvidersJson { get; set; } = providersJson;
         public string SuiteConfigJson { get; set; } = suiteConfigJson;
         public bool FailSuiteConfig { get; set; }
@@ -147,6 +179,9 @@ public sealed class ProviderConfigServiceTests
 
             var json = query switch
             {
+                _ when request.RequestUri?.AbsolutePath == "/api/plugins" => System.Text.Json.JsonSerializer.Serialize(
+                    new { plugins = new[] { new { id = "provider-acp", entityId = "acp-owner",
+                        status = "enabled", loaded = false, disabled = Disabled } } }),
                 var q when q.Contains("type=suite-config", StringComparison.Ordinal) => SuiteConfigJson,
                 var q when q.Contains("type=provider", StringComparison.Ordinal) => ProvidersJson,
                 _ => "{\"items\":[]}",

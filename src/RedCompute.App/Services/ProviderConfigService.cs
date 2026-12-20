@@ -16,6 +16,7 @@ public record ProviderEntityConfig(
     string? Icon, string? EndpointUrl, string? ApiKey, string? DefaultModel,
     string Status, string? Description)
 {
+    public string? OwnerPlugin { get; init; }
     public string? ProviderType { get; init; }
     public string? Color { get; init; }
     public string? IconSvgPath { get; init; }
@@ -103,6 +104,15 @@ public class ProviderConfigService
 
             providersJson = await _http.GetStringAsync($"{baseUrl}/api/entities?type=provider&limit=100", ct);
             var parsed = ParseProviders(providersJson);
+            // The extension owns the shared transport. Its seed isn't a model,
+            // a default provider candidate, or a source of executable settings.
+            var owner = parsed.FirstOrDefault(p => p is { Slug: "acp", Backend: "acp",
+                ProviderType: "Acp", Status: "active", RuntimeBinding: "shared" }
+                && p.Capabilities.Contains("ai-inference"))?.OwnerPlugin;
+            parsed.RemoveAll(IsAcpTransport);
+            _acpOwner = owner;
+            // An ACP-only installation is a complete snapshot even without a default model.
+            var acpAvailable = await CheckAcpExtensionAsync(ct);
             try
             {
                 var secretsJson = await _http.GetStringAsync(
@@ -115,7 +125,7 @@ public class ProviderConfigService
             {
                 _log($"[ProviderConfig] Provider secret snapshot unavailable; keeping current runtime credentials: {ex.Message}", null);
             }
-            if (parsed.Count == 0)
+            if (parsed.Count == 0 && !acpAvailable)
             {
                 _log("[ProviderConfig] RedLeaf returned no provider entities; keeping current providers", null);
             }
@@ -136,7 +146,7 @@ public class ProviderConfigService
                     lock (_lock) { _defaultProviderSlug = defaultSlug; }
                     _log($"[ProviderConfig] Default provider from suite-config: {defaultSlug}", null);
                 }
-                else if (parsed.Count > 0)
+                else if (parsed.Count > 0 || acpAvailable)
                 {
                     // A fresh read that no longer resolves (cleared, or the provider was removed)
                     // supersedes the earlier value; keeping it would run on a stale default.
@@ -466,7 +476,48 @@ public class ProviderConfigService
     }
 
     // Local ACP profiles never enter the entity cache or the credential refresh path.
-    internal IAcpProfiles? LocalAcp { get; set; }
+    private static bool IsAcpTransport(ProviderEntityConfig p) =>
+        p.Slug.Equals("acp", StringComparison.OrdinalIgnoreCase) ||
+        p.Backend.Equals("acp", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(p.ProviderType, "Acp", StringComparison.OrdinalIgnoreCase);
+
+    private volatile string? _acpOwner;
+    private volatile bool _acpEnabled;
+    private IAcpProfiles? _acp;
+    internal IAcpProfiles? LocalAcp => _acpEnabled ? _acp : null;
+
+    internal void AttachAcp(IAcpProfiles client)
+    {
+        client.CanLaunchAsync = CheckAcpExtensionAsync;
+        _acp = client;
+    }
+
+    internal async Task<bool> CheckAcpExtensionAsync(CancellationToken ct)
+    {
+        var owner = _acpOwner;
+        if (string.IsNullOrWhiteSpace(owner)) return _acpEnabled = false;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(3));
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"{_config.RedLeafUrl.TrimEnd('/')}/api/plugins");
+            if (_serviceToken() is { } token) request.Headers.Authorization = new("Bearer", token);
+            using var response = await _http.SendAsync(request, timeout.Token);
+            response.EnsureSuccessStatusCode();
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
+            // Manifest-only extensions have no backend instance (loaded=false).
+            return _acpEnabled = _acpOwner == owner && doc.RootElement.TryGetProperty("plugins", out var plugins)
+                && plugins.ValueKind == JsonValueKind.Array && plugins.EnumerateArray().Any(p =>
+                    GetString(p, "id") == "provider-acp" && GetString(p, "entityId") == owner
+                    && GetString(p, "status") == "enabled" && p.TryGetProperty("disabled", out var disabled)
+                    && disabled.ValueKind == JsonValueKind.False);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or OperationCanceledException or InvalidOperationException)
+        {
+            return _acpEnabled = false;
+        }
+    }
+
     internal IEnumerable<AcpProfile> AcpProfiles => LocalAcp?.Profiles.Where(p => p.Enabled) ?? [];
     internal AcpProfile? FindAcp(string? slug) => slug is null ? null : AcpProfiles.FirstOrDefault(p => p.Slug == slug);
 
@@ -774,6 +825,8 @@ public class ProviderConfigService
             if (string.IsNullOrWhiteSpace(providersRaw)) return false;
 
             var parsed = ParseProviders(providersRaw);
+            // An offline snapshot cannot authorize a local executable.
+            parsed.RemoveAll(IsAcpTransport);
             if (parsed.Count == 0) return false;
 
             var dict = parsed.ToDictionary(p => p.Slug, StringComparer.OrdinalIgnoreCase);
@@ -993,6 +1046,7 @@ public class ProviderConfigService
                 Status:       GetString(data, "status") ?? "active",
                 Description:  GetString(data, "description"))
             {
+                OwnerPlugin = GetString(data, "owner_plugin"),
                 ProviderType = GetString(data, "provider_type") ?? GetString(data, "kind"),
                 Color = GetString(data, "color"),
                 IconSvgPath = GetString(data, "icon_svg_path"),

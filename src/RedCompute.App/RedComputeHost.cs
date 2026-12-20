@@ -242,6 +242,10 @@ public static class RedComputeHost
             var providers = new Dictionary<string, IBackendProvider>();
             foreach (var (providerName, providerConfig) in capConfig.Providers)
             {
+                // ACP is a single shared transport. A config file must not create a
+                // second instance against the same profile and session database.
+                if (providerConfig.Type.Equals("Acp", StringComparison.OrdinalIgnoreCase)
+                    || (slug == "ai-session" && providerName.Equals("acp", StringComparison.OrdinalIgnoreCase))) continue;
                 var provider = ProviderDiscovery.Create(providerConfig.Type, providerConfig, slug, s => Log(s), extraServices);
                 if (provider != null)
                     providers[providerName] = provider;
@@ -256,7 +260,7 @@ public static class RedComputeHost
                     is IAcpProfiles acp && acp is IBackendProvider runtime)
             {
                 providers.Add("acp", runtime);
-                ProviderConfig.LocalAcp = acp;
+                ProviderConfig.AttachAcp(acp);
             }
             Registry.Register(slug, definition, capConfig, providers, capConfig.ActiveProvider);
             var names = providers.Count > 0 ? string.Join(", ", providers.Keys) : "none";

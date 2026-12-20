@@ -286,6 +286,11 @@ public abstract partial class AcpSessionProvider : IPluginProvider, IPluginEvent
         Dictionary<string, string> env;
         if (saved.Profile is { } local)
         {
+            if (this is not AcpProvider client || !await client.CanLaunchAsync(ct))
+            {
+                Refused("Enable the ACP agents extension to start a local agent.", "acp_extension_unavailable");
+                return null;
+            }
             cli = local.Launch.Command;
             args = local.Launch.Arguments;
             env = BuildEnvironment("local", null);
