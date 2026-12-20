@@ -232,7 +232,7 @@ public sealed class QualityModeServiceTests
         if (File.Exists(cachePath + ".tmp")) File.Delete(cachePath + ".tmp");
     }
 
-    private sealed class CatalogHandler(
+    internal sealed class CatalogHandler(
         int failuresRemaining = 0,
         string? pricingJson = null,
         string? modesJson = null,

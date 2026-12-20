@@ -5,7 +5,7 @@ using RedCompute.PluginSdk;
 
 namespace RedCompute.Plugin.Antigravity;
 
-internal sealed class AntigravitySessionStore
+internal sealed partial class AntigravitySessionStore
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly string _connectionString;
@@ -200,4 +200,4 @@ internal sealed class AntigravitySessionStore
 }
 
 internal sealed record SavedSession(UnifiedSessionInfo Info, string AuthMode, string? ScratchDirectory,
-    int? ProcessId = null, long? ProcessStarted = null, string? PendingUid = null, string? DeveloperInstructions = null, string? PersonalProfile = null);
+    int? ProcessId = null, long? ProcessStarted = null, string? PendingUid = null, string? DeveloperInstructions = null, string? PersonalProfile = null, AcpProfile? Profile = null);

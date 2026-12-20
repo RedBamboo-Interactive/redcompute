@@ -249,6 +249,15 @@ public static class RedComputeHost
                     Log($"[App] Warning: provider type '{providerConfig.Type}' not found for {slug}/{providerName}");
             }
 
+            // Register once at boot, before stream, queue and parking observers subscribe.
+            // Editing a local profile must never replace a running session provider.
+            if (slug == "ai-session" && !providers.ContainsKey("acp") &&
+                ProviderDiscovery.Create("Acp", new ProviderConfig { Type = "Acp" }, slug, s => Log(s), extraServices)
+                    is IAcpProfiles acp && acp is IBackendProvider runtime)
+            {
+                providers.Add("acp", runtime);
+                ProviderConfig.LocalAcp = acp;
+            }
             Registry.Register(slug, definition, capConfig, providers, capConfig.ActiveProvider);
             var names = providers.Count > 0 ? string.Join(", ", providers.Keys) : "none";
             Log($"[App] Registered capability: {slug} (providers: {names}, default: {capConfig.ActiveProvider ?? "none"})");

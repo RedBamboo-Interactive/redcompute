@@ -6,6 +6,7 @@ using RedBamboo.AppHost.Auth;
 using RedBamboo.AppHost.Auth.Vault;
 using RedCompute.Core.Configuration;
 using RedCompute.Core.Sessions;
+using RedCompute.PluginSdk;
 using RedCompute.Core.Storage;
 
 namespace RedCompute.App.Services;
@@ -346,7 +347,8 @@ public class ProviderConfigService
         foreach (var entity in snapshot.Values)
         {
             // An OpenCode profile configures just the process that selected it.
-            if (entity.Capabilities.Count == 0 || SharedOpenCodeSettings(entity) is not null) continue;
+            if (entity.Capabilities.Count == 0 || SharedOpenCodeSettings(entity) is not null
+                || string.Equals(entity.ProviderType ?? entity.Backend, "Acp", StringComparison.OrdinalIgnoreCase)) continue;
 
             foreach (var kernelSlug in entity.Capabilities)
             {
@@ -463,8 +465,24 @@ public class ProviderConfigService
         return FindMatchingProviderName(cap, entityType, entity);
     }
 
+    // Local ACP profiles never enter the entity cache or the credential refresh path.
+    internal IAcpProfiles? LocalAcp { get; set; }
+    internal IEnumerable<AcpProfile> AcpProfiles => LocalAcp?.Profiles.Where(p => p.Enabled) ?? [];
+    internal AcpProfile? FindAcp(string? slug) => slug is null ? null : AcpProfiles.FirstOrDefault(p => p.Slug == slug);
+
+    private static ProviderEntityConfig AsProvider(AcpProfile p) =>
+        new(p.Slug, p.Slug, p.Name, "acp", "ph-bold ph-waveform", null, null,
+            p.Modes.GetValueOrDefault("standard") ?? p.Modes.Values.FirstOrDefault(), "active", "Local ACP agent")
+        {
+            ProviderType = "Acp", Capabilities = ["ai-inference"], Color = "var(--color-accent-gold)",
+        };
+
+    internal List<ModelInfo>? ProfileModels(ProviderEntityConfig p) => FindAcp(p.Slug)?.Models
+        .Select(m => new ModelInfo { Id = m.Id, Name = m.Name }).ToList();
+
     public ProviderEntityConfig Resolve(string slug)
     {
+        if (FindAcp(slug) is { } local) return AsProvider(local);
         Dictionary<string, ProviderEntityConfig> snapshot;
         lock (_lock) { snapshot = _providers; }
 
@@ -589,7 +607,7 @@ public class ProviderConfigService
 
     public IReadOnlyList<ProviderEntityConfig> GetAll()
     {
-        lock (_lock) { return _providers.Values.Where(p => p.Status == "active").ToList(); }
+        lock (_lock) { return _providers.Values.Where(p => p.Status == "active").Concat(AcpProfiles.Select(AsProvider)).ToList(); }
     }
 
     // ---- entity → ProviderConfig mapping -------------------------------------------------------

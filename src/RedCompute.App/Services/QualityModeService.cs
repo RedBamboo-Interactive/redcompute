@@ -214,6 +214,9 @@ public class QualityModeService : IProviderQualityModeResolver
         lock (_lock) { snapshot = _modes; defaultTier = _defaultTierSlug; }
 
         var tier = string.IsNullOrWhiteSpace(qualityTier) ? defaultTier : qualityTier.Trim();
+        if (_providerConfig.FindAcp(preferredProvider) is { } profile)
+            return new ResolvedMode(profile.Slug, tier is null ? null : profile.Modes.GetValueOrDefault(tier),
+                null, "acp", QualityTier: tier);
         List<QualityMode>? candidates = null;
 
         if (string.IsNullOrWhiteSpace(tier)
@@ -273,6 +276,13 @@ public class QualityModeService : IProviderQualityModeResolver
         }
 
         var requested = qualityTier.Trim();
+        if (_providerConfig.FindAcp(preferredProvider) is { } profile)
+        {
+            if (!tiers.ContainsKey(requested)) failure = QualityResolutionFailure.UnknownTier;
+            else if (!profile.Modes.TryGetValue(requested, out var model)) failure = QualityResolutionFailure.ModelUnavailable;
+            else resolved = new ResolvedMode(profile.Slug, model, null, "acp", QualityTier: requested);
+            return resolved is not null;
+        }
         if (!tiers.ContainsKey(requested)
             || !modes.TryGetValue(requested, out var candidates)
             || candidates.Count == 0)
@@ -365,7 +375,13 @@ public class QualityModeService : IProviderQualityModeResolver
     /// <summary>All known modes across every tier.</summary>
     public IReadOnlyList<QualityMode> GetAll()
     {
-        lock (_lock) { return _modes.Values.SelectMany(v => v).ToList(); }
+        lock (_lock)
+        {
+            return _modes.Values.SelectMany(v => v).Concat(_providerConfig.AcpProfiles.SelectMany(p =>
+                p.Modes.Where(m => _tiers.ContainsKey(m.Key)).Select(m =>
+                    new QualityMode($"{m.Key}-{p.Slug}", $"{m.Key}-{p.Slug}", m.Key, p.Slug, m.Value,
+                        null, null, null, null, false, null)))).ToList();
+        }
     }
 
     /// <summary>The set of quality tiers currently known, ordered by SortOrder.</summary>

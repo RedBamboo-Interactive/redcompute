@@ -113,14 +113,14 @@ internal sealed class AcpConnection : IDisposable
                 else if (packet.TryGetProperty("result", out var result))
                     response.TrySetResult(result.Clone());
                 else
-                    response.TrySetException(new IOException("Antigravity sent an invalid ACP response."));
+                    response.TrySetException(new IOException("The agent sent an invalid ACP response."));
             }
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or OperationCanceledException or JsonException) { }
         finally
         {
             foreach (var response in _pending.Values)
-                response.TrySetException(new IOException("Antigravity ACP disconnected."));
+                response.TrySetException(new IOException("ACP disconnected."));
             if (!_closed.IsCancellationRequested) Disconnected?.Invoke();
         }
     }
@@ -142,7 +142,7 @@ internal sealed class AcpConnection : IDisposable
     }
 }
 
-internal sealed class AcpException(int code) : IOException($"Antigravity ACP rejected the request (code {code}).")
+internal sealed class AcpException(int code) : IOException($"ACP rejected the request (code {code}).")
 {
     internal int Code { get; } = code;
 }

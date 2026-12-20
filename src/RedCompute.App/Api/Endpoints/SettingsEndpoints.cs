@@ -28,6 +28,7 @@ public static class SettingsEndpoints
     {
         _registry = registry;
         _providerConfig = providerConfig;
+        MapAcpProfiles(endpoints, providerConfig);
 
         endpoints.MapGet("/settings", "Current settings including capability/provider config", (HttpContext ctx) =>
         {
@@ -267,6 +268,38 @@ public static class SettingsEndpoints
     {
         public int? ApiPort { get; set; }
         public string? LogLevel { get; set; }
+    }
+
+    internal static bool CanEditAcp(HttpContext ctx) =>
+        ComputeResourceAccess.IsPersonPresent(ctx) && CanSetDefaultNode(ctx.User);
+
+    private static void MapAcpProfiles(EndpointRegistry endpoints, ProviderConfigService config)
+    {
+        const string route = "/ai-session/acp-profiles";
+        endpoints.MapGet(route, "List this administrator's local ACP launch profiles.", (HttpContext ctx) =>
+        {
+            if (!CanEditAcp(ctx)) return Results.StatusCode(403);
+            var owner = NodeAccess.Subject(ctx.User);
+            return Results.Json(config.LocalAcp?.Profiles.Where(p => p.Owner == owner) ?? []);
+        });
+        endpoints.MapPost(route + "/{action}", "Test, save or restore a local ACP profile. Requires a signed-in administrator.",
+            async (HttpContext ctx, string action) =>
+        {
+            if (!CanEditAcp(ctx)) return Results.StatusCode(403);
+            if (config.LocalAcp is not { } acp) return Results.StatusCode(503);
+            if (action is not ("test" or "save" or "restore")) return Results.NotFound();
+            if (ctx.Request.ContentLength > 65536 || !ctx.Request.HasJsonContentType()) return Results.BadRequest();
+            try
+            {
+                var draft = await ctx.Request.ReadFromJsonAsync<AcpProfile>(ctx.RequestAborted);
+                if (draft is null) return Results.BadRequest();
+                if (action == "test") return Results.Json(await acp.ProbeAsync(draft.Launch, ctx.RequestAborted));
+                return Results.Json(await acp.SaveAsync(draft, NodeAccess.Subject(ctx.User)!, action == "restore", ctx.RequestAborted));
+            }
+            catch (JsonException) { return Results.BadRequest(); }
+            catch (ArgumentException ex) { return Results.BadRequest(new { message = ex.Message }); }
+            catch (InvalidOperationException) { return Results.Conflict(new { message = "Reopen Providers and try again." }); }
+        });
     }
 
     private static bool CanSetDefaultNode(ClaimsPrincipal caller)

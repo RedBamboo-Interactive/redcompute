@@ -599,7 +599,10 @@ public static partial class UnifiedSessionEndpoints
                 return nodeError.ToResult();
             var zero = nodes?.LocalNodeId ?? INodeRegistry.LocalAlias;
             // Conversation-only sessions allocate their isolated workspace on the controller.
-            var nodeId = explicitNode ?? (conversationOnly ? zero : NodeAccess.SessionDefault(ctx.User, nodes,
+            var localProfile = _providerConfig?.FindAcp(q.ProviderName);
+            if (localProfile != null && explicitNode != null && PlacementParser.IsRemote(explicitNode, nodes))
+                return Error(422, "local_provider", "Local ACP profiles run on this computer.");
+            var nodeId = explicitNode ?? (conversationOnly || localProfile != null ? zero : NodeAccess.SessionDefault(ctx.User, nodes,
                 config.Capabilities.GetValueOrDefault(SessionCapability)?.DefaultNodeId));
             var why = explicitNode is null ? PlacementResolution.Default : PlacementResolution.Explicit;
             if (PlacementParser.IsRemote(nodeId, nodes))
@@ -2756,7 +2759,7 @@ public static partial class UnifiedSessionEndpoints
             .WithParam("provider", "string", description: "Filter by provider", enumValues: providerEnum, location: ParamLocation.Query);
 
         endpoints.MapGet("/ai-session/quality-modes",
-            "List entity-defined quality tiers and the provider+model+effort each resolves to. Lets any suite app build a tier picker without duplicating entity data.", () =>
+            "List entity-defined quality tiers and the provider+model+effort each resolves to. Lets any suite app build a tier picker without duplicating entity data.", (HttpContext ctx) =>
         {
             if (_quality == null)
                 return Error(503, "not_configured", "Quality mode service is not available");
@@ -2769,7 +2772,9 @@ public static partial class UnifiedSessionEndpoints
                     t.Slug, t.Label, t.Color, t.Icon, t.SortOrder,
                     isDefault = string.Equals(t.Slug, defaultTier, StringComparison.OrdinalIgnoreCase),
                 }),
-                modes = _quality.GetAll().Select(m => new
+                modes = _quality.GetAll()
+                    .Where(m => _providerConfig?.FindAcp(m.Provider) is not { } local || local.Owner == ResolveUserId(ctx))
+                    .Select(m => new
                 {
                     m.Id, m.Slug, qualityTier = m.QualityTier, m.Provider, m.Model,
                     m.Effort, m.ThinkingBudget, m.Timeout, m.MaxTurns, m.IsDefault, m.Description,
@@ -2778,7 +2783,7 @@ public static partial class UnifiedSessionEndpoints
         });
 
         endpoints.MapPost("/ai-session/quality-modes/refresh",
-            "Re-fetch quality mode definitions from RedLeaf and return the refreshed entity snapshot.", async () =>
+            "Re-fetch quality mode definitions from RedLeaf and return the refreshed entity snapshot.", async (HttpContext ctx) =>
         {
             if (_quality == null)
                 return Error(503, "not_configured", "Quality mode service is not available");
@@ -2796,7 +2801,9 @@ public static partial class UnifiedSessionEndpoints
                     t.Slug, t.Label, t.Color, t.Icon, t.SortOrder,
                     isDefault = string.Equals(t.Slug, defaultTier, StringComparison.OrdinalIgnoreCase),
                 }),
-                modes = _quality.GetAll().Select(m => new
+                modes = _quality.GetAll()
+                    .Where(m => _providerConfig?.FindAcp(m.Provider) is not { } local || local.Owner == ResolveUserId(ctx))
+                    .Select(m => new
                 {
                     m.Id, m.Slug, qualityTier = m.QualityTier, m.Provider, m.Model,
                     m.Effort, m.ThinkingBudget, m.Timeout, m.MaxTurns, m.IsDefault, m.Description,
@@ -2814,7 +2821,8 @@ public static partial class UnifiedSessionEndpoints
             await _providerConfig.RefreshDefaultProviderAsync(TimeSpan.FromSeconds(2), ctx.RequestAborted);
             var defaultSlug = _providerConfig.DefaultProviderSlug;
             var entry = registry.Get("ai-session");
-            var providers = FilterInferenceProviders(_providerConfig.GetAll(), _quality.GetAll()).Select(p =>
+            var providers = FilterInferenceProviders(_providerConfig.GetAll(), _quality.GetAll())
+                .Where(p => _providerConfig.FindAcp(p.Slug) is not { } profile || profile.Owner == ResolveUserId(ctx)).Select(p =>
             {
                 var runtime = entry == null
                     ? null
@@ -2823,7 +2831,7 @@ public static partial class UnifiedSessionEndpoints
                 string? runtimeError = runtime == null ? "provider_plugin_not_loaded" : null;
                 if (runtime != null)
                 {
-                    try { models = ProviderConfigService.GetSharedOpenCodeModels(p) ?? runtime.GetAvailableModels(); }
+                    try { models = _providerConfig.ProfileModels(p) ?? ProviderConfigService.GetSharedOpenCodeModels(p) ?? runtime.GetAvailableModels(); }
                     catch (Exception ex)
                     {
                         runtimeError = "model_discovery_failed";
@@ -2847,6 +2855,10 @@ public static partial class UnifiedSessionEndpoints
                     isDefault = string.Equals(p.Slug, defaultSlug, StringComparison.OrdinalIgnoreCase),
                     runtimeAvailable = runtime != null,
                     runtimeProviderId = runtime?.ProviderId,
+                    profile = _providerConfig.FindAcp(p.Slug) is { } local ? new
+                    {
+                        local.Version, local.Modes, error = local.ConnectionError, permissions = "Ask", localOnly = true, nodeId = nodes?.LocalNodeId,
+                    } : null,
                     runtimeCapabilities = runtime?.Capabilities.ToString(),
                     toolFreeGenerate = runtime?.Capabilities.HasFlag(SessionCapabilities.ToolFreeGenerate) == true,
                     vision = runtime?.Capabilities.HasFlag(SessionCapabilities.GenerateVision) == true,

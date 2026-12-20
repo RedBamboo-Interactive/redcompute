@@ -6,7 +6,7 @@ using RedCompute.PluginSdk;
 
 namespace RedCompute.Plugin.Antigravity;
 
-public sealed partial class AntigravityProvider
+public abstract partial class AcpSessionProvider
 {
     private bool HasKey() => !string.IsNullOrWhiteSpace(ProviderKeyBindings.Release(_config, GeminiEndpoint));
 

@@ -6,7 +6,7 @@ using RedCompute.PluginSdk;
 namespace RedCompute.Plugin.Antigravity;
 
 /// <summary>Projects ACP's ordered chunks and native tool IDs into one durable turn.</summary>
-internal sealed class AntigravityTurn(string sessionId, string uid, bool unattended)
+internal sealed class AntigravityTurn(string sessionId, string uid, bool unattended, string provider = AntigravityProvider.Id)
 {
     private readonly List<Part> _parts = [];
     private readonly Dictionary<string, Part> _tools = new(StringComparer.Ordinal);
@@ -81,7 +81,7 @@ internal sealed class AntigravityTurn(string sessionId, string uid, bool unatten
 
     internal List<AiMessageSnapshot> Complete() => _parts.Select(part => new AiMessageSnapshot
     {
-        Provider = AntigravityProvider.Id,
+        Provider = provider,
         SessionId = sessionId,
         Role = "assistant",
         EventType = part.Type,

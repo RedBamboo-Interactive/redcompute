@@ -5,22 +5,27 @@ using RedCompute.PluginSdk;
 
 namespace RedCompute.Plugin.Antigravity;
 
-public sealed partial class AntigravityProvider
+public abstract partial class AcpSessionProvider
 {
     public bool RequiresIdleForInferenceChanges => true;
     public bool RequiresResidentForInferenceChanges => true;
 
-    public List<ModelInfo> GetAvailableModels() => _catalogs.Values.SelectMany(catalog => catalog).DistinctBy(model => model.Id)
+    // A local agent's inferred catalogue belongs to its profile. The configured
+    // provider endpoint publishes it to the owner, never as a global runtime list.
+    public List<ModelInfo> GetAvailableModels() => this is IAcpProfiles ? [] : _catalogs.Values.SelectMany(catalog => catalog).DistinctBy(model => model.Id)
         .Select(model => new ModelInfo { Id = model.Id, Name = model.Name }).ToList();
+
+    private static string CatalogKey(SavedSession session) => session.Profile is { } p
+        ? $"{p.Slug}/{p.Version}" : session.AuthMode;
 
     public Task<SessionInferenceOptions> GetInferenceOptionsAsync(string sessionId, CancellationToken ct)
     {
         _sessions.TryGetValue(sessionId, out var session);
         var saved = session?.Saved ?? _store.Get(sessionId);
         return Task.FromResult(new SessionInferenceOptions(saved?.Info.Model, saved?.Info.Effort,
-            session?.Options.Models ?? (saved is null ? [] : _catalogs.GetValueOrDefault(saved.AuthMode) ?? []))
+            session?.Options.Models ?? (saved is null ? [] : _catalogs.GetValueOrDefault(CatalogKey(saved)) ?? []))
         {
-            CredentialLabel = CredentialLabel(saved?.AuthMode),
+            CredentialLabel = saved?.Profile is { } profile ? $"{profile.Name} · v{profile.Version}" : CredentialLabel(saved?.AuthMode),
         });
     }
 
@@ -40,6 +45,7 @@ public sealed partial class AntigravityProvider
             {
                 if (await SelectModelAsync(session, model ?? oldModel, effort, timeout.Token))
                 {
+                    if (session.Saved.Profile != null) await SetNativeModeAsync(session, timeout.Token);
                     _store.Save(session.Saved);
                     Updated(info);
                     return true;
@@ -62,18 +68,20 @@ public sealed partial class AntigravityProvider
     private async Task SetNativeModeAsync(Session session, CancellationToken ct)
     {
         var options = session.Options;
+        var ask = session.Saved.Profile != null && (options.Mode?.Has("ask") == true || options.LegacyModes.Contains("ask"))
+            ? "ask" : "default";
         if (options.Mode is { } mode)
         {
-            if (mode.Current != "default") await SetOptionAsync(session, mode, "default", ct);
-            if (session.Options.Mode?.Current != "default")
-                throw new IOException("Antigravity did not confirm its default access mode.");
+            if (mode.Current != ask) await SetOptionAsync(session, mode, ask, ct);
+            if (session.Options.Mode?.Current != ask)
+                throw new IOException("ACP did not confirm Ask mode.");
             return;
         }
-        if (options.LegacyMode is null) throw new IOException("Antigravity omitted its ACP access mode.");
-        if (options.LegacyMode != "default")
+        if (options.LegacyMode is null) throw new IOException("ACP access mode is unavailable.");
+        if (options.LegacyMode != ask)
             await session.Connection.RequestAsync("session/set_mode", new
             {
-                sessionId = session.Saved.Info.ProviderSessionId, modeId = "default",
+                sessionId = session.Saved.Info.ProviderSessionId, modeId = ask,
             }, ct);
     }
 
@@ -105,7 +113,7 @@ public sealed partial class AntigravityProvider
         var info = session.Saved.Info;
         info.Model = effective.Model?.Current ?? effective.LegacyModel;
         info.Effort = effective.Thought?.Current;
-        _catalogs[session.Saved.AuthMode] = effective.Models.ToArray();
+        _catalogs[CatalogKey(session.Saved)] = effective.Models.ToArray();
         return info.Model is not null;
     }
 
@@ -119,16 +127,17 @@ public sealed partial class AntigravityProvider
         session.Options = AcpOptions.From(response, session.Options);
     }
 
-    private sealed record AcpOption(string Id, string? Current, IReadOnlyList<(string Id, string Name)> Values)
+    internal sealed record AcpOption(string Id, string? Current, IReadOnlyList<(string Id, string Name)> Values)
     {
         internal bool Has(string id) => Values.Any(value => value.Id == id);
     }
 
-    private sealed record AcpOptions
+    internal sealed record AcpOptions
     {
         internal AcpOption? Model { get; init; }
         internal AcpOption? Thought { get; init; }
         internal AcpOption? Mode { get; init; }
+        internal string[] LegacyModes { get; init; } = [];
         internal string? LegacyMode { get; init; }
         internal string? LegacyModel { get; init; }
         internal IReadOnlyList<(string Id, string Name)> LegacyModels { get; init; } = [];
@@ -170,7 +179,7 @@ public sealed partial class AntigravityProvider
                 };
             }
             if (payload.Field("modes") is { ValueKind: JsonValueKind.Object } modes)
-                result = result with { LegacyMode = modes.Text("currentModeId") };
+                result = result with { LegacyMode = modes.Text("currentModeId"), LegacyModes = modes.Items("availableModes").Select(m => m.Text("id") ?? "").ToArray() };
             if (payload.Field("models") is { ValueKind: JsonValueKind.Object } models)
                 result = result with
                 {

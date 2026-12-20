@@ -34,7 +34,8 @@ public static partial class UnifiedSessionEndpoints
 
             var entry = registry.Get("ai-session");
             var providers = FilterInferenceProviders(providerCatalog.GetAll(), qualityModes.GetAll())
-                .Select(provider => DigestProviderFor(provider, entry, log))
+                .Where(provider => providerCatalog.FindAcp(provider.Slug) is not { } local || local.Owner == ResolveUserId(ctx))
+                .Select(provider => DigestProviderFor(provider, entry, log, providerCatalog))
                 .ToArray();
 
             // Account usage is answered only to a resolved user, as /ai-session/providers/{provider}/usage is.
@@ -60,13 +61,13 @@ public static partial class UnifiedSessionEndpoints
         });
     }
 
-    internal static DigestProvider DigestProviderFor(ProviderEntityConfig provider, CapabilityEntry? entry, Action<string, Guid?> log)
+    internal static DigestProvider DigestProviderFor(ProviderEntityConfig provider, CapabilityEntry? entry, Action<string, Guid?> log, ProviderConfigService? catalog = null)
     {
         var names = new Dictionary<string, string>(StringComparer.Ordinal);
         try
         {
             var runtime = entry == null ? null : FindRegisteredSessionProvider(entry, provider.Slug, provider.Backend);
-            var models = ProviderConfigService.GetSharedOpenCodeModels(provider) ?? runtime?.GetAvailableModels() ?? [];
+            var models = catalog?.ProfileModels(provider) ?? ProviderConfigService.GetSharedOpenCodeModels(provider) ?? runtime?.GetAvailableModels() ?? [];
             foreach (var model in models)
                 if (!string.IsNullOrWhiteSpace(model.Id) && !string.IsNullOrWhiteSpace(model.Name))
                     names.TryAdd(model.Id, model.Name);

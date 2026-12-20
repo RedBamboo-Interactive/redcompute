@@ -5,7 +5,7 @@ using RedCompute.PluginSdk;
 
 namespace RedCompute.Plugin.Antigravity;
 
-public sealed partial class AntigravityProvider
+public abstract partial class AcpSessionProvider
 {
     public async Task<bool> SendInputAsync(string sessionId, IReadOnlyList<SessionInputPart> input,
         string? attachmentsJson = null, string? messageUid = null)
@@ -23,12 +23,15 @@ public sealed partial class AntigravityProvider
         string? attachmentsJson, string? messageUid, string? displayContent)
     {
         if (!_sessions.TryGetValue(id, out var session))
-            return SessionInputDeliveryResult.Unavailable("session_not_resident", "Reopen the Antigravity session before sending.", retryable: true);
+            return SessionInputDeliveryResult.Unavailable("session_not_resident", "Reopen the ACP agent session before sending.", retryable: true);
+        if (session.Saved.Profile is { } profile
+            && (SessionPersonInput.Current is not { } identity || !AllowsLocal(profile, identity)))
+            return SessionInputDeliveryResult.Rejected("acp_owner_required", "Only the profile owner can send input.");
         if (session.Saved.AuthMode == Personal
             && (SessionPersonInput.Current is not { } caller || !AllowsPersonalInput(session.Saved, caller)))
             return SessionInputDeliveryResult.Rejected("person_required", DirectRequired);
         if (input.Count == 0 || input.Any(part => part.Type != "text"))
-            return SessionInputDeliveryResult.Rejected("unsupported_input", "Antigravity currently accepts text input.");
+            return SessionInputDeliveryResult.Rejected("unsupported_input", "ACP agent currently accepts text input.");
         var uid = messageUid ?? Guid.NewGuid().ToString("N");
         await session.Gate.WaitAsync();
         try
@@ -37,15 +40,15 @@ public sealed partial class AntigravityProvider
             var info = session.Saved.Info;
             if (info.Status == SessionStatus.Active) return SessionInputDeliveryResult.Busy();
             if (info.Status != SessionStatus.Idle)
-                return SessionInputDeliveryResult.Unavailable("session_not_resident", "The Antigravity process has stopped.", retryable: true);
-            var turn = new AntigravityTurn(id, uid, info.Unattended || SessionTurnQuestions.Disabled);
+                return SessionInputDeliveryResult.Unavailable("session_not_resident", "The ACP agent process has stopped.", retryable: true);
+            var turn = new AntigravityTurn(id, uid, info.Unattended || SessionTurnQuestions.Disabled, ProviderId);
             info.Status = SessionStatus.Active;
             info.MessageCount++;
             info.ActiveTurnQuestionsDisabled = turn.Unattended;
             session.Saved = session.Saved with { PendingUid = uid };
             _store.Save(session.Saved, [new AiMessageSnapshot
             {
-                Provider = Id, SessionId = id, Role = "user", EventType = "text",
+                Provider = ProviderId, SessionId = id, Role = "user", EventType = "text",
                 Content = displayContent ?? string.Join("\n", input.Select(part => part.Text)),
                 MessageUid = uid, MessageId = uid, ProviderPartId = $"user:{uid}", AttachmentsJson = attachmentsJson,
                 Timestamp = DateTimeOffset.UtcNow,
@@ -112,7 +115,7 @@ public sealed partial class AntigravityProvider
             List<AiMessageSnapshot> parts;
             lock (session.StreamGate)
             {
-                if (outcome is null or "failed") turn.Fail("Antigravity did not complete the turn.");
+                if (outcome is null or "failed") turn.Fail("ACP agent did not complete the turn.");
                 parts = turn.Complete();
                 session.Turn = null;
             }
@@ -125,20 +128,20 @@ public sealed partial class AntigravityProvider
                 _ => SessionTurnOutcomes.Completed,
             };
             info.LastTurnEndedAt = DateTimeOffset.UtcNow;
-            info.LastTurnError = info.LastTurnOutcome == SessionTurnOutcomes.Failed ? "Antigravity did not complete the turn." : null;
+            info.LastTurnError = info.LastTurnOutcome == SessionTurnOutcomes.Failed ? "ACP agent did not complete the turn." : null;
             info.MessageCount += parts.Count;
             AddUsage(info, usage);
             session.Saved = session.Saved with { PendingUid = null };
             _store.Save(session.Saved, parts);
             if (outcome is null or "failed")
-                Emit(info.Id, new UnifiedStreamEvent { Type = "error", Content = "Antigravity did not complete the turn.", MessageId = $"{turn.Uid}:error", MessageUid = turn.Uid });
+                Emit(info.Id, new UnifiedStreamEvent { Type = "error", Content = "ACP agent did not complete the turn.", MessageId = $"{turn.Uid}:error", MessageUid = turn.Uid });
             else
                 Emit(info.Id, new UnifiedStreamEvent { Type = "status", Content = outcome == "cancelled" ? "interrupted" : "idle", MessageUid = turn.Uid });
             Updated(info);
         }
         catch (Exception ex)
         {
-            _log($"[Antigravity] Could not checkpoint a completed ACP turn ({ex.GetType().Name}).", null);
+            _log($"[ACP] Could not checkpoint a completed ACP turn ({ex.GetType().Name}).", null);
             CloseWithGate(session, SessionStopReasons.OrphanedOnRestart);
         }
         finally { session.Gate.Release(); }
@@ -256,8 +259,8 @@ public sealed partial class AntigravityProvider
     private static List<AiMessageSnapshot> LostTurn(SavedSession saved)
     {
         if (saved.PendingUid is not { } uid) return [];
-        var turn = new AntigravityTurn(saved.Info.Id, uid, saved.Info.Unattended);
-        turn.Fail("The Antigravity process closed during this turn. Its input was retained.");
+        var turn = new AntigravityTurn(saved.Info.Id, uid, saved.Info.Unattended, saved.Info.Provider);
+        turn.Fail("The ACP agent process closed during this turn. Its input was retained.");
         return turn.Complete();
     }
 

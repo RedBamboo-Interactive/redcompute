@@ -4,7 +4,7 @@ using RedCompute.Core.Sessions;
 
 namespace RedCompute.Plugin.Antigravity;
 
-public sealed partial class AntigravityProvider
+public abstract partial class AcpSessionProvider
 {
     private static readonly JsonElement EmptyArray = JsonSerializer.SerializeToElement(Array.Empty<string>());
     private static readonly JsonElement EmptyObject = JsonSerializer.SerializeToElement(new { });
@@ -125,7 +125,7 @@ public sealed partial class AntigravityProvider
             ? new { outcome = new { outcome = "cancelled" } }
             : (object)new { outcome = new { outcome = "selected", optionId = option } });
 
-    private sealed record Permission(JsonElement RpcId, PendingSessionQuestion Question, string Allow, string? Deny)
+    internal sealed record Permission(JsonElement RpcId, PendingSessionQuestion Question, string Allow, string? Deny)
     {
         internal Timer? Expiry { get; set; }
     }

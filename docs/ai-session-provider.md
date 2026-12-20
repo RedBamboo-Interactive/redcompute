@@ -141,3 +141,16 @@ At minimum prove:
 - a consuming app can select the Provider entity and model without provider-specific code.
 
 Do not declare completion from a successful model response alone. The lifecycle, persistence, security, and discovery proofs are the provider.
+## Local ACP agents
+
+One node-local `Acp` runtime shares the existing ACP process, transcript, permission and recovery code with Antigravity. The runtime is discovered in the same plugin DLL at startup. A profile is local launch authority, so it lives in the ACP plugin's SQLite store. Generic Provider entity writes cannot authorize an executable. ProviderConfigService and QualityModeService project enabled profiles into their existing catalogues. Each profile has an immutable `acp-…` slug. Apps send that slug and a quality tier through the usual session API. Empty mappings are unavailable and cannot fall through to another model.
+
+As a signed-in administrator, open Settings > Providers > Add ACP agent. Choose Mistral Vibe or supply the agent executable and one literal argument per line. Install and sign in to the agent separately. On Windows use a native executable or a full path to one. No shell is invoked. For Vibe, use `vibe-acp`. Use a distinct signed-in `VIBE_HOME` for each Mistral account. A display name by itself does not select an account.
+
+Testing and saving an enabled profile each start the executable, negotiate ACP v1 and open a temporary session without sending a prompt. Only run a trusted program. It runs with the local OS account's privileges. Ask handles ACP permission requests, it cannot sandbox an executable or force the agent to request permission. Never supply secrets in arguments. The environment starts empty, with only selected system variables and allowlisted profile directory overrides. No Leaf bearer or API keys are injected. Use the agent's native sign-in. Check billing with the provider.
+
+Choose models from the returned catalogue and save. Deep can use GLM 5.3 if the account advertises it. The model alias travels over ACP and the agent's approval mode stays separate. The profile records the resolved executable path, arguments, directory overrides and model IDs. Restore previous version swaps the last saved configuration back with a new revision. Disabling removes a profile from new picks. Existing sessions retain their original launch settings and job identity. The installed executable and its native login can change outside Leaf.
+
+The management routes are GET `/ai-session/acp-profiles` and POST `/ai-session/acp-profiles/{test,save,restore}`. Only an administrator present in a signed-in browser can use them. Test returns model IDs and names, or a bounded diagnostic. Save and restore check the owner and revision. Test creates no job. New sessions use the same verified beneficiary on start, input and resume.
+
+Supported agents must implement persistent text sessions over stdio, advertise native resume or load, expose selectable models and support Ask or default approval mode. Session load replay is ignored until the open response because Leaf already owns the transcript. The adapter rejects unsupported native developer instructions, unattended and confidential starts. It advertises no image input, stateless inference, remote execution or tool-free generation.

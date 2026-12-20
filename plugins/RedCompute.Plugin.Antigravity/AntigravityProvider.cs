@@ -14,7 +14,7 @@ using RedCompute.PluginSdk.Hosting.Local;
 
 namespace RedCompute.Plugin.Antigravity;
 
-public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventSource, ISessionProvider,
+public abstract partial class AcpSessionProvider : IPluginProvider, IPluginEventSource, ISessionProvider,
     ISessionInferenceSettings, ISessionPersonInputPolicy, IIdleSessionParkingProvider
 {
     internal const string Id = "antigravity";
@@ -32,23 +32,18 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
 
     private readonly ProviderConfig _config;
     private readonly IJobTracker _jobs;
-    private readonly IExecutionHost _host;
+    private protected readonly IExecutionHost _host;
     private readonly string? _nodeId;
-    private readonly string _storage;
+    private protected readonly string _storage;
     private readonly string _profile;
     private readonly bool _isLegacyPersonal;
-    private readonly AntigravitySessionStore _store;
+    private protected readonly AntigravitySessionStore _store;
     private readonly ConcurrentDictionary<string, Session> _sessions = new();
-    private readonly SemaphoreSlim _lifecycle = new(1, 1);
+    private protected readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly Action<string, Guid?> _log;
     private readonly ConcurrentDictionary<string, SessionInferenceModel[]> _catalogs = new();
 
-    public AntigravityProvider(ProviderConfig config, string capabilitySlug, IJobTracker jobTracker,
-        Action<string, Guid?> log, INodeRegistry? nodes = null)
-        : this(config, capabilitySlug, jobTracker, log, LocalExecutionHost.Shared,
-            ComputeStorage.Current.PluginDirectory(Id), nodes?.StampNodeId) { }
-
-    internal AntigravityProvider(ProviderConfig config, string capabilitySlug, IJobTracker jobs,
+    private protected AcpSessionProvider(ProviderConfig config, string capabilitySlug, IJobTracker jobs,
         Action<string, Guid?> log, IExecutionHost host, string storage, string? nodeId = null)
     {
         _config = config;
@@ -58,7 +53,7 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
         _log = log;
         CapabilitySlug = capabilitySlug;
         _storage = storage;
-        _profile = ProfileFor(config.EntitySlug ?? Id);
+        _profile = ProfileFor(config.EntitySlug ?? ProviderId);
         _isLegacyPersonal = config.EntitySlug == LegacyPersonalEntity;
         _host.Files.CreateDirectory(_host.Path(storage));
         var legacyPath = Path.Combine(storage, $"{ProfileFor(LegacyPersonalEntity)}.db");
@@ -69,7 +64,7 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
         foreach (var saved in _store.List().Where(saved => IsRunning(saved.Info.Status)))
         {
             if (saved.ProcessId is { } pid && saved.ProcessStarted is > 0)
-                _host.Processes.KillIdentity(pid, saved.ProcessStarted.Value, Id);
+                _host.Processes.KillIdentity(pid, saved.ProcessStarted.Value, ProviderId);
             var reason = PlannedRestartCheckpoint.ContainsSession(ProviderId, saved.Info.Id)
                 ? "maintenance_restart" : "orphaned_on_restart";
             var closed = Stopped(saved, reason);
@@ -80,12 +75,11 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
         }
     }
 
-    public static string ProviderTypeName => "Antigravity";
-    public string ProviderType => ProviderTypeName;
-    public string Name => ProviderTypeName;
+    public abstract string ProviderType { get; }
+    public string Name => ProviderType;
     public string CapabilitySlug { get; }
-    public string DisplayName => ProviderTypeName;
-    public string ProviderId => "antigravity";
+    public string DisplayName => ProviderType;
+    public abstract string ProviderId { get; }
     public string ProviderDisplayName => _config.DisplayName ?? DisplayName;
     public TimeSpan HealthCheckInterval => TimeSpan.FromSeconds(30);
     public bool IsProxy => false;
@@ -104,8 +98,8 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
     public Task<bool> StartAsync(CancellationToken ct = default) => Task.FromResult(true);
     public Task StopAsync(CancellationToken ct = default) => StopAllAsync();
     public Task<BackendStatus> GetStatusAsync(CancellationToken ct = default)
-        => Task.FromResult(ResolveCli() is null ? BackendStatus.Unsupported : BackendStatus.Running);
-    public string? StatusDetail => ResolveCli() is null ? "Could not find the official Antigravity CLI (agy)." : null;
+        => Task.FromResult(this is not AcpProvider && ResolveCli() is null ? BackendStatus.Unsupported : BackendStatus.Running);
+    public string? StatusDetail => this is not AcpProvider && ResolveCli() is null ? "Could not find the official Antigravity CLI (agy)." : null;
     public string? GetProxyTargetUrl() => null;
     public Task<JobResult?> ExecuteAsync(JobRequest request, CancellationToken ct = default) => Task.FromResult<JobResult?>(null);
     public async ValueTask DisposeAsync() => await StopAllAsync();
@@ -145,6 +139,7 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
     public bool AllowsInput(string sessionId, JobProvenance provenance)
     {
         var saved = _store.Get(sessionId);
+        if (saved?.Profile is { } local) return AllowsLocal(local, provenance);
         return saved is not null && (saved.AuthMode != Personal || AllowsPersonalInput(saved, provenance));
     }
 
@@ -163,13 +158,13 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
         var access = SessionAccessScope.Current ?? new SessionAccessState(SessionAccessLevels.Ask);
 
         if (access.AccessLevel != SessionAccessLevels.Ask && access.AccessLevel is not null)
-            return Refused("Antigravity requires Leaf's Ask access level.", "unsupported_access_level");
+            return Refused("This provider requires Leaf's Ask access level.", "unsupported_access_level");
         if (!_host.Files.DirectoryExists(_host.Path(projectPath)))
-            return Refused("The Antigravity working directory is unavailable.", SessionStopReasons.ProjectPathMissing);
+            return Refused("The session working directory is unavailable.", SessionStopReasons.ProjectPathMissing);
 
         var info = new UnifiedSessionInfo
         {
-            Id = Guid.NewGuid().ToString("N")[..12], Provider = Id, ProviderEntity = providerEntity ?? _config.EntitySlug,
+            Id = Guid.NewGuid().ToString("N")[..12], Provider = ProviderId, ProviderEntity = providerEntity ?? _config.EntitySlug,
             ProjectPath = projectPath, ProjectName = Path.GetFileName(Path.TrimEndingDirectorySeparator(projectPath)),
             RepositoryId = repositoryId, StartedAt = DateTimeOffset.UtcNow, Status = SessionStatus.Idle,
             UserId = userId, UserName = userName, UserAvatarUrl = userAvatarUrl, Confidential = confidential,
@@ -183,26 +178,44 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
         await _lifecycle.WaitAsync();
         try
         {
-            var googleOwner = GoogleOwner;
-            var eligibleForGoogle = (googleOwner is null || googleOwner == userId)
-                && CanUseGoogle(provenance, userId, access.Unattended, confidential, developerInstructions);
-            if (_isLegacyPersonal && (!eligibleForGoogle || userId != LegacyOwner))
-                return Refused(DirectRequired, "person_required");
+            SavedSession saved;
+            if (this is AcpProvider local)
+            {
+                if (!string.IsNullOrWhiteSpace(developerInstructions))
+                    throw new NotSupportedException("This ACP agent does not support native developer instructions.");
+                var profile = local.Profiles.FirstOrDefault(p => p.Slug == providerEntity && p.Enabled);
+                if (profile is null || !AllowsLocal(profile, provenance) || profile.Owner != userId || confidential || access.Unattended)
+                    return Refused("Open an enabled local ACP profile as its owner in an interactive session.", "acp_owner_required");
+                if (profile.ConnectionError != null)
+                    return Refused(profile.ConnectionError, "acp_connection_required");
+                if (qualityTier != null && (!profile.Modes.TryGetValue(qualityTier, out var assigned) || assigned != info.Model)
+                    || info.Model != null && !profile.Models.Any(m => m.Id == info.Model))
+                    return Refused("Choose an assigned model in Providers.", "acp_model_unavailable");
+                saved = new SavedSession(info, "local", scratchDirectory, Profile: profile);
+            }
+            else
+            {
+                var googleOwner = GoogleOwner;
+                var eligibleForGoogle = (googleOwner is null || googleOwner == userId)
+                    && CanUseGoogle(provenance, userId, access.Unattended, confidential, developerInstructions);
+                if (_isLegacyPersonal && (!eligibleForGoogle || userId != LegacyOwner))
+                    return Refused(DirectRequired, "person_required");
 
-            var googleProfile = eligibleForGoogle ? GetGoogleProfile(userId!) : null;
-            var mode = SelectCredential(ConnectionMode, eligibleForGoogle, googleProfile is not null, HasKey());
-            if (mode is null)
-                return Refused(KeyRequired, "antigravity_auth_required");
+                var googleProfile = eligibleForGoogle ? GetGoogleProfile(userId!) : null;
+                var mode = SelectCredential(ConnectionMode, eligibleForGoogle, googleProfile is not null, HasKey());
+                if (mode is null)
+                    return Refused(KeyRequired, "antigravity_auth_required");
 
-            var saved = new SavedSession(info, mode, scratchDirectory, DeveloperInstructions: developerInstructions,
-                PersonalProfile: mode == Personal ? googleProfile ?? PersonalProfileFor(userId!) : null);
+                saved = new SavedSession(info, mode, scratchDirectory, DeveloperInstructions: developerInstructions,
+                    PersonalProfile: mode == Personal ? googleProfile ?? PersonalProfileFor(userId!) : null);
+            }
             var runtime = await OpenAsync(saved);
             if (runtime is null) return null;
             try
             {
-                var job = _jobs.CreateJob(new JobSubmission("ai-session", Id,
+                var job = _jobs.CreateJob(new JobSubmission("ai-session", ProviderId,
                     JsonSerializer.Serialize(new { sessionId = info.Id, projectPath, repositoryId }),
-                    provenance, Name: info.ProjectName, Rationale: "Antigravity ACP session", Confidential: confidential));
+                    provenance, Name: info.ProjectName, Rationale: $"{DisplayName} session", Confidential: confidential));
                 info.JobId = job.Id;
                 if (!job.IsIdempotencyReuse) _jobs.StartInvocation(job.Id, provenance);
                 Register(runtime);
@@ -212,7 +225,7 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
             catch
             {
                 runtime.Connection.Dispose();
-                if (info.JobId is { } job) _jobs.MarkFailed(job, "Could not persist the Antigravity session.");
+                if (info.JobId is { } job) _jobs.MarkFailed(job, "Could not persist the ACP session.");
                 throw;
             }
         }
@@ -229,12 +242,14 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
         try
         {
             var saved = _store.Get(id);
-            if (saved is null) return Refused("Antigravity session not found.", "session_not_found");
+            if (saved is null) return Refused("ACP session not found.", "session_not_found");
+            if (saved.Profile is { } profile && (provenance is null || !AllowsLocal(profile, provenance)))
+                return Refused("Reopen this ACP session as its owner.", "acp_owner_required");
             if (saved.AuthMode == Personal && (provenance is null || !AllowsPersonalInput(saved, provenance)))
                 return Refused(DirectRequired, "person_required");
             if (_sessions.TryGetValue(id, out var running)) return running.Saved.Info;
             if (!SessionStopReasons.IsAutoResumable(saved.Info.StopReason))
-                return Refused("This Antigravity session has ended.", "session_not_resumable");
+                return Refused("This ACP session has ended.", "session_not_resumable");
             var runtime = await OpenAsync(saved);
             if (runtime is null) return null;
             try
@@ -258,44 +273,64 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
         finally { _lifecycle.Release(); }
     }
 
-    private async Task<Session?> OpenAsync(SavedSession saved)
+    private static bool AllowsLocal(AcpProfile profile, JobProvenance provenance)
+        => provenance.OnBehalfOf.Kind == "user" && provenance.OnBehalfOf.Id == profile.Owner
+            && provenance.Assurance == JobProvenanceAssurance.Verified;
+
+    private protected async Task<Session?> OpenAsync(SavedSession saved, CancellationToken ct = default)
     {
         LastStartError = LastStartErrorCode = null;
-        if (ResolveCli() is not { } cli)
-        {
-            Refused("Could not find the official Antigravity CLI (agy).", "cli_missing");
-            return null;
-        }
-        var key = ProviderKeyBindings.Release(_config, GeminiEndpoint);
         var authMode = saved.AuthMode;
-        if (authMode == ApiKey && string.IsNullOrWhiteSpace(key))
+        string cli;
+        IReadOnlyList<string> args;
+        Dictionary<string, string> env;
+        if (saved.Profile is { } local)
         {
-            Refused(KeyRequired, "antigravity_auth_required");
-            return null;
+            cli = local.Launch.Command;
+            args = local.Launch.Arguments;
+            env = BuildEnvironment("local", null);
+            foreach (var (name, value) in local.Launch.Environment) env[name] = value;
         }
-
-        var nativeProfile = NativeProfile(saved);
-        var env = BuildEnvironment(authMode, key);
-        _host.Files.CreateDirectory(_host.Path(nativeProfile));
-        var args = new List<string>
+        else
         {
-            "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false",
-            "--gemini-dir", nativeProfile, "--app-data-dir", "cli",
-        };
-        if (saved.ScratchDirectory is { Length: > 0 } scratch)
-            args.AddRange(["--add-dir", scratch]);
+            if (ResolveCli() is not { } resolved)
+            {
+                Refused("Could not find the official Antigravity CLI (agy).", "cli_missing");
+                return null;
+            }
+            var key = ProviderKeyBindings.Release(_config, GeminiEndpoint);
+            if (authMode == ApiKey && string.IsNullOrWhiteSpace(key))
+            {
+                Refused(KeyRequired, "antigravity_auth_required");
+                return null;
+            }
+
+            var nativeProfile = NativeProfile(saved);
+            cli = resolved;
+            env = BuildEnvironment(authMode, key);
+            _host.Files.CreateDirectory(_host.Path(nativeProfile));
+            var arguments = new List<string>
+            {
+                "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false",
+                "--gemini-dir", nativeProfile, "--app-data-dir", "cli",
+            };
+            if (saved.ScratchDirectory is { Length: > 0 } scratch)
+                arguments.AddRange(["--add-dir", scratch]);
+            args = arguments;
+        }
         AcpConnection? connection = null;
         try
         {
             var timeoutDuration = authMode == Personal && _store.GetGoogleOwner() is null
                 ? TimeSpan.FromMinutes(2)
                 : RequestTimeout;
-            using var timeout = new CancellationTokenSource(timeoutDuration);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(timeoutDuration);
             var process = _host.Processes.Start(new HostSpawnSpec
             {
                 FileName = cli, ArgumentList = args, WorkingDirectory = _host.Path(saved.Info.ProjectPath),
                 ScratchDirectory = saved.ScratchDirectory,
-                EnvironmentBase = EnvironmentBase.Empty, EnvironmentOverlay = env, OwnerLabel = Id,
+                EnvironmentBase = EnvironmentBase.Empty, EnvironmentOverlay = env, OwnerLabel = ProviderId,
                 Containment = ContainmentMode.Session, CreateNoWindow = true,
                 StandardInput = StdioMode.Pipe, StandardOutput = StdioMode.Pipe, StandardError = StdioMode.Pipe,
                 StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = Encoding.UTF8,
@@ -311,13 +346,19 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
             if (initialize.Integer("protocolVersion") != 1)
                 throw new IOException("Antigravity did not negotiate ACP v1.");
             var capabilities = initialize.Field("agentCapabilities");
-            if (capabilities.Field("sessionCapabilities").Field("resume").ValueKind != JsonValueKind.Object)
-                throw new IOException("This Antigravity build does not advertise native session resume.");
-            if (!initialize.Items("authMethods").Any(method => method.Text("id") == authMode))
-                throw new IOException("This Antigravity build does not advertise the requested sign-in mode.");
-            await connection.RequestAsync("authenticate", new { methodId = authMode }, timeout.Token);
-            if (authMode == Personal && saved.PersonalProfile is { } profile && profile != LegacyPersonalEntity)
-                _store.BindGoogleOwner(saved.Info.UserId!);
+            var canResume = capabilities.Field("sessionCapabilities").Field("resume").ValueKind == JsonValueKind.Object;
+            // session/load replays history before its response. The live event sink is
+            // attached only after opening, so that replay never duplicates the mirror.
+            if (!canResume && (saved.Profile is null || capabilities.Field("loadSession").ValueKind != JsonValueKind.True))
+                throw new IOException("ACP session resume or load is required.");
+            if (saved.Profile is null)
+            {
+                if (!initialize.Items("authMethods").Any(method => method.Text("id") == authMode))
+                    throw new IOException("This Antigravity build does not advertise the requested sign-in mode.");
+                await connection.RequestAsync("authenticate", new { methodId = authMode }, timeout.Token);
+                if (authMode == Personal && saved.PersonalProfile is { } profile && profile != LegacyPersonalEntity)
+                    _store.BindGoogleOwner(saved.Info.UserId!);
+            }
 
             var info = saved.Info;
             var sessionArgs = new Dictionary<string, object>
@@ -335,13 +376,21 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
             }
             var opened = info.ProviderSessionId is null
                 ? await connection.RequestAsync("session/new", sessionArgs, timeout.Token)
-                : await connection.RequestAsync("session/resume", sessionArgs, timeout.Token);
+                : await connection.RequestAsync(canResume ? "session/resume" : "session/load", sessionArgs, timeout.Token);
+            if (info.ProviderSessionId is { } expected && opened.Text("sessionId") is { } actual && expected != actual)
+                throw new IOException("ACP returned a different session.");
             info.ProviderSessionId ??= opened.Text("sessionId") ?? throw new IOException("Antigravity did not return a session ID.");
             var runtime = new Session(saved with { ProcessId = process.Id, ProcessStarted = process.CreatedUtcTicks }, connection);
             runtime.Options = AcpOptions.From(opened);
             await SetNativeModeAsync(runtime, timeout.Token);
             if (!await SelectModelAsync(runtime, info.Model, info.Effort, timeout.Token))
                 throw new IOException("The requested Antigravity model or thinking level is unavailable for this account.");
+            if (saved.Profile != null)
+            {
+                // A model change can supply an entirely new option set.
+                await SetNativeModeAsync(runtime, timeout.Token);
+                if (saved.Profile.Version == 0) return runtime;
+            }
             connection.Notification = update => OnUpdate(runtime, update);
             connection.AgentRequest = (method, packet) => OnAgentRequestAsync(runtime, method, packet);
             connection.Disconnected = () => _ = Task.Run(() => OnDisconnectedAsync(runtime));
@@ -350,6 +399,15 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
         catch (Exception ex) when (ex is IOException or OperationCanceledException or InvalidOperationException or System.ComponentModel.Win32Exception)
         {
             connection?.Dispose();
+            if (saved.Profile is { } localProfile && this is AcpProvider acp)
+            {
+                Refused(ex is AcpException { Code: -32000 } ? "Sign in to the agent on this computer, then test again."
+                    : ex is IOException && ex.Message.StartsWith("ACP ", StringComparison.Ordinal) && ex is not AcpException
+                        ? ex.Message : "ACP startup failed. Check the executable, sign-in, Ask mode, resume support and model.",
+                    "acp_start_failed");
+                if (localProfile.Version > 0) acp.RecordFailure(localProfile, LastStartError!);
+                return null;
+            }
             _log($"[Antigravity] ACP start failed ({ex.GetType().Name}).", null);
             Refused(ex is AcpException { Code: -32000 } or OperationCanceledException
                     ? "Antigravity authentication or startup did not complete. Verify the sign-in or key on this host."
@@ -395,7 +453,7 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
     private void Emit(string id, UnifiedStreamEvent stream) => SessionStreamEvent?.Invoke(id, stream);
     private static bool IsRunning(SessionStatus status) => status is SessionStatus.Active or SessionStatus.Starting or SessionStatus.Idle;
 
-    private sealed class Session(SavedSession saved, AcpConnection connection)
+    private protected sealed class Session(SavedSession saved, AcpConnection connection)
     {
         internal SavedSession Saved = saved;
         internal readonly AcpConnection Connection = connection;
@@ -405,4 +463,20 @@ public sealed partial class AntigravityProvider : IPluginProvider, IPluginEventS
         internal AntigravityTurn? Turn;
         internal AcpOptions Options = new();
     }
+}
+
+public sealed class AntigravityProvider : AcpSessionProvider
+{
+    public override string ProviderId => "antigravity";
+    public static string ProviderTypeName => "Antigravity";
+    public override string ProviderType => ProviderTypeName;
+
+    public AntigravityProvider(ProviderConfig config, string capabilitySlug, IJobTracker jobTracker,
+        Action<string, Guid?> log, INodeRegistry? nodes = null)
+        : this(config, capabilitySlug, jobTracker, log, LocalExecutionHost.Shared,
+            ComputeStorage.Current.PluginDirectory(Id), nodes?.StampNodeId) { }
+
+    internal AntigravityProvider(ProviderConfig config, string capabilitySlug, IJobTracker jobs,
+        Action<string, Guid?> log, IExecutionHost host, string storage, string? nodeId = null)
+        : base(config, capabilitySlug, jobs, log, host, storage, nodeId) { }
 }

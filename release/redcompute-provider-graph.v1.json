@@ -16,6 +16,14 @@
           "versionConstraint": "ACP v1 with session/resume",
           "interface": "official Antigravity CLI ACP stdio JSON-RPC",
           "sourceMarkers": ["Could not find the official Antigravity CLI", "session/resume"]
+        },
+        {
+          "id": "local-acp-agent",
+          "management": "systemPrerequisite",
+          "requirement": "optionalCapability",
+          "versionConstraint": "ACP v1 with resume or load, permission requests and selectable models",
+          "interface": "Owner-configured executable using ACP over stdio",
+          "sourceMarkers": ["class AcpProvider", "session/set_config_option", "session/request_permission"]
         }
       ]
     },

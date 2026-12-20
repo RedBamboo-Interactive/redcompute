@@ -325,6 +325,134 @@ public sealed class AntigravityProviderTests
     private static JobProvenance Provenance()
         => JobProvenance.DirectRedCompute("POST", "/ai-session/sessions", new JobBeneficiary("user", Owner), null, null);
 
+    [Fact]
+    public async Task AcpProfile_pins_each_local_launch_and_enforces_owner_across_restart()
+    {
+        using var fixture = new ProbeHarness("local-acp");
+        var results = Replied();
+        var responses = results["rpc"]!["results"]!;
+        var options = responses["session/new"]!["configOptions"]!;
+        options[2] = JsonNode.Parse("""{"id":"mode","category":"mode","currentValue":"ask","options":[{"value":"ask"}]}""");
+        responses["initialize"]!["authMethods"] = new JsonArray();
+        responses["session/resume"] = responses["session/new"]!.DeepClone();
+        var launch = new AcpLaunch(fixture.Install("vibe-acp", results), [], new() { ["VIBE_HOME"] = fixture.Root });
+        var jobs = new JobTracker();
+        var storage = Path.Combine(fixture.Root, "profiles");
+        AcpProvider CreateHost() => new("ai-session", jobs, (_, _) => { }, LocalExecutionHost.Shared, storage);
+        var user = Provenance() with { Assurance = JobProvenanceAssurance.Verified };
+        var draft = new AcpProfile("", "Vibe", 0, true, launch, new() { ["deep"] = Model }, [], "");
+        string id;
+        string slug;
+        Guid job;
+        await using (var host = CreateHost())
+        {
+            var one = await host.SaveAsync(draft, Owner, false, default);
+            var two = await host.SaveAsync(draft with { Name = "Work" }, Owner, false, default);
+            slug = one.Slug;
+            Assert.NotEqual(slug, two.Slug);
+            Assert.Equal(2, one.Models.Length);
+            Assert.Empty(jobs.Created);
+            var catalog = new Services.ProviderConfigService(new RedComputeConfig(), (_, _) => { }) { LocalAcp = host };
+            using var http = new System.Net.Http.HttpClient(new QualityModeServiceTests.CatalogHandler());
+            var modes = new Services.QualityModeService(new RedComputeConfig(), (_, _) => { }, catalog,
+                http, Path.Combine(storage, "quality.json"), TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(2));
+            await modes.RefreshAsync();
+            Assert.Equal("acp", catalog.Resolve(slug).Backend);
+            Assert.Equal(Model, modes.Resolve("deep", slug).Model);
+            Assert.Null(modes.Resolve("research", slug).Model);
+            Assert.Equal(2, modes.GetAll().Count(m => m.Provider == slug || m.Provider == two.Slug));
+            Assert.True(modes.TryResolveRequested("deep", slug, out var deep, out _));
+            Assert.Equal(Model, deep!.Model);
+            Task<UnifiedSessionInfo?> Open(JobProvenance actor, string tier) => host.StartSessionAsync(fixture.Root,
+                Model, Owner, null, null, null, null, null, null, tier, slug, null, actor);
+            Assert.Null(await Open(Provenance(), "deep"));
+            Assert.Null(await Open(user, "research"));
+            Assert.Null(await Open(user with { OnBehalfOf = new JobBeneficiary("user", "other") }, "deep"));
+            var started = await Open(user, "deep");
+            Assert.NotNull(started);
+            id = started.Id;
+            job = started.JobId!.Value;
+            Assert.Equal("acp", started.Provider);
+            Assert.Equal(slug, started.ProviderEntity);
+            Assert.False(host.AllowsInput(id, Provenance()));
+            using var scope = SessionPersonInput.Push(user);
+            var reply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            host.SessionStreamEvent += (_, item) => { if (item.Type == "status" && item.Content == "idle") reply.TrySetResult(); };
+            var input = new[] { SessionInputPart.TextPart("test") };
+            await host.TrySendInputAsync(id, input, null, "one");
+            await reply.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await host.TrySendInputAsync(id, input, null, "one");
+            var history = host.GetSession(id).History;
+            Assert.Equal(5, history.Count);
+            Assert.Equal("tool-1", history[2].MessageId);
+            Assert.All(history, record => Assert.Equal("one", record.MessageUid));
+            var second = await host.SaveAsync(one with { Name = "New name", Enabled = false }, Owner, false, default);
+            Assert.Null(await Open(user, "deep"));
+            Assert.Single(catalog.GetAll());
+            await Assert.ThrowsAsync<InvalidOperationException>(() => host.SaveAsync(one, Owner, false, default));
+            Assert.Equal("Vibe", (await host.SaveAsync(second, Owner, true, default)).Name);
+            await host.ForceKillAsync(id, SessionStopReasons.MaintenanceRestart);
+        }
+        await using var restored = CreateHost();
+        Assert.Equal(2, restored.Profiles.Count);
+        Assert.Null(await restored.ResumeSessionAsync(id, Provenance()));
+        Assert.Equal(job, (await restored.ResumeSessionAsync(id, user))!.JobId);
+        Assert.Equal("Vibe · v1", (await restored.GetInferenceOptionsAsync(id, default)).CredentialLabel);
+        Assert.Equal(5, restored.GetSession(id).History.Count);
+        Assert.Single(jobs.Created);
+        await restored.StopSessionAsync(id);
+        Assert.Null(await restored.ResumeSessionAsync(id, user));
+    }
+
+    [Fact]
+    public async Task AcpProfile_rejects_unsafe_launch_and_unsupported_agent_before_job_creation()
+    {
+        using var fixture = new ProbeHarness("acp-invalid");
+        var jobs = new JobTracker();
+        await using var host = new AcpProvider("ai-session", jobs, (_, _) => { }, LocalExecutionHost.Shared, fixture.Root);
+        var script = Replied();
+        script["rpc"]!["results"]!["initialize"]!["agentCapabilities"] = new JsonObject();
+        var launch = new AcpLaunch(fixture.Install("vibe-acp", script), [], []);
+        await Assert.ThrowsAsync<ArgumentException>(() => host.ProbeAsync(launch with { Arguments = ["--api-key"] }, default));
+        await Assert.ThrowsAsync<ArgumentException>(() => host.ProbeAsync(launch with { Environment = new() { ["PATH"] = fixture.Root } }, default));
+        Assert.NotNull((await host.ProbeAsync(launch, default)).Error);
+        Assert.Empty(host.Profiles);
+        Assert.Empty(jobs.Created);
+        Assert.False(Api.Endpoints.SettingsEndpoints.CanEditAcp(new Microsoft.AspNetCore.Http.DefaultHttpContext()));
+    }
+
+    [Fact]
+    public async Task AcpProfile_confirms_model_alias_before_prompt_and_ignores_load_replay()
+    {
+        using var fixture = new ProbeHarness("local-acp-load");
+        var script = Replied();
+        var rpc = script["rpc"]!;
+        var results = rpc["results"]!;
+        var opened = results["session/new"]!;
+        results["initialize"]!["agentCapabilities"] = JsonNode.Parse("""{"loadSession":true}""");
+        results["session/load"] = opened.DeepClone();
+        rpc["beforeResults"]!["session/load"] = rpc["beforeResults"]!["session/prompt"]!.DeepClone();
+        var model = opened["configOptions"]![0]!.DeepClone();
+        model["currentValue"] = "gemini-4-carbon";
+        results["session/set_config_option"] = new JsonObject { ["configOptions"] = new JsonArray(model) };
+        var command = fixture.Install("acp-test", script);
+        var jobs = new JobTracker();
+        await using var host = new AcpProvider("ai-session", jobs, (_, _) => { }, LocalExecutionHost.Shared, fixture.Root);
+        var profile = await host.SaveAsync(new AcpProfile("", "Local", 0, true, new(command, [], []),
+            new() { ["deep"] = "gemini-4-carbon" }, [], ""), Owner, false, default);
+        var user = Provenance() with { Assurance = JobProvenanceAssurance.Verified };
+        var started = await host.StartSessionAsync(fixture.Root, "gemini-4-carbon", Owner, null, null, null, null, null,
+            null, "deep", profile.Slug, null, user);
+        Assert.NotNull(started);
+        Assert.Equal("gemini-4-carbon", started.Model);
+        await host.ForceKillAsync(started.Id, SessionStopReasons.MaintenanceRestart);
+        var resumed = await host.ResumeSessionAsync(started.Id, user);
+        Assert.NotNull(resumed);
+        Assert.Equal(started.JobId, resumed.JobId);
+        Assert.Empty(host.GetSession(started.Id).History);
+        Assert.Single(jobs.Created);
+    }
+
     private static JsonObject Replied() => JsonNode.Parse("""
         {
           "hold": false,
