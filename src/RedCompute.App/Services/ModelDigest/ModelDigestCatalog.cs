@@ -16,7 +16,7 @@ internal sealed record PlanDefinition(string Slug, string Label, double MonthlyU
 
 /// <summary>
 /// The explicit model and plan vocabulary of the model digest. Nothing here is matched fuzzily:
-/// a model id outside <see cref="Models"/> has no benchmark, a provider type outside
+/// only explicitly mapped models or variants have a benchmark, a provider type outside
 /// <see cref="AssumedPlanByProviderType"/> has no plan.
 /// </summary>
 internal static class ModelDigestCatalog
@@ -39,6 +39,14 @@ internal static class ModelDigestCatalog
             ["gemini-4-hydrogen"] = new("gemini-4-hydrogen", "Gemini 4 Hydrogen", GoogleQuotaClass.NeonHydrogen),
             ["gemini-4-carbon"] = new("gemini-4-carbon", "Gemini 4 Carbon", GoogleQuotaClass.Carbon),
         };
+
+    // Venice lists these two variants as derivatives. Never infer a base by stripping a suffix.
+    internal static string? VeniceBaseSlug(string modelId) => modelId switch
+    {
+        "deepseek-v4-1-flash-uncensored" => "deepseek-v4-1-flash", // October original, not 1214
+        "glm-5-3-flash-uncensored" => "glm-5-3-flash",
+        _ => null,
+    };
 
     internal const string GoogleAiPro = "google-ai-pro";
     internal const string GoogleAiUltra = "google-ai-ultra";

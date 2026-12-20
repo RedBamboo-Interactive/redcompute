@@ -43,7 +43,7 @@ public sealed class ModelDigestTests
         => Assert.Null(ModelDigestCatalog.Find(model));
 
     [Fact]
-    public void A_fine_tune_gets_no_benchmark_even_when_its_base_model_is_ranked()
+    public void A_matching_profile_name_on_a_different_endpoint_does_not_enable_Venice()
     {
         // deepseek-v4-1-flash is ranked; the Venice uncensored fine-tune must not borrow it.
         var digest = Build(Modes(("venice-deepseek", "deep", "venice-deepseek/deepseek-v4-1-flash-uncensored")),
@@ -430,6 +430,42 @@ public sealed class ModelDigestTests
     }
 
     [Fact]
+    public async Task Venice_uses_base_benchmarks_and_independent_variant_prices()
+    {
+        var handler = new UpstreamHandler(failing: []);
+        var service = new ModelDigestService(handler);
+        var modes = Modes(("custom", "deep", "custom/deepseek-v4-1-flash-uncensored"),
+            ("custom", "fast", "glm-5-3-flash-uncensored"), ("custom", "standard", "custom/other"));
+        var provider = Provider("custom") with { Venice = true };
+        Task<ModelDigestResponse> Read(ModelDigestService source) => source.BuildAsync(Tiers, modes,
+            [provider], new Dictionary<string, IProviderUsageSource>(), CancellationToken.None);
+
+        var digest = await Read(service);
+        await Read(service);
+        var request = Assert.Single(handler.Requests, r => r.RequestUri!.ToString() == ModelDigestService.VeniceUrl);
+        Assert.Null(request.Headers.Authorization);
+        Assert.True(digest.Sources.Single(s => s.Id == "venice").Ok);
+        var deep = digest.Entries.Single(e => e.QualityTier == "deep");
+        Assert.Equal("DeepSeek V4.1 Flash", deep.Benchmark!.BaseModel);
+        Assert.Equal(20, deep.Benchmark.Rank);
+        Assert.Equal(new DigestPrice(0.33, 1.32), deep.Price);
+        Assert.Null(deep.Plan);
+        var fast = digest.Entries.Single(e => e.QualityTier == "fast");
+        Assert.Equal("GLM-5.3-Flash", fast.Benchmark!.BaseModel);
+        Assert.Equal(new DigestPrice(0.165, 0.55), fast.Price);
+        var other = digest.Entries.Single(e => e.QualityTier == "standard");
+        Assert.Null(other.Benchmark);
+        Assert.Equal(new DigestPrice(1, 2), other.Price);
+
+        var noPrice = await Read(new ModelDigestService(new UpstreamHandler(["api.venice.ai"])));
+        Assert.False(noPrice.Sources.Single(s => s.Id == "venice").Ok);
+        Assert.All(noPrice.Entries, e => Assert.Null(e.Price));
+        Assert.Equal(20, noPrice.Entries.Single(e => e.QualityTier == "deep").Benchmark!.Rank);
+        var noRank = await Read(new ModelDigestService(new UpstreamHandler(["benchlm.ai"])));
+        Assert.All(noRank.Entries, e => { Assert.Null(e.Benchmark); Assert.NotNull(e.Price); });
+    }
+
+    [Fact]
     public async Task The_service_degrades_each_failing_upstream_on_its_own()
     {
         var handler = new UpstreamHandler(failing: ["benchlm.ai/data/pricing.json", "wokey.ai/antigravity-limits"]);
@@ -440,7 +476,9 @@ public sealed class ModelDigestTests
             [Provider("anthropic-direct", plan: "claude-max-20x"), Provider("antigravity-api", plan: "google-ai-ultra")],
             new Dictionary<string, IProviderUsageSource>(), CancellationToken.None);
 
+        Assert.DoesNotContain(handler.Requests, r => r.RequestUri!.Host == "api.venice.ai");
         var claude = digest.Entries[0];
+        Assert.Null(claude.Benchmark!.BaseModel);
         Assert.Equal(8, claude.Benchmark!.Rank);
         Assert.Null(claude.Price);
         Assert.Null(claude.Plan!.Effective);
@@ -643,6 +681,7 @@ public sealed class ModelDigestTests
            {"rank":5,"slug":"gemini-4-carbon","model":"Gemini 4 Carbon","displayScore":88.6,"evidenceStatus":"supported"},
            {"rank":6,"slug":"gpt-6-2-sol","model":"GPT-6.2 Sol","displayScore":85.6,"evidenceStatus":"supported"},
            {"rank":57,"slug":"gpt-6-luna","model":"GPT-6 Luna","displayScore":61.3,"evidenceStatus":"Estimated","url":"https://benchlm.ai/models/gpt-6-luna"},
+           {"rank":75,"slug":"glm-5-3-flash","model":"GLM-5.3-Flash","displayScore":60.0},
            {"rank":20,"slug":"deepseek-v4-1-flash","model":"DeepSeek V4.1 Flash","displayScore":73.0,"evidenceStatus":"supported"}
          ],
          "categories":{
@@ -708,6 +747,15 @@ public sealed class ModelDigestTests
                 ModelDigestService.LeaderboardUrl => FullLeaderboardJson,
                 ModelDigestService.TopUrl => TopLeaderboardJson,
                 ModelDigestService.PricingUrl => PricingJson,
+                ModelDigestService.VeniceUrl => """
+                    {"data":[
+                      {"id":"deepseek-v4-1-flash-uncensored","model_spec":{"pricing":{"input":{"usd":0.33},"output":{"usd":1.32}}}},
+                      {"id":"glm-5-3-flash-uncensored","model_spec":{"pricing":{"input":{"usd":0.165},"output":{"usd":0.55}}}},
+                      {"id":"other","model_spec":{"pricing":{"input":{"usd":1},"output":{"usd":2}}}},
+                      {"id":"other","model_spec":{"pricing":{"input":{"usd":-1},"output":{"usd":3}}}},
+                      {"id":"other","model_spec":{"pricing":{"input":{"usd":99}}}}
+                    ]}
+                    """,
                 ModelDigestService.WokeyUsageUrl => WokeyJson,
                 ModelDigestService.WokeyAntigravityUrl => Fixture("antigravity-limits.html"),
                 _ => null,

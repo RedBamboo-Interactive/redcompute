@@ -20,7 +20,8 @@ internal sealed record DigestEntry(
 
 internal sealed record DigestBenchmark(
     string Slug, string Url, int Rank, double Score, DigestInterval? Interval, string? Evidence,
-    IReadOnlyDictionary<string, DigestCategory> Categories);
+    IReadOnlyDictionary<string, DigestCategory> Categories,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? BaseModel);
 
 internal sealed record DigestInterval(double Lower, double Upper);
 
@@ -44,7 +45,7 @@ internal sealed record DigestPace(
 /// are priced on (today <see cref="ModelDigestCatalog.AssumedPlanFor"/>), null for none.
 /// </summary>
 internal sealed record DigestProvider(
-    string Slug, bool Local, PlanDefinition? Plan, IReadOnlyDictionary<string, string> ModelNames);
+    string Slug, bool Local, PlanDefinition? Plan, IReadOnlyDictionary<string, string> ModelNames, bool Venice = false);
 
 /// <summary>The upstream results of one digest; each degrades on its own.</summary>
 internal sealed record DigestUpstreams(
@@ -52,7 +53,8 @@ internal sealed record DigestUpstreams(
     FetchResult<IReadOnlyList<BenchLmTopRow>> Top,
     FetchResult<IReadOnlyDictionary<string, BenchLmPrice>> Pricing,
     FetchResult<IReadOnlyDictionary<string, WokeyPlanMeasure>> Wokey,
-    FetchResult<IReadOnlyDictionary<string, GooglePlanValue>> Antigravity);
+    FetchResult<IReadOnlyDictionary<string, GooglePlanValue>> Antigravity,
+    FetchResult<IReadOnlyDictionary<string, DigestPrice>>? Venice = null);
 
 /// <summary>
 /// Builds the digest from already fetched inputs. Pure: everything time-dependent comes in as
@@ -96,11 +98,23 @@ internal static class ModelDigestBuilder
                     && string.Equals(m.Provider, provider.Slug, StringComparison.OrdinalIgnoreCase));
                 if (mode is null || string.IsNullOrWhiteSpace(mode.Model)) continue;
 
-                var mapped = ModelDigestCatalog.Find(mode.Model);
-                var benchmark = mapped is not null && leaderboard?.Models.TryGetValue(mapped.BenchLmSlug, out var ranked) == true
-                    ? Benchmark(ranked) : null;
-                var price = !provider.Local && mapped is not null && prices?.TryGetValue(mapped.BenchLmSlug, out var listed) == true
-                    ? new DigestPrice(listed.InputPerM, listed.OutputPerM) : null;
+                // OpenCode qualifies the model with its profile id. The endpoint identifies the vendor.
+                var id = provider.Venice ? mode.Model[(mode.Model.IndexOf('/') + 1)..] : mode.Model;
+                var mapped = ModelDigestCatalog.Find(id);
+                var baseSlug = provider.Venice ? ModelDigestCatalog.VeniceBaseSlug(id) : null;
+                var slug = mapped?.BenchLmSlug ?? baseSlug;
+                var benchmark = slug is not null && leaderboard?.Models.TryGetValue(slug, out var ranked) == true
+                    ? Benchmark(ranked, mapped is null) : null;
+
+                // A variant never inherits the original model's price.
+                DigestPrice? price = null;
+                if (!provider.Local)
+                {
+                    if (provider.Venice)
+                        price = upstreams.Venice?.Value?.GetValueOrDefault(id);
+                    else if (mapped is not null && prices?.TryGetValue(mapped.BenchLmSlug, out var listed) == true)
+                        price = new DigestPrice(listed.InputPerM, listed.OutputPerM);
+                }
                 var plan = provider.Local ? null
                     : Plan(provider, mapped, price, upstreams,
                         usage.TryGetValue(provider.Slug, out var snapshot) ? snapshot : null, now);
@@ -125,7 +139,7 @@ internal static class ModelDigestBuilder
         var benchLmFailures = benchLmParts.Where(part => !part.Ok).Select(part => $"{part.Name}: {part.Error}").ToArray();
         var benchLmFetched = benchLmParts.Where(part => part.Ok).Select(part => (DateTimeOffset?)part.At).Min();
 
-        return
+        List<DigestSource> sources =
         [
             new DigestSource("benchlm", "BenchLM.ai", BenchLmUrl, "CC BY-NC 4.0", benchLmFailures.Length == 0,
                 benchLmFetched, benchLmFailures.Length == 0 ? null : string.Join("; ", benchLmFailures)),
@@ -134,14 +148,18 @@ internal static class ModelDigestBuilder
             new DigestSource("wokey-antigravity", "Wokey", WokeyAntigravityUrl, null, upstreams.Antigravity.Ok,
                 upstreams.Antigravity.Ok ? upstreams.Antigravity.FetchedAt : null, upstreams.Antigravity.Error),
         ];
+        if (upstreams.Venice is { } venice)
+            sources.Add(new DigestSource("venice", "Venice", "https://docs.venice.ai/models", null,
+                venice.Ok, venice.Ok ? venice.FetchedAt : null, venice.Error));
+        return sources;
     }
 
-    private static DigestBenchmark Benchmark(BenchLmModel model) => new(
+    private static DigestBenchmark Benchmark(BenchLmModel model, bool isBaseModel) => new(
         model.Slug, model.Url, model.Rank, model.Score,
         model is { IntervalLower: { } lower, IntervalUpper: { } upper } ? new DigestInterval(lower, upper) : null,
         model.Evidence,
         model.Categories.ToDictionary(pair => pair.Key, pair => new DigestCategory(pair.Value.Score, pair.Value.Rank),
-            StringComparer.Ordinal));
+            StringComparer.Ordinal), isBaseModel ? model.Name : null);
 
     private static string ModelLabel(string model, MappedModel? mapped, IReadOnlyDictionary<string, string> names)
     {

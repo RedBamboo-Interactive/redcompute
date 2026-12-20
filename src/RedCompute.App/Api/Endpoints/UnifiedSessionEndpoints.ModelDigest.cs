@@ -23,7 +23,8 @@ public static partial class UnifiedSessionEndpoints
         endpoints.MapGet("/ai-session/model-digest",
             "Approximate rank and per-token value of every configured provider's quality tiers, one entry per provider and tier that has a quality mode: " +
             "the BenchLM.ai benchmark (rank, score, 90% interval, coding/agentic/reasoning; CC BY-NC 4.0, credit BenchLM.ai with a link) for explicitly mapped models only, " +
-            "the API list price per million tokens, and, for the subscription providers, the plan assumed for every user (the $200 tier: Claude Ultra for Claude Code, ChatGPT Pro for Codex, Google AI Ultra for Antigravity; plan.label names it), " +
+            "benchmark.baseModel names the original model when the benchmark belongs to it. " +
+            "API prices per million tokens come from Venice for Venice endpoints and BenchLM otherwise. For subscription providers, the plan assumed for every user (the $200 tier: Claude Ultra for Claude Code, ChatGPT Pro for Codex, Google AI Ultra for Antigravity; plan.label names it), " +
             "its measured weekly API value from Wokey, the effective price on the plan for a full week used and, from the provider's weekly usage window, the price at the current pace. " +
             "Upstream data is fetched live and held in memory for at most an hour; a source that fails reports ok:false and the fields it feeds are null.",
             async (HttpContext ctx) =>
@@ -76,7 +77,8 @@ public static partial class UnifiedSessionEndpoints
         }
 
         return new DigestProvider(provider.Slug, IsLocalEndpoint(provider.EndpointUrl),
-            ModelDigestCatalog.AssumedPlanFor(provider.ProviderType), names);
+            ModelDigestCatalog.AssumedPlanFor(provider.ProviderType), names,
+            Uri.TryCreate(provider.EndpointUrl, UriKind.Absolute, out var endpoint) && endpoint.Host == "api.venice.ai");
     }
 
     /// <summary>A provider whose endpoint is this machine (Ollama on localhost) runs locally and costs nothing per token.</summary>

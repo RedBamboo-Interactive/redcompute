@@ -15,6 +15,7 @@ internal sealed class ModelDigestService
 {
     internal const string LeaderboardUrl = "https://benchlm.ai/data/leaderboard.json";
     internal const string TopUrl = "https://benchlm.ai/api/data/leaderboard";
+    internal const string VeniceUrl = "https://api.venice.ai/api/v1/models?type=text";
     internal const string PricingUrl = "https://benchlm.ai/data/pricing.json";
     internal const string WokeyUsageUrl = "https://wokey.ai/api/usage-limits";
     internal const string WokeyAntigravityUrl = ModelDigestBuilder.WokeyAntigravityUrl;
@@ -30,6 +31,7 @@ internal sealed class ModelDigestService
     private readonly TimeProvider _time;
     private readonly SharedFetch<BenchLmLeaderboard> _leaderboard;
     private readonly SharedFetch<IReadOnlyList<BenchLmTopRow>> _top;
+    private readonly SharedFetch<IReadOnlyDictionary<string, DigestPrice>> _venice;
     private readonly SharedFetch<IReadOnlyDictionary<string, BenchLmPrice>> _pricing;
     private readonly SharedFetch<IReadOnlyDictionary<string, WokeyPlanMeasure>> _wokey;
     private readonly SharedFetch<IReadOnlyDictionary<string, GooglePlanValue>> _antigravity;
@@ -53,6 +55,7 @@ internal sealed class ModelDigestService
 
         _leaderboard = Upstream(LeaderboardUrl, BenchLmFeed.ParseFull);
         _top = Upstream(TopUrl, BenchLmFeed.ParseTop);
+        _venice = Upstream(VeniceUrl, VeniceFeed.ParsePricing);
         _pricing = Upstream(PricingUrl, BenchLmFeed.ParsePricing);
         _wokey = Upstream(WokeyUsageUrl, WokeyFeed.ParseUsageLimits);
         _antigravity = Upstream(WokeyAntigravityUrl, html => WokeyFeed.ParseAntigravity(html)
@@ -77,6 +80,7 @@ internal sealed class ModelDigestService
     {
         var leaderboard = _leaderboard.GetAsync(ct);
         var top = _top.GetAsync(ct);
+        var venice = providers.Any(p => p.Venice && !p.Local) ? _venice.GetAsync(ct) : null;
         var pricing = _pricing.GetAsync(ct);
         var wokey = _wokey.GetAsync(ct);
         var antigravity = _antigravity.GetAsync(ct);
@@ -92,7 +96,8 @@ internal sealed class ModelDigestService
         await Task.WhenAll(usageReads.Select(read => read.Task)).ConfigureAwait(false);
 
         var usage = usageReads.ToDictionary(read => read.Slug, read => read.Task.Result.Value, StringComparer.OrdinalIgnoreCase);
-        var upstreams = new DigestUpstreams(leaderboard.Result, top.Result, pricing.Result, wokey.Result, antigravity.Result);
+        var upstreams = new DigestUpstreams(leaderboard.Result, top.Result, pricing.Result, wokey.Result, antigravity.Result,
+            venice is null ? null : await venice.ConfigureAwait(false));
         return ModelDigestBuilder.Build(tiers, modes, providers, upstreams, usage, _time.GetUtcNow());
     }
 

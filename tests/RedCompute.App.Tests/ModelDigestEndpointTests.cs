@@ -142,7 +142,11 @@ public sealed class ModelDigestEndpointTests(ITestOutputHelper output)
         Assert.NotNull(opus["plan"]!["effective"]);
         Assert.NotNull(Entry(digest, "antigravity-api", "deep")["plan"]);
         Assert.Equal("ChatGPT Pro", Entry(digest, "codex-default", "deep")["plan"]!["label"]!.GetValue<string>());
-        Assert.Null(Entry(digest, "venice-deepseek", "deep")["benchmark"]);
+        var venice = Entry(digest, "venice-deepseek", "deep");
+        Assert.Equal("deepseek-v4-1-flash", venice["benchmark"]!["slug"]!.GetValue<string>());
+        Assert.NotNull(venice["benchmark"]!["baseModel"]);
+        Assert.NotNull(venice["price"]);
+        Assert.Null(opus["benchmark"]!["baseModel"]);
         Assert.Null(Entry(digest, "venice-deepseek", "deep")["plan"]);
     }
 
