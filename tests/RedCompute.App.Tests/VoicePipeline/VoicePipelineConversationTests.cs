@@ -741,6 +741,72 @@ public sealed class VoicePipelineConversationTests
         }
     }
 
+    [Theory]
+    [InlineData("", false)]
+    [InlineData("", true)]
+    [InlineData("Sorry, I was talking to the cat.", false)]
+    [InlineData("Sorry, I was talking to the cat.", true)]
+    public async Task A_sound_without_words_does_not_retire_the_requested_answer(string interruption, bool listen)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        const string question = "What is playing in the bathroom?";
+        const string cue = "I will check the bathroom speaker.";
+        const string final = "Ravel’s Boléro is playing in the bathroom.";
+        var recognition = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new FakeCalls { SttDefaultText = question };
+        calls.Compose = (system, history, ct) =>
+        {
+            if (system.StartsWith("Classify only", StringComparison.Ordinal))
+                return Task.FromResult<VoiceConversationDecision?>(new(history[^1].Content == "1. " + question ? "start 1" : "none"));
+            if (history[^1].Content.StartsWith("Speech projection:", StringComparison.Ordinal))
+                return Task.FromResult<VoiceConversationDecision?>(listen ? new(null) { Listen = true } : null);
+            return Task.FromResult<VoiceConversationDecision?>(history[^1].Content == question
+                ? new(cue) : new(null) { Listen = true });
+        };
+        using var peer = new FakePeer();
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, Enable, parallelConversation: true,
+            ct: deadline.Token, time: new ManualClock());
+        try
+        {
+            peer.Say();
+            var work = await log.WaitAsync(e => e.Type == "session.delegation.created", deadline.Token);
+            await log.WaitAsync(e => e.Type == "session.output_transcript.delta" && e.Delta == cue + " ", deadline.Token);
+            // The result arrives while a later sound is being recognized. It must wait.
+            calls.SttDefaultText = interruption;
+            calls.BeforeStt = async (_, ct) =>
+            {
+                recognition.TrySetResult();
+                await resume.Task.WaitAsync(ct);
+            };
+            peer.Say();
+            await recognition.Task.WaitAsync(deadline.Token);
+            await provider.SendDelegationUpdateAsync(id, work.DelegationId!, Update("final", "commentary", final), deadline.Token);
+            resume.SetResult();
+            var outcome = await log.WaitAsync(e => e.DelegationId == work.DelegationId &&
+                e.Type is "session.notice" or "session.output_transcript.delta", deadline.Token);
+            if (interruption.Length == 0)
+            {
+                Assert.Equal("session.output_transcript.delta", outcome.Type);
+                Assert.Equal(final + " ", outcome.Delta);
+                Assert.Equal(work.UtteranceId, outcome.UtteranceId);
+                Assert.Single(log.Of("session.input_transcript.delta"));
+                Assert.Single(calls.SpokenTexts, text => text == final);
+            }
+            else
+            {
+                Assert.Equal("answer_in_chat", outcome.ErrorCode);
+                Assert.DoesNotContain(final, calls.SpokenTexts);
+            }
+        }
+        finally
+        {
+            resume.TrySetResult();
+            await provider.CloseVoiceSessionAsync(id, default);
+        }
+    }
+
     /// <summary>How long a test waits for the pipeline to get somewhere: a ceiling for a loaded machine, never a bound under test.</summary>
     private const int Ceiling = 30_000;
 

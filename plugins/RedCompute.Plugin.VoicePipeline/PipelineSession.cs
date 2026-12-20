@@ -1504,6 +1504,11 @@ internal sealed class PipelineSession
         }
     }
 
+    // Called under _state. The detector also numbers sounds discarded by recognition.
+    // Unresolved speech still gets priority, even after the short floor grace expires.
+    private bool HasNewerInput(Delegation work) =>
+        _committedUserTurns.Any(turn => turn > work.Turn) || _unsettled.Keys.Any(turn => turn > work.Turn);
+
     private async Task BackendLoopAsync()
     {
         while (!_life.IsCancellationRequested)
@@ -1524,7 +1529,7 @@ internal sealed class PipelineSession
                 {
                     delegation.PendingAnswer = null;
                     answer = pending.PreparedEpoch is { } epoch
-                        && (epoch != _epoch || (_parallelConversation && delegation.Turn < Interlocked.Read(ref _turnSeq)))
+                        && (epoch != _epoch || (_parallelConversation && HasNewerInput(delegation)))
                         ? new(Oralizer.Oralize(pending.VerifiedContent), pending.VerifiedContent) : pending;
                 }
                 else if (delegation is null && _pendingBackendSpeak is { } latest && !IsSpeaking())
@@ -1552,14 +1557,10 @@ internal sealed class PipelineSession
                 Mark("final_delivery_start", delegation?.UtteranceId, delegationId: delegation?.Id);
                 try
                 {
-                    bool allowPlain = !_parallelConversation || delegation is null || delegation.Turn >= Interlocked.Read(ref _turnSeq);
                     (delivered, emotion) = await _conversation.DeliverFinalAsync(content, answer.Sentences, routing.Token,
-                        speech.Settings, allowPlainFallback: allowPlain).ConfigureAwait(false);
+                        speech.Settings, allowPlainFallback: !_parallelConversation || delegation is null).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (routing.IsCancellationRequested) { }
-                Mark(delivered is null ? "final_left_in_discussion"
-                    : ReferenceEquals(delivered, answer.Sentences) ? "final_delivery_plain" : "final_delivery_cued",
-                    delegation?.UtteranceId, delegationId: delegation?.Id);
             }
 
             lock (_state)
@@ -1567,6 +1568,18 @@ internal sealed class PipelineSession
                 if (ReferenceEquals(_routing, routing)) _routing = null;
                 if (delegation is not null) delegation.FinalRouting = null;
                 if (IsClosing) return;
+                // Decide fallback after delivery, while we can see any correction that came
+                // in during composition. Only the current, verified answer can use plain speech.
+                if (delivered is null && _parallelConversation && delegation is not null
+                    && !HasNewerInput(delegation) && !routing.IsCancellationRequested)
+                {
+                    delivered = answer.Sentences;
+                    emotion = VoiceEmotion.Neutral;
+                }
+                if (answer.PreparedEpoch is null && answer.VerifiedContent is not null && _conversation is not null)
+                    Mark(delivered is null ? "final_left_in_discussion"
+                        : ReferenceEquals(delivered, answer.Sentences) ? "final_delivery_plain" : "final_delivery_cued",
+                        delegation?.UtteranceId, delegationId: delegation?.Id);
                 if (delegation is not null)
                 {
                     if (!OwnsDelegation(delegation) || delegation.ScopeUnconfirmed) continue;
