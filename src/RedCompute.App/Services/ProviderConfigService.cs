@@ -169,7 +169,10 @@ public class ProviderConfigService
             catch { /* mapping is best-effort; ApplyToConfig only trusts explicit entries */ }
 
             if (_loadedFromRedLeaf)
+            {
                 WriteCache(providersJson!, suiteConfigJson, capabilitiesJson);
+                Volatile.Write(ref _listingRefreshedAt, Environment.TickCount64);
+            }
         }
         catch (Exception ex)
         {
@@ -208,6 +211,56 @@ public class ProviderConfigService
         {
             // Keep the current default; the next call tries again.
         }
+    }
+
+    private long _listingRefreshedAt = long.MinValue;
+    private Task? _listingRefresh;
+    private readonly object _listingLock = new();
+
+    /// <summary>How long the default provider and ACP-extension status served by the listing stay fresh.</summary>
+    internal TimeSpan ListingFreshness { get; set; } = TimeSpan.FromSeconds(12);
+    /// <summary>Bound on the one call that finds no state ever refreshed.</summary>
+    internal TimeSpan ListingFirstLoadBound { get; set; } = TimeSpan.FromSeconds(3);
+
+    /// <summary>
+    /// Makes the default provider and the ACP-extension status current for a read-only listing
+    /// without waiting on RedLeaf in steady state: serves the current state, starts at most one
+    /// background refresh once the last one is older than <see cref="ListingFreshness"/>
+    /// (concurrent callers share it), and only the very first call, when nothing was ever
+    /// refreshed, waits, bounded by <see cref="ListingFirstLoadBound"/>.
+    /// </summary>
+    internal async Task RefreshForListingAsync(CancellationToken ct)
+    {
+        Task? running;
+        var primed = Volatile.Read(ref _listingRefreshedAt) != long.MinValue;
+        lock (_listingLock)
+        {
+            running = _listingRefresh;
+            if (running == null && (!primed
+                || Environment.TickCount64 - Volatile.Read(ref _listingRefreshedAt) >= (long)ListingFreshness.TotalMilliseconds))
+            {
+                running = _listingRefresh = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await Task.WhenAll(
+                            RefreshDefaultProviderAsync(TimeSpan.FromSeconds(2)),
+                            CheckAcpExtensionAsync(CancellationToken.None));
+                    }
+                    catch (Exception ex) { _log($"[ProviderConfig] Background listing refresh failed: {ex.Message}", null); }
+                    finally
+                    {
+                        // Stamped on failure too: a down RedLeaf is retried once per window, never per call.
+                        Volatile.Write(ref _listingRefreshedAt, Environment.TickCount64);
+                        lock (_listingLock) { _listingRefresh = null; }
+                    }
+                });
+            }
+            else if (running != null && primed) running = null;
+        }
+        if (running == null || primed) return;
+        try { await running.WaitAsync(ListingFirstLoadBound, ct); }
+        catch (TimeoutException) { }
     }
 
     /// <summary>True when <paramref name="json"/> is a readable suite-config listing (an empty one included).</summary>
@@ -490,8 +543,44 @@ public class ProviderConfigService
 
     internal void AttachAcp(IAcpProfiles client)
     {
-        client.CanLaunchAsync = CheckAcpExtensionAsync;
+        client.CanLaunchAsync = CheckAcpExtensionForLaunchAsync;
         _acp = client;
+    }
+
+    private long _launchOkAt = long.MinValue;
+    private string? _launchOkOwner;
+    private Task<bool>? _launchCheck;
+    /// <summary>A positive launch answer is reused this long; RedLeaf has no cheaper per-plugin read that carries the entity id and enabled status.</summary>
+    internal TimeSpan LaunchPositiveTtl { get; set; } = TimeSpan.FromSeconds(3);
+
+    /// <summary>
+    /// Launch gate: stays authoritative. Only a positive answer for the same owner is reused, for
+    /// <see cref="LaunchPositiveTtl"/>; a negative or failed one is never kept, and checks in
+    /// flight at the same time share one request.
+    /// </summary>
+    internal async Task<bool> CheckAcpExtensionForLaunchAsync(CancellationToken ct)
+    {
+        var owner = _acpOwner;
+        if (string.IsNullOrWhiteSpace(owner)) return false;
+        if (owner == Volatile.Read(ref _launchOkOwner) && _enabledAcpOwner == owner
+            && Environment.TickCount64 - Volatile.Read(ref _launchOkAt) < (long)LaunchPositiveTtl.TotalMilliseconds)
+            return true;
+        Task<bool> check;
+        lock (_listingLock)
+        {
+            check = _launchCheck ??= Task.Run(async () =>
+            {
+                try
+                {
+                    var ok = await CheckAcpExtensionAsync(CancellationToken.None);
+                    if (ok) { Volatile.Write(ref _launchOkOwner, owner); Volatile.Write(ref _launchOkAt, Environment.TickCount64); }
+                    else Volatile.Write(ref _launchOkOwner, null);
+                    return ok;
+                }
+                finally { lock (_listingLock) { _launchCheck = null; } }
+            });
+        }
+        return await check.WaitAsync(ct);
     }
 
     internal async Task<bool> CheckAcpExtensionAsync(CancellationToken ct)

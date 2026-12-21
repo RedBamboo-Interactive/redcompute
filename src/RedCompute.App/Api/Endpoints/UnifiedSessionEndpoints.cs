@@ -2819,9 +2819,8 @@ public static partial class UnifiedSessionEndpoints
                 return Error(503, "not_configured", "Provider and quality mode services are not available");
 
             // The default can change in RedLeaf (onboarding, Settings) after this process loaded it.
-            await Task.WhenAll(
-                _providerConfig.RefreshDefaultProviderAsync(TimeSpan.FromSeconds(2), ctx.RequestAborted),
-                _providerConfig.CheckAcpExtensionAsync(ctx.RequestAborted));
+            // Stale-while-revalidate: never waits on RedLeaf once state has loaded.
+            await _providerConfig.RefreshForListingAsync(ctx.RequestAborted);
             var defaultSlug = _providerConfig.DefaultProviderSlug;
             var entry = registry.Get("ai-session");
             var providers = FilterInferenceProviders(_providerConfig.GetAll(), _quality.GetAll())
