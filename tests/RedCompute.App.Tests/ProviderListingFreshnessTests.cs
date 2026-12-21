@@ -100,10 +100,9 @@ public sealed class ProviderListingFreshnessTests
     }
 
     [Fact]
-    public async Task A_failed_status_read_ends_a_cached_positive_launch_answer()
+    public async Task A_failing_redleaf_blocks_the_very_next_launch()
     {
         var (service, redleaf) = await LoadedAsync();
-        service.LaunchPositiveTtl = TimeSpan.FromMinutes(1);
         Assert.True(await service.CheckAcpExtensionForLaunchAsync(default));
         redleaf.Fail = true;
         Assert.False(await service.CheckAcpExtensionAsync(default)); // transient failure keeps the picker...
@@ -116,8 +115,7 @@ public sealed class ProviderListingFreshnessTests
         var (service, redleaf) = await LoadedAsync();
         Assert.True(await service.CheckAcpExtensionAsync(default));
         service.ListingFreshness = TimeSpan.Zero;
-        service.LaunchPositiveTtl = TimeSpan.FromMinutes(1);
-        Assert.True(await service.CheckAcpExtensionForLaunchAsync(default)); // caches the positive
+        Assert.True(await service.CheckAcpExtensionForLaunchAsync(default));
 
         redleaf.Disabled = true;
         var before = redleaf.PluginCalls;
@@ -128,19 +126,17 @@ public sealed class ProviderListingFreshnessTests
     }
 
     [Fact]
-    public async Task Launch_check_is_authoritative_negative_and_failed_answers_are_never_cached()
+    public async Task Launch_check_is_authoritative_and_never_reuses_an_answer()
     {
         var (service, redleaf) = await LoadedAsync();
-        service.LaunchPositiveTtl = TimeSpan.FromMinutes(1);
         redleaf.Fail = true;
         Assert.False(await service.CheckAcpExtensionForLaunchAsync(default));
         redleaf.Fail = false;
         Assert.True(await service.CheckAcpExtensionForLaunchAsync(default)); // not stuck on the failure
         Assert.Equal(2, redleaf.PluginCalls);
-        Assert.True(await service.CheckAcpExtensionForLaunchAsync(default)); // short positive reuse
-        Assert.Equal(2, redleaf.PluginCalls);
+        Assert.True(await service.CheckAcpExtensionForLaunchAsync(default)); // asks again each time
+        Assert.Equal(3, redleaf.PluginCalls);
 
-        service.LaunchPositiveTtl = TimeSpan.Zero; // expired: asks again, and a disabled answer blocks
         redleaf.Disabled = true;
         Assert.False(await service.CheckAcpExtensionForLaunchAsync(default));
         redleaf.Disabled = false;
@@ -151,7 +147,6 @@ public sealed class ProviderListingFreshnessTests
     public async Task Concurrent_launch_checks_share_one_request()
     {
         var (service, redleaf) = await LoadedAsync();
-        service.LaunchPositiveTtl = TimeSpan.Zero;
         redleaf.PluginDelay = TimeSpan.FromMilliseconds(400);
         var results = await Task.WhenAll(Enumerable.Range(0, 10).Select(_ => service.CheckAcpExtensionForLaunchAsync(default)));
         Assert.All(results, Assert.True);

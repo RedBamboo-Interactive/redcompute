@@ -547,52 +547,29 @@ public class ProviderConfigService
         _acp = client;
     }
 
-    private long _launchOkAt = long.MinValue;
-    private string? _launchOkOwner;
     private Task<bool>? _launchCheck;
-    /// <summary>A positive launch answer is reused this long; RedLeaf has no cheaper per-plugin read that carries the entity id and enabled status.</summary>
-    internal TimeSpan LaunchPositiveTtl { get; set; } = TimeSpan.FromSeconds(3);
 
     /// <summary>
-    /// Launch gate: stays authoritative. Only a positive answer for the same owner is reused, for
-    /// <see cref="LaunchPositiveTtl"/>; a negative or failed one is never kept, and checks in
-    /// flight at the same time share one request.
+    /// Launch gate: stays authoritative, so no answer is reused. A RedLeaf that starts failing or
+    /// disables the extension blocks the very next launch. Only checks that overlap in time share
+    /// one request (and so one answer, read after each caller asked).
     /// </summary>
     internal async Task<bool> CheckAcpExtensionForLaunchAsync(CancellationToken ct)
     {
-        var owner = _acpOwner;
-        if (string.IsNullOrWhiteSpace(owner)) return false;
-        if (owner == Volatile.Read(ref _launchOkOwner) && _enabledAcpOwner == owner && _lastAcpCheckEnabled
-            && Environment.TickCount64 - Volatile.Read(ref _launchOkAt) < (long)LaunchPositiveTtl.TotalMilliseconds)
-            return true;
+        if (string.IsNullOrWhiteSpace(_acpOwner)) return false;
         Task<bool> check;
         lock (_listingLock)
         {
             check = _launchCheck ??= Task.Run(async () =>
             {
-                try
-                {
-                    var ok = await CheckAcpExtensionAsync(CancellationToken.None);
-                    if (ok) { Volatile.Write(ref _launchOkOwner, owner); Volatile.Write(ref _launchOkAt, Environment.TickCount64); }
-                    else Volatile.Write(ref _launchOkOwner, null);
-                    return ok;
-                }
+                try { return await CheckAcpExtensionAsync(CancellationToken.None); }
                 finally { lock (_listingLock) { _launchCheck = null; } }
             });
         }
         return await check.WaitAsync(ct);
     }
 
-    // The latest status read said enabled. Any other outcome (disabled, failed, cancelled) ends
-    // the launch gate's positive reuse at once.
-    private volatile bool _lastAcpCheckEnabled;
-
-    internal async Task<bool> CheckAcpExtensionAsync(CancellationToken ct)
-    {
-        var ok = false;
-        try { return ok = await ReadAcpExtensionAsync(ct); }
-        finally { _lastAcpCheckEnabled = ok; }
-    }
+    internal Task<bool> CheckAcpExtensionAsync(CancellationToken ct) => ReadAcpExtensionAsync(ct);
 
     private async Task<bool> ReadAcpExtensionAsync(CancellationToken ct)
     {
