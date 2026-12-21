@@ -178,6 +178,7 @@ public sealed partial class VoicePipelineProvider : IPluginProvider, IVoiceRoomS
         };
         if (settings.Problem() is { } problem) throw new InvalidOperationException($"voice pipeline: {problem}");
         var (ttsProvider, voice) = ParseVoice(request.Voice, settings);
+        settings = settings with { TtsProvider = ttsProvider };
 
         if (!_slots.TryAcquire(settings.MaxSessions)) throw new VoicePipelineBusyException(settings.MaxSessions);
         IVoicePeer? peer = null;

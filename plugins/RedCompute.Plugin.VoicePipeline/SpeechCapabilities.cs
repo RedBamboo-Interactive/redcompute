@@ -218,7 +218,8 @@ internal sealed class SpeechCapabilities
             ["language"] = language ?? _settings.TtsLanguage,
             ["stream"] = true,
         };
-        if ((_ttsProvider is "tts-local" or "local-wsl" or "elevenlabs") && emotion != VoiceEmotion.Neutral)
+        if (emotion != VoiceEmotion.Neutral &&
+            (_ttsProvider == "elevenlabs" || (_ttsProvider is "tts-local" or "local-wsl" && emotion.ReactionTag() is null)))
             parameters["emotion"] = emotion.ToString().ToLowerInvariant();
         var invocation = new EphemeralInvocation
         {

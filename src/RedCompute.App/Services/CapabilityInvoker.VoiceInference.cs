@@ -12,11 +12,12 @@ public sealed partial class CapabilityInvoker
     private const string VoiceHandoff = "__LEAF_DELEGATE__";
     private const string VoiceListen = "__LEAF_LISTEN__";
     private const string VoiceEmotionPrefix = "__LEAF_EMOTION__:";
-    private static readonly string[] VoiceEmotions = Enum.GetNames<VoiceEmotion>().Select(name => name.ToLowerInvariant()).ToArray();
-    private const string CodexEmotionOutput = """
-        On a separate final line write __LEAF_EMOTION__: followed by one of neutral,
-        excited, happy, sad, angry, sarcastic, curious, or confident. Choose the emotional
-        delivery for the words you wrote. This line is metadata and is never read aloud.
+    private static readonly Dictionary<string, VoiceEmotion> VoiceEmotions = Enum.GetValues<VoiceEmotion>()
+        .ToDictionary(cue => JsonNamingPolicy.SnakeCaseLower.ConvertName(cue.ToString()));
+    private static readonly string CodexEmotionOutput = $"""
+        For a spoken reply, put {VoiceEmotionPrefix} followed by one value on a separate final line.
+        Default to neutral. Select a voice reaction only when the voice prompt offers it.
+        Allowed values: {string.Join(", ", VoiceEmotions.Keys)}. The cue line is metadata.
         """;
     private const int MaxDeliveryChars = 640;
     // The speaking prompt carries the persona (up to 3,000 characters) and the live call context.
@@ -49,7 +50,7 @@ public sealed partial class CapabilityInvoker
             {"type":"object","additionalProperties":false,"required":["route","text"],"properties":{
               "route":{"type":"string","enum":["speak","delegate","listen"]},
               "text":{"type":"string","maxLength":{{{maxLength}}}},
-              "emotion":{"type":"string","enum":{{{JsonSerializer.Serialize(VoiceEmotions)}}}}
+              "emotion":{"type":"string","enum":{{{JsonSerializer.Serialize(VoiceEmotions.Keys)}}}}
             }}
             """);
         if (!ResponseSchema.TryParse(json.RootElement, out var schema, out _))
@@ -235,15 +236,14 @@ public sealed partial class CapabilityInvoker
 
         var value = text[(marker + VoiceEmotionPrefix.Length)..].Trim();
         // An inline marker is metadata only when it ends in a recognized emotion.
-        if (marker > 0 && text[marker - 1] != '\n' && Array.IndexOf(VoiceEmotions, value) < 0)
+        if (marker > 0 && text[marker - 1] != '\n' && !VoiceEmotions.ContainsKey(value))
             return (text, VoiceEmotion.Neutral);
 
         return (text[..marker].TrimEnd(), ParseVoiceEmotion(value));
     }
 
     private static VoiceEmotion ParseVoiceEmotion(string? value)
-        => Array.IndexOf(VoiceEmotions, value) >= 0 && Enum.TryParse<VoiceEmotion>(value, ignoreCase: true, out var emotion)
-            ? emotion : VoiceEmotion.Neutral;
+        => value is not null && VoiceEmotions.TryGetValue(value, out var emotion) ? emotion : VoiceEmotion.Neutral;
 
     private static bool IsPlainVoiceText(string text, int maximumLength)
         => text.Length > 0 && text.Length <= maximumLength && text[0] is not ('{' or '[')

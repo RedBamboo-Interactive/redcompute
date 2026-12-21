@@ -64,6 +64,8 @@ public sealed class EphemeralInvokerTests
     [Theory]
     [InlineData("Hi there.\n__LEAF_EMOTION__:happy", "Hi there.", null, VoiceEmotion.Happy)]
     [InlineData("Glad to hear it. __LEAF_EMOTION__: happy", "Glad to hear it.", null, VoiceEmotion.Happy)]
+    [InlineData("That's good.\n__LEAF_EMOTION__:chuckles", "That's good.", null, VoiceEmotion.Chuckles)]
+    [InlineData("One thing.\n__LEAF_EMOTION__: clears_throat", "One thing.", null, VoiceEmotion.ClearsThroat)]
     [InlineData("I hear you. __LEAF_EMOTION__: neutral", "I hear you.", null, VoiceEmotion.Neutral)]
     [InlineData("__LEAF_DELEGATE__\r\nI’ll check.\r\n__LEAF_EMOTION__:curious", null, "I’ll check.", VoiceEmotion.Curious)]
     [InlineData("Hi there.\n__LEAF_EMOTION__:unsupported", "Hi there.", null, VoiceEmotion.Neutral)]

@@ -1873,7 +1873,9 @@ internal sealed class PipelineSession
             ct.ThrowIfCancellationRequested();
             if (!any) throw new TtsFailure("tts_no_audio");
             _ttsFailStreak = 0;
-            if (i + 1 < sentences.Count) current = StartSentence(sentences[i + 1], item.Voice, item.Language, ct, emotion: item.Emotion);
+            if (i + 1 < sentences.Count)
+                current = StartSentence(sentences[i + 1], item.Voice, item.Language, ct,
+                    emotion: item.Emotion.ReactionTag() is null ? item.Emotion : VoiceEmotion.Neutral);
             Interlocked.Increment(ref _sentences);
             var final = i == sentences.Count - 1;
             if (item.Delta || final)
@@ -1916,7 +1918,8 @@ internal sealed class PipelineSession
         lock (_state)
         {
             if (!item.Delta || item.Epoch != _epoch || item.Cts.IsCancellationRequested || IsClosing) return;
-            Emit("session.avatar.cue", captionId: item.CaptionId, speechId: item.CaptionId, emotion: item.Emotion);
+            Emit("session.avatar.cue", captionId: item.CaptionId, speechId: item.CaptionId,
+                emotion: item.Emotion.ReactionTag() is null ? item.Emotion : VoiceEmotion.Neutral);
         }
     }
 

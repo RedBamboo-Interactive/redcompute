@@ -55,6 +55,26 @@ public enum VoiceEmotion
     Sarcastic,
     Curious,
     Confident,
+    Chuckles,
+    Laughs,
+    Sighs,
+    Exhales,
+    ClearsThroat,
+    Gasps,
+}
+
+public static class VoiceReactionTags
+{
+    public static string? ReactionTag(this VoiceEmotion cue) => cue switch
+    {
+        VoiceEmotion.Chuckles => "chuckles",
+        VoiceEmotion.Laughs => "laughs",
+        VoiceEmotion.Sighs => "sighs",
+        VoiceEmotion.Exhales => "exhales",
+        VoiceEmotion.ClearsThroat => "clears throat",
+        VoiceEmotion.Gasps => "gasps",
+        _ => null,
+    };
 }
 
 /// <summary>A verified routing decision. Null speech delegates the utterance to the discussion.</summary>

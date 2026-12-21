@@ -75,9 +75,13 @@ public class TtsElevenLabsProvider : IPluginProvider, ICustomEndpointProvider, I
 
         // Only models with audio-tag support receive delivery cues. Flash still gets plain speech.
         var emotion = parameters.GetValueOrDefault("emotion")?.ToString();
-        if (_liveModel is "eleven_v3" or "eleven_v4" or "eleven_v4_turbo"
-            && emotion is "excited" or "happy" or "sad" or "angry" or "sarcastic" or "curious" or "confident")
-            text = $"[{emotion}] {text}";
+        if (_liveModel is "eleven_v3" or "eleven_v4" or "eleven_v4_turbo")
+        {
+            var tag = emotion is "excited" or "happy" or "sad" or "angry" or "sarcastic" or "curious" or "confident"
+                ? emotion
+                : Enum.TryParse<VoiceEmotion>(emotion, ignoreCase: true, out var cue) ? cue.ReactionTag() : null;
+            if (tag is not null) text = $"[{tag}] {text}";
+        }
 
         using var request = new HttpRequestMessage(HttpMethod.Post, target)
         {

@@ -36,10 +36,15 @@ public sealed class ElevenLabsLiveSpeechTests
         Assert.Equal("audio/mpeg", provider.OutputSchema.ContentType);
     }
 
-    [Fact]
-    public async Task Configured_tag_capable_model_gets_the_delivery_hint()
+    [Theory]
+    [InlineData("happy", "[happy] Fixture speech.")]
+    [InlineData("chuckles", "[chuckles] Fixture speech.")]
+    [InlineData("clearsthroat", "[clears throat] Fixture speech.")]
+    [InlineData("neutral", "Fixture speech.")]
+    [InlineData("unknown", "Fixture speech.")]
+    public async Task Configured_tag_capable_model_gets_only_supported_delivery_hints(string cue, string expectedText)
     {
-        var handler = new LiveSpeechHandler("audio/pcm", "[happy] Fixture speech.");
+        var handler = new LiveSpeechHandler("audio/pcm", expectedText);
         var config = Config("https://api.elevenlabs.io:443");
         config.Extra = new() { ["liveModel"] = "eleven_v4_turbo" };
         await using var provider = new TtsElevenLabsProvider(config, "tts", _ => { }, new HttpClient(handler));
@@ -47,7 +52,7 @@ public sealed class ElevenLabsLiveSpeechTests
         {
             ["voice"] = "FixtureVoice",
             ["text"] = "Fixture speech.",
-            ["emotion"] = "happy",
+            ["emotion"] = cue,
         }, default);
         Assert.True(response.IsSuccessStatusCode);
         Assert.Equal("eleven_v4_turbo", handler.Model);

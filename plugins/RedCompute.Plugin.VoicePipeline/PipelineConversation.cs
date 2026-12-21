@@ -175,6 +175,12 @@ internal sealed class PipelineConversation : IAsyncDisposable
             "liveportrait" => "This call uses LivePortrait. Your reply emotion drives facial expression. Choose happy for a smile. You cannot see the rendered result.",
             _ => "",
         };
+        var reactions = settings.TtsProvider == "elevenlabs" ? """
+            For a brief vocal reaction, choose one cue when it naturally fits the immediate exchange.
+            Use chuckles for mild amusement, laughs for genuine laughter, sighs or exhales for a brief
+            release of tension, clears_throat for a natural reset, and gasps for real surprise.
+            Put the cue in delivery metadata and keep the spoken line in plain words.
+            """ : "";
         return $"""
 
             Voice persona:
@@ -182,7 +188,12 @@ internal sealed class PipelineConversation : IAsyncDisposable
             {_mood}
 
             Speak in {settings.TtsLanguage} and preserve original-language quotations. Use plain spoken words and punctuation.
-            A brief "Oh" or "Hmm" is fine when it fits. Skip bracketed performance directions, markup, citations and URLs.
+            Default to neutral for ordinary conversation, including friendly sign-offs, minor good news,
+            acknowledgments, and updates. Let the words carry everyday warmth. Save strong emotional
+            delivery for when the person asks for it or the moment clearly warrants it.
+            Keep speech clear and relaxed, with supported sentence endings. Avoid a breathy or creaky delivery.
+            A brief "Oh", "Hmm", or "Mmh" is fine when it fits. Skip bracketed performance directions, markup, citations and URLs.
+            {reactions}
             {avatar}
             """;
     }
