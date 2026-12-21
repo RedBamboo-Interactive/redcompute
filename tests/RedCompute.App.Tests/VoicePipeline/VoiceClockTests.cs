@@ -53,11 +53,13 @@ public sealed class VoiceClockTests
         var (first, _) = await TurnAsync(conversation, calls);
         clock.Advance(TimeSpan.FromMinutes(7));
         var (second, _) = await TurnAsync(conversation, calls);
-        Assert.Contains("Now: Monday 21 December 2026, 20:16 (Europe/Zurich). This call started at 20:16. "
+        Assert.Contains("Now: Monday 21 December 2026, 20:16 (local time). This call started at 20:16. "
             + "The discussion before this call ended at 18:36, 1 h 40 min earlier.", first);
-        Assert.Contains("Now: Monday 21 December 2026, 20:23 (Europe/Zurich). This call started at 20:16. "
+        Assert.Contains("Now: Monday 21 December 2026, 20:23 (local time). This call started at 20:16. "
             + "The discussion before this call ended at 18:36, 1 h 40 min earlier.", second);
-        Assert.Contains("Activities mentioned in earlier turns may already be over. Do not assume they are still happening.", second);
+        Assert.Contains("Everything before this call is 1 h 40 min old. Treat it as the past: what the person said they were about "
+            + "to do has most likely happened since. Never talk about it as if it were happening now; ask how it went, or leave it.", second);
+        Assert.DoesNotContain("Europe/", second);
     }
 
     [Theory]
@@ -109,14 +111,70 @@ public sealed class VoiceClockTests
         var calls = new FakeCalls();
         await using var conversation = Make(calls, new(CallStart), future ? CallStart.AddMinutes(5) : null);
         var (system, _) = await TurnAsync(conversation, calls);
-        Assert.Contains("Now: Monday 21 December 2026, 20:16 (Europe/Zurich). This call started at 20:16.", system);
+        Assert.Contains("Now: Monday 21 December 2026, 20:16 (local time). This call started at 20:16.", system);
         Assert.DoesNotContain("The discussion before this call ended", system);
     }
 
+    private const string MildRule = "Activities mentioned in earlier turns may already be over. Do not assume they are still happening.";
+    private static readonly VoiceHistoryMessage[] Seed =
+    [
+        new("user", "Thank you, Nova. I'm going to start cooking."),
+        new("assistant", "Hope cooking feels easier than wrestling that tree."),
+    ];
+
     [Fact]
-    public void The_zone_name_is_the_iana_id()
+    public async Task An_old_history_gets_one_boundary_marker_between_the_seed_and_the_first_call_turn()
     {
-        Assert.Equal("Europe/Zurich", PipelineConversation.ZoneName(Zurich));
+        var calls = new FakeCalls();
+        await using var conversation = Make(calls, new(CallStart), CallStart.AddMinutes(-100).AddSeconds(-22), Seed);
+        conversation.Remember("user", "Hello Nova.");
+        var (system, messages) = await TurnAsync(conversation, calls);
+        Assert.Equal(
+        [
+            "Thank you, Nova. I'm going to start cooking.",
+            "Hope cooking feels easier than wrestling that tree.",
+            "[Earlier conversation above, last message at 18:36. This voice call started at 20:16, 1 h 40 min later.]",
+            "Hello Nova.",
+            "How is it going?",
+        ], messages.Select(m => m.Content));
+        Assert.Equal("user", messages[2].Role);
+        Assert.DoesNotContain(MildRule, system);
+    }
+
+    [Fact]
+    public async Task The_marker_names_the_date_when_the_history_is_from_another_day()
+    {
+        var calls = new FakeCalls();
+        await using var conversation = Make(calls, new(CallStart), new(2026, 12, 19, 21, 37, 0, TimeSpan.Zero), Seed);
+        var (_, messages) = await TurnAsync(conversation, calls);
+        Assert.Equal("[Earlier conversation above, last message on Saturday 19 December at 22:37. This voice call started at 20:16, 1 day 21 h later.]",
+            messages[2].Content);
+    }
+
+    [Theory]
+    [InlineData(14)]
+    [InlineData(-1)] // no end time
+    public async Task A_recent_or_unknown_history_has_no_marker_and_keeps_the_mild_rule(int minutes)
+    {
+        var calls = new FakeCalls();
+        await using var conversation = Make(calls, new(CallStart), minutes < 0 ? null : CallStart.AddMinutes(-minutes), Seed);
+        var (system, messages) = await TurnAsync(conversation, calls);
+        Assert.Equal(3, messages.Count);
+        Assert.DoesNotContain(messages, m => m.Content.StartsWith("[Earlier conversation", StringComparison.Ordinal));
+        Assert.Contains(MildRule, system);
+        Assert.DoesNotContain("old. Treat it as the past", system);
+    }
+
+    [Fact]
+    public async Task The_marker_is_not_work_context_nor_the_prior_recap_turn()
+    {
+        var calls = new FakeCalls();
+        IReadOnlyList<VoiceHistoryMessage>? classified = null;
+        calls.Decide = (messages, _) => { classified = messages; return Task.FromResult<VoiceConversationDecision?>(null); };
+        await using var conversation = Make(calls, new(CallStart), CallStart.AddHours(-2), Seed);
+        await conversation.ChooseWorkAsync(["Check the weather."], null, CancellationToken.None);
+        Assert.NotNull(classified);
+        Assert.DoesNotContain(classified!, m => m.Content.StartsWith("[Earlier conversation", StringComparison.Ordinal));
     }
 
     [Theory]
@@ -146,7 +204,8 @@ public sealed class VoiceClockTests
         ];
         await using var conversation = Make(calls, clock, new(2026, 12, 21, 17, 36, 23, TimeSpan.Zero), history);
         var (system, messages) = await TurnAsync(conversation, calls);
-        Assert.Equal(3, messages.Count);
+        Assert.Equal(4, messages.Count);
+        Assert.StartsWith("[Earlier conversation above, last message at 18:36.", messages[2].Content);
         var directory = Path.Combine(AppContext.BaseDirectory, "voice-clock-fixture");
         Directory.CreateDirectory(directory);
         var path = Path.Combine(directory, "fast-reply-2026-12-21T2016.json");

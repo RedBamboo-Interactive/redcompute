@@ -171,6 +171,13 @@ internal sealed class PipelineConversation : IAsyncDisposable
             """;
         foreach (var message in (request.InitialHistory ?? []).TakeLast(RecentLimit))
             if (message.Role is "user" or "assistant") Remember(message.Role, message.Content);
+        if (HistoryIsStale && _recent.Count > 0)
+        {
+            var zone = _time.LocalTimeZone;
+            var started = TimeZoneInfo.ConvertTime(_callStartedAt, zone);
+            Remember("user", $"{BoundaryPrefix}last message {EndedPhrase(_historyEndedAt!.Value)}. This voice call started at "
+                + $"{started.ToString("HH:mm", Invariant)}, {FormatGap(_callStartedAt - _historyEndedAt.Value)} later.]");
+        }
     }
 
     private string Delivery(VoicePipelineSettings? settings)
@@ -280,6 +287,25 @@ internal sealed class PipelineConversation : IAsyncDisposable
         get { lock (_gate) return _activityRevision > _reactedRevision; }
     }
 
+    private const string BoundaryPrefix = "[Earlier conversation above, ";
+    private static readonly TimeSpan StaleHistory = TimeSpan.FromMinutes(15);
+
+    private static bool IsBoundary(VoiceHistoryMessage message)
+        => message.Role == "user" && message.Content.StartsWith(BoundaryPrefix, StringComparison.Ordinal);
+
+    /// <summary>When the seeded history ended, in words, with the date when it is not the same local day as the call start.</summary>
+    private string EndedPhrase(DateTimeOffset ended)
+    {
+        var zone = _time.LocalTimeZone;
+        var last = TimeZoneInfo.ConvertTime(ended, zone);
+        var started = TimeZoneInfo.ConvertTime(_callStartedAt, zone);
+        return _callStartedAt - ended >= TimeSpan.FromDays(1) || last.Date != started.Date
+            ? last.ToString("'on' dddd d MMMM 'at' HH:mm", Invariant)
+            : last.ToString("'at' HH:mm", Invariant);
+    }
+
+    private bool HistoryIsStale => _historyEndedAt is { } ended && _callStartedAt - ended >= StaleHistory;
+
     /// <summary>The wall clock for this turn, computed fresh from the call's time provider.</summary>
     private string ClockView()
     {
@@ -288,26 +314,22 @@ internal sealed class PipelineConversation : IAsyncDisposable
         var started = TimeZoneInfo.ConvertTime(_callStartedAt, zone);
         var view = new StringBuilder();
         view.Append("Now: ").Append(now.ToString("dddd d MMMM yyyy, HH:mm", Invariant))
-            .Append(" (").Append(ZoneName(zone)).Append("). This call started at ")
-            .Append(started.ToString("HH:mm", Invariant)).Append('.');
+            .Append(" (local time). This call started at ").Append(started.ToString("HH:mm", Invariant)).Append('.');
         if (_historyEndedAt is { } ended)
         {
-            var last = TimeZoneInfo.ConvertTime(ended, zone);
             var gap = _callStartedAt - ended;
-            view.Append(" The discussion before this call ended ")
-                .Append(gap >= TimeSpan.FromDays(1) || last.Date != started.Date
-                    ? last.ToString("'on' dddd d MMMM 'at' HH:mm", Invariant)
-                    : last.ToString("'at' HH:mm", Invariant))
+            view.Append(" The discussion before this call ended ").Append(EndedPhrase(ended))
                 .Append(", ").Append(FormatGap(gap)).Append(" earlier.");
+            if (HistoryIsStale)
+                return view.Append($"\nEverything before this call is {FormatGap(gap)} old. Treat it as the past: what the person said "
+                    + "they were about to do has most likely happened since. Never talk about it as if it were happening now; "
+                    + "ask how it went, or leave it.").ToString();
         }
         view.Append("\nActivities mentioned in earlier turns may already be over. Do not assume they are still happening.");
         return view.ToString();
     }
 
     private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
-
-    internal static string ZoneName(TimeZoneInfo zone)
-        => TimeZoneInfo.TryConvertWindowsIdToIanaId(zone.Id, out var iana) && iana is { Length: > 0 } ? iana : zone.Id;
 
     internal static string FormatGap(TimeSpan gap)
     {
@@ -347,7 +369,7 @@ internal sealed class PipelineConversation : IAsyncDisposable
             _reactedRevision = _activityRevision; // this decision sees the current activity
         }
         var requiresMemory = ActivityRecap.IsMatch(text)
-            || (RecapChallenge.IsMatch(text) && messages.SkipLast(1).LastOrDefault(message => message.Role == "user")
+            || (RecapChallenge.IsMatch(text) && messages.SkipLast(1).LastOrDefault(message => message.Role == "user" && !IsBoundary(message))
                 is { Content: var prior } && ActivityRecap.IsMatch(prior));
         var system = _system + Delivery(settings) + view;
         if (earlierTurns is { Count: > 0 })
@@ -393,7 +415,7 @@ internal sealed class PipelineConversation : IAsyncDisposable
             """;
         VoiceHistoryMessage[] messages;
         lock (_gate)
-            messages = [.. _recent.TakeLast(6), new("user", string.Join("\n", utterances.Select(
+            messages = [.. _recent.Where(message => !IsBoundary(message)).TakeLast(6), new("user", string.Join("\n", utterances.Select(
                 (utterance, index) => $"{index + 1}. {Bound(utterance, Math.Max(1, 1_350 / utterances.Count))}")))];
         var system = instructions + "\nActive task, for reference only: " + (activeTask is null ? "none" : Bound(activeTask, 600));
         // Work classification runs independently of the spoken reply and can wait for a cold provider call.
