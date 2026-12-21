@@ -146,6 +146,7 @@ public static partial class VoiceSessionEndpoints
                         AvatarMode = avatarMode,
                         TalkPersona = String(body, "talkPersona"),
                         TalkMood = String(body, "talkMood"),
+                        TalkHistoryEndedAt = HistoryEndedAt(body),
                         TalkContinuity = History(body, "talkContinuity"),
                         AcceptsParallelConversation = body.TryGetProperty("acceptsParallelConversation", out var parallel)
                             && parallel.ValueKind == JsonValueKind.True,
@@ -429,6 +430,12 @@ public static partial class VoiceSessionEndpoints
         return ComputeResourceAccess.CanReadSession(context, session,
             session.Confidential && session.JobId is { } jobId ? jobs?.GetJob(jobId) : null);
     }
+
+    /// <summary>The optional ISO 8601 <c>talkHistoryEndedAt</c>; anything unparseable is absent.</summary>
+    internal static DateTimeOffset? HistoryEndedAt(JsonElement body)
+        => String(body, "talkHistoryEndedAt") is { } text
+            && DateTimeOffset.TryParse(text, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AssumeUniversal, out var at) ? at : null;
 
     private static string? String(JsonElement element, string name)
         => element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value)

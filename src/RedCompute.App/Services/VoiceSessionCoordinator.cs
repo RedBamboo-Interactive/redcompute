@@ -50,6 +50,7 @@ public sealed record VoiceSessionStart(
     internal string? AvatarMode { get; init; }
     internal string? TalkPersona { get; init; }
     internal string? TalkMood { get; init; }
+    internal DateTimeOffset? TalkHistoryEndedAt { get; init; }
     internal IReadOnlyList<VoiceHistoryMessage>? TalkContinuity { get; init; }
     internal bool AcceptsParallelConversation { get; init; }
     internal VoiceInferenceTarget? TalkInferenceTarget { get; init; }
@@ -305,6 +306,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                     AvatarMode = request.AvatarMode,
                     TalkPersona = request.TalkPersona,
                     TalkMood = request.TalkMood,
+                    TalkHistoryEndedAt = request.TalkHistoryEndedAt,
                     TalkContinuity = parallelConversation ? request.TalkContinuity : null,
                     AcceptsExactTurnResults = exactResults,
                     ParallelConversation = parallelConversation,

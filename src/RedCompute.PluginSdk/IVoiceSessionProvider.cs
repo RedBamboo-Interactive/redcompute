@@ -24,6 +24,8 @@ public sealed record VoiceSessionCreateRequest(
     public string? AvatarMode { get; init; }
     public string? TalkPersona { get; init; }
     public string? TalkMood { get; init; }
+    /// <summary>When the last turn of <see cref="InitialHistory"/> happened; null when unknown or there is no history.</summary>
+    public DateTimeOffset? TalkHistoryEndedAt { get; init; }
     public IReadOnlyList<VoiceHistoryMessage>? TalkContinuity { get; init; }
     public bool AcceptsExactTurnResults { get; init; }
     public bool ParallelConversation { get; init; }

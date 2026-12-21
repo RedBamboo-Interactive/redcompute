@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text;
 using System.Text.RegularExpressions;
 using RedCompute.Plugin.VoicePipeline.Text;
 using RedCompute.PluginSdk;
@@ -58,6 +60,8 @@ internal sealed class PipelineConversation : IAsyncDisposable
     private readonly VoiceCallAuthorization _authorization;
     private readonly int _timeoutMs;
     private readonly TimeProvider _time;
+    private readonly DateTimeOffset _callStartedAt;
+    private readonly DateTimeOffset? _historyEndedAt;
     private readonly string _persona;
     private readonly string? _mood;
     private readonly bool _parallelConversation;
@@ -82,6 +86,9 @@ internal sealed class PipelineConversation : IAsyncDisposable
     {
         _calls = calls;
         _time = time ?? TimeProvider.System;
+        _callStartedAt = _time.GetUtcNow();
+        // A stamp later than the call's start cannot be the end of earlier history: treat it as absent.
+        _historyEndedAt = request.TalkHistoryEndedAt is { } ended && ended <= _callStartedAt ? ended : null;
         _authorization = request.CallAuthorization!;
         _timeoutMs = settings.ConversationTimeoutMs;
         _persona = Bound(request.TalkPersona ?? request.Instructions, 3_000);
@@ -273,9 +280,50 @@ internal sealed class PipelineConversation : IAsyncDisposable
         get { lock (_gate) return _activityRevision > _reactedRevision; }
     }
 
+    /// <summary>The wall clock for this turn, computed fresh from the call's time provider.</summary>
+    private string ClockView()
+    {
+        var zone = _time.LocalTimeZone;
+        var now = TimeZoneInfo.ConvertTime(_time.GetUtcNow(), zone);
+        var started = TimeZoneInfo.ConvertTime(_callStartedAt, zone);
+        var view = new StringBuilder();
+        view.Append("Now: ").Append(now.ToString("dddd d MMMM yyyy, HH:mm", Invariant))
+            .Append(" (").Append(ZoneName(zone)).Append("). This call started at ")
+            .Append(started.ToString("HH:mm", Invariant)).Append('.');
+        if (_historyEndedAt is { } ended)
+        {
+            var last = TimeZoneInfo.ConvertTime(ended, zone);
+            var gap = _callStartedAt - ended;
+            view.Append(" The discussion before this call ended ")
+                .Append(gap >= TimeSpan.FromDays(1) || last.Date != started.Date
+                    ? last.ToString("'on' dddd d MMMM 'at' HH:mm", Invariant)
+                    : last.ToString("'at' HH:mm", Invariant))
+                .Append(", ").Append(FormatGap(gap)).Append(" earlier.");
+        }
+        view.Append("\nActivities mentioned in earlier turns may already be over. Do not assume they are still happening.");
+        return view.ToString();
+    }
+
+    private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
+
+    internal static string ZoneName(TimeZoneInfo zone)
+        => TimeZoneInfo.TryConvertWindowsIdToIanaId(zone.Id, out var iana) && iana is { Length: > 0 } ? iana : zone.Id;
+
+    internal static string FormatGap(TimeSpan gap)
+    {
+        var minutes = (long)gap.TotalMinutes;
+        if (minutes < 1) return "moments";
+        if (minutes < 60) return $"{minutes} min";
+        var hours = minutes / 60;
+        if (hours < 24) return minutes % 60 == 0 ? $"{hours} h" : $"{hours} h {minutes % 60} min";
+        var days = hours / 24;
+        var text = $"{days} {(days == 1 ? "day" : "days")}";
+        return hours % 24 == 0 ? text : $"{text} {hours % 24} h";
+    }
+
     private string LiveView(int pendingDelegations, bool earlierStillRecognizing)
     {
-        var view = $"\nYour tasks in progress on this call: {pendingDelegations}.";
+        var view = "\n" + ClockView() + $"\nYour tasks in progress on this call: {pendingDelegations}.";
         if (earlierStillRecognizing)
             view += "\nAn earlier remark from the person is still being recognized. You heard them; its words are not in yet.";
         if (_activity.Count > 0)
