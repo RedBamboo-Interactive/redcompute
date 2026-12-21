@@ -562,7 +562,7 @@ public class ProviderConfigService
     {
         var owner = _acpOwner;
         if (string.IsNullOrWhiteSpace(owner)) return false;
-        if (owner == Volatile.Read(ref _launchOkOwner) && _enabledAcpOwner == owner
+        if (owner == Volatile.Read(ref _launchOkOwner) && _enabledAcpOwner == owner && _lastAcpCheckEnabled
             && Environment.TickCount64 - Volatile.Read(ref _launchOkAt) < (long)LaunchPositiveTtl.TotalMilliseconds)
             return true;
         Task<bool> check;
@@ -583,7 +583,18 @@ public class ProviderConfigService
         return await check.WaitAsync(ct);
     }
 
+    // The latest status read said enabled. Any other outcome (disabled, failed, cancelled) ends
+    // the launch gate's positive reuse at once.
+    private volatile bool _lastAcpCheckEnabled;
+
     internal async Task<bool> CheckAcpExtensionAsync(CancellationToken ct)
+    {
+        var ok = false;
+        try { return ok = await ReadAcpExtensionAsync(ct); }
+        finally { _lastAcpCheckEnabled = ok; }
+    }
+
+    private async Task<bool> ReadAcpExtensionAsync(CancellationToken ct)
     {
         var owner = _acpOwner;
         if (string.IsNullOrWhiteSpace(owner)) return false;

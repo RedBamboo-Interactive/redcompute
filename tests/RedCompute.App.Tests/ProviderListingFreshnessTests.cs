@@ -89,9 +89,25 @@ public sealed class ProviderListingFreshnessTests
         var redleaf = new SlowRedLeaf { PluginDelay = TimeSpan.FromSeconds(5) };
         var service = new ProviderConfigService(new RedComputeConfig { RedLeafUrl = "http://redleaf.test" },
             (_, _) => { }, new HttpClient(redleaf)) { ListingFirstLoadBound = TimeSpan.FromMilliseconds(300) };
+        redleaf.PluginDelay = TimeSpan.Zero;
+        Assert.True(await service.InitialSyncAsync());
+        typeof(ProviderConfigService).GetField("_listingRefreshedAt", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .SetValue(service, long.MinValue); // as if no listing refresh had ever completed
+        redleaf.PluginDelay = TimeSpan.FromSeconds(5);
         var sw = Stopwatch.StartNew();
         await service.RefreshForListingAsync(default);
         Assert.InRange(sw.ElapsedMilliseconds, 250, 2000);
+    }
+
+    [Fact]
+    public async Task A_failed_status_read_ends_a_cached_positive_launch_answer()
+    {
+        var (service, redleaf) = await LoadedAsync();
+        service.LaunchPositiveTtl = TimeSpan.FromMinutes(1);
+        Assert.True(await service.CheckAcpExtensionForLaunchAsync(default));
+        redleaf.Fail = true;
+        Assert.False(await service.CheckAcpExtensionAsync(default)); // transient failure keeps the picker...
+        Assert.False(await service.CheckAcpExtensionForLaunchAsync(default)); // ...never the launch
     }
 
     [Fact]
@@ -104,8 +120,10 @@ public sealed class ProviderListingFreshnessTests
         Assert.True(await service.CheckAcpExtensionForLaunchAsync(default)); // caches the positive
 
         redleaf.Disabled = true;
+        var before = redleaf.PluginCalls;
         await service.RefreshForListingAsync(default);
-        await WaitAsync(() => service.LocalAcp is null);
+        await WaitAsync(() => redleaf.PluginCalls == before + 1);
+        await Task.Delay(150); // the check completes after its request
         Assert.False(await service.CheckAcpExtensionForLaunchAsync(default));
     }
 
