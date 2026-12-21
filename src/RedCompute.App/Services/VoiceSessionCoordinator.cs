@@ -4,6 +4,7 @@ using System.Net.Http;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using RedCompute.App.Data;
 using RedCompute.Core.Jobs;
 using RedCompute.PluginSdk;
 
@@ -52,6 +53,8 @@ public sealed record VoiceSessionStart(
     internal IReadOnlyList<VoiceHistoryMessage>? TalkContinuity { get; init; }
     internal bool AcceptsParallelConversation { get; init; }
     internal VoiceInferenceTarget? TalkInferenceTarget { get; init; }
+    /// <summary>The provider's name under the voice-session capability (what <c>/status</c> lists), for the call record.</summary>
+    internal string? CapabilityProviderName { get; init; }
 }
 
 public enum VoiceBackendUpdateOutcome
@@ -149,7 +152,26 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         public required SessionCallAuthorization CallAuthorization { get; init; }
         public VoiceInferenceTarget? InferenceTarget { get; init; }
         public bool ParallelConversation { get; init; }
+        /// <summary>The provider as the call record names it: its key under the voice-session capability.</summary>
+        public required string RecordProvider { get; init; }
+        public string? OriginApp { get; init; }
+        /// <summary>Why the coordinator is closing it, set once by the close that moved it to closing.</summary>
+        public string? CloseReason { get; set; }
+        /// <summary>The last error the provider reported; unlike <see cref="ErrorCode"/>, never a coordinator reason.</summary>
+        public string? ProviderErrorCode { get; set; }
+        /// <summary>Set once, by the terminal call record: nothing is recorded for the call after it.</summary>
+        public int RecordEnded;
+        public DateTimeOffset RecordedActivityAt { get; set; }
     }
+
+    /// <summary>
+    /// Where each call's content-free record goes (<see cref="VoiceCallRecordStore"/>): written at admission,
+    /// connection, delegation and provider error, and exactly once at the end with its reason. Null records nothing.
+    /// </summary>
+    internal IVoiceCallRecorder? Records { get; init; }
+
+    /// <summary>How often an open call's last activity is refreshed in its record, for <c>host_restart</c>.</summary>
+    internal static readonly TimeSpan ActivityRecordInterval = TimeSpan.FromSeconds(15);
 
     public event Action<string>? SessionEnded;
 
@@ -264,8 +286,12 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
             PendingSolHandoffs = exactResults ? new(StringComparer.Ordinal) : null,
             CreatedAt = now,
             LastActivityAt = now,
+            RecordProvider = string.IsNullOrWhiteSpace(request.CapabilityProviderName)
+                ? provider.VoiceProviderId : request.CapabilityProviderName,
+            OriginApp = request.Provenance.Origin.App.Id,
         };
         if (!_sessions.TryAdd(id, state)) throw new InvalidOperationException("Voice session identity collision");
+        Record(state);
 
         try
         {
@@ -290,14 +316,28 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
             _ = DetachedWork.Start(() => WatchSessionLifetimeAsync(state));
             return new(Snapshot(state), created.AnswerSdp, supportsExactResults, parallelConversation);
         }
-        catch
+        catch (Exception ex)
         {
             state.Status = "error";
-            state.ClosedAt = DateTimeOffset.UtcNow;
+            state.ClosedAt = _utcNow();
             EndSession(state);
+            var abandoned = ex is OperationCanceledException && ct.IsCancellationRequested;
+            RecordEnd(state, VoiceCallStatuses.Failed,
+                abandoned ? VoiceCallEndReasons.AdmissionCancelled : VoiceCallEndReasons.AdmissionFailed,
+                abandoned ? null : AdmissionErrorCode(ex));
             throw;
         }
     }
+
+    /// <summary>The code the create route answers for the same failure (<c>VoiceSessionEndpoints</c>).</summary>
+    private static string AdmissionErrorCode(Exception ex) => ex switch
+    {
+        VoiceRelayCandidateException => "relay_candidate_unavailable",
+        InvalidOperationException when ex.Message.Contains("API key", StringComparison.OrdinalIgnoreCase)
+            => "provider_not_configured",
+        ArgumentException => "invalid_request",
+        _ => "voice_provider_failed",
+    };
 
     internal Func<WebSocket, CancellationToken, Task<bool>>? BindRoomMedia(string id, VoiceRelayScope scope)
     {
@@ -578,8 +618,13 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
             state.OpenUpdateId = previousOpenUpdateId;
     }
 
-    public async Task<bool> CloseAsync(string id, string? userId, bool trustedInfrastructure,
+    public Task<bool> CloseAsync(string id, string? userId, bool trustedInfrastructure,
         CancellationToken ct)
+        => CloseAsync(id, userId, trustedInfrastructure, VoiceCallEndReasons.ClientClose, ct);
+
+    /// <param name="reason">Why it ends, for the call record; only the close that starts closing decides it.</param>
+    private async Task<bool> CloseAsync(string id, string? userId, bool trustedInfrastructure,
+        string reason, CancellationToken ct)
     {
         if (!_sessions.TryGetValue(id, out var state) || !CanAccess(state, userId, trustedInfrastructure))
             return false;
@@ -597,6 +642,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
             else
             {
                 state.Status = "closing";
+                state.CloseReason ??= reason;
                 EndSession(state);
                 ownedClose = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 state.CloseCompletion = ownedClose;
@@ -618,7 +664,8 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
             try
             {
                 state.Status = "closed";
-                state.ClosedAt ??= DateTimeOffset.UtcNow;
+                state.ClosedAt ??= _utcNow();
+                RecordEnd(state, VoiceCallStatuses.Closed, state.CloseReason ?? reason, null);
             }
             finally { state.Gate.Release(); }
             ownedClose!.TrySetResult(true);
@@ -626,6 +673,9 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         }
         catch (Exception ex)
         {
+            // Ended (its calls are cancelled) but the provider did not confirm: the record says so.
+            RecordEnd(state, VoiceCallStatuses.Failed, state.CloseReason ?? reason,
+                ex is OperationCanceledException ? "close_cancelled" : "close_failed");
             ownedClose!.TrySetException(ex);
             throw;
         }
@@ -635,7 +685,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
     {
         foreach (var state in _sessions.Values)
         {
-            try { await CloseAsync(state.Id, null, trustedInfrastructure: true, ct); }
+            try { await CloseAsync(state.Id, null, trustedInfrastructure: true, VoiceCallEndReasons.HostShutdown, ct); }
             catch { }
         }
     }
@@ -656,7 +706,8 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
             {
                 case "session.started":
                     state.Status = "connected";
-                    state.ConnectedAt ??= DateTimeOffset.UtcNow;
+                    state.ConnectedAt ??= _utcNow();
+                    Record(state);
                     await NotifyAsync(state, "voice.session.started", evt.EventId ?? $"started:{state.Id}",
                         new { }, CancellationToken.None);
                     break;
@@ -682,6 +733,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                         || state.ErrorCode is "idle_timeout" or "max_lifetime") break;
                     state.PendingSolHandoffs?.Add(evt.DelegationId);
                     state.DelegationCount++;
+                    Record(state);
                     if (evt.UtteranceId is null)
                         await FlushUtteranceAsync(state, "delegation", evt.DelegationId, CancellationToken.None);
                     await NotifyAsync(state, "voice.delegation.created",
@@ -726,8 +778,15 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                     foreach (var key in state.ExplicitTranscripts.Keys.ToArray())
                         await FinalizeExplicitTranscriptAsync(state, key, "provider_close");
                     state.Status = "closed";
-                    state.ClosedAt ??= DateTimeOffset.UtcNow;
+                    state.ClosedAt ??= _utcNow();
                     EndSession(state);
+                    // A close the coordinator started keeps its reason; otherwise the provider ended it on its own.
+                    if (state.CloseReason is { } asked)
+                        RecordEnd(state, VoiceCallStatuses.Closed, asked, null);
+                    else if (state.ProviderErrorCode is not null)
+                        RecordEnd(state, VoiceCallStatuses.Failed, VoiceCallEndReasons.ProviderError, null);
+                    else
+                        RecordEnd(state, VoiceCallStatuses.Closed, VoiceCallEndReasons.PeerClosed, null);
                     await NotifyAsync(state, "voice.session.closed", evt.EventId ?? $"closed:{state.Id}",
                         new { reason = state.ErrorCode ?? "provider_closed" }, CancellationToken.None);
                     state.CloseCompletion?.TrySetResult(true);
@@ -758,6 +817,8 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                     state.Status = "degraded";
                     state.ErrorCode = evt.ErrorCode ?? "provider_error";
                     state.ErrorMessage = evt.ErrorMessage ?? "Voice provider error";
+                    state.ProviderErrorCode = state.ErrorCode;
+                    Record(state);
                     await NotifyAsync(state, "voice.session.error", evt.EventId ?? $"error:{Guid.NewGuid():N}",
                         new { errorCode = state.ErrorCode, errorMessage = state.ErrorMessage }, CancellationToken.None);
                     break;
@@ -913,7 +974,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
 
     private void PurgeClosedSessions()
     {
-        var cutoff = DateTimeOffset.UtcNow - TimeSpan.FromHours(6);
+        var cutoff = _utcNow() - TimeSpan.FromHours(6);
         foreach (var entry in _sessions)
             if (entry.Value.ClosedAt is { } closedAt && closedAt < cutoff)
                 _sessions.TryRemove(entry.Key, out _);
@@ -932,7 +993,11 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         catch (Exception ex)
         {
             _log($"[Voice] Session watchdog failed for {state.Id}: {ex.Message}", null);
-            try { await CloseAsync(state.Id, null, trustedInfrastructure: true, CancellationToken.None); }
+            try
+            {
+                await CloseAsync(state.Id, null, trustedInfrastructure: true, VoiceCallEndReasons.WatchdogFailed,
+                    CancellationToken.None);
+            }
             catch { }
         }
     }
@@ -950,7 +1015,12 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
             if (now - state.CreatedAt >= _maxLifetime) reason = "max_lifetime";
             else if (state.PendingSolHandoffs is not { Count: > 0 }
                 && now - state.LastActivityAt >= _idleTimeout) reason = "idle_timeout";
-            if (reason is null) return false;
+            if (reason is null)
+            {
+                if (state.LastActivityAt - state.RecordedActivityAt >= ActivityRecordInterval)
+                    Record(state, announce: false);
+                return false;
+            }
             state.ErrorCode = reason;
             state.ErrorMessage = reason == "idle_timeout"
                 ? "Voice session closed after one minute without activity"
@@ -961,7 +1031,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         _log($"[Voice] Closing {state.Id} due to {reason}", null);
         try
         {
-            await CloseAsync(state.Id, null, trustedInfrastructure: true, CancellationToken.None);
+            await CloseAsync(state.Id, null, trustedInfrastructure: true, reason, CancellationToken.None);
         }
         catch (Exception ex)
         {
@@ -969,6 +1039,55 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         }
         return true;
     }
+
+    // Caller holds the gate, or is the only one that can see the state yet.
+    // Neither ever throws: a record is bookkeeping and never changes how a call runs or ends.
+    private void Record(SessionState state, bool announce = true)
+    {
+        if (Records is null || Volatile.Read(ref state.RecordEnded) != 0) return;
+        try
+        {
+            state.RecordedActivityAt = state.LastActivityAt;
+            Records.Submit(RecordRow(state,
+                state.ConnectedAt is null ? VoiceCallStatuses.Connecting : VoiceCallStatuses.Active,
+                null, null, null), announce);
+        }
+        catch (Exception ex) { _log($"[Voice] Call record for {state.Id} not submitted: {ex.GetType().Name}", null); }
+    }
+
+    /// <summary>The one terminal record of a call; every later attempt, from any path, is ignored.</summary>
+    private void RecordEnd(SessionState state, string status, string endReason, string? errorCode)
+    {
+        if (Records is null || Interlocked.Exchange(ref state.RecordEnded, 1) != 0) return;
+        try
+        {
+            DateTimeOffset closedAt;
+            try { closedAt = state.ClosedAt ?? _utcNow(); }
+            catch { closedAt = DateTimeOffset.UtcNow; }
+            Records.Submit(RecordRow(state, status, endReason, errorCode, closedAt), announce: true);
+        }
+        catch (Exception ex) { _log($"[Voice] Final call record for {state.Id} not submitted: {ex.GetType().Name}", null); }
+    }
+
+    private static VoiceCallRow RecordRow(SessionState state, string status, string? endReason, string? errorCode,
+        DateTimeOffset? closedAt) => new()
+    {
+        Id = state.Id,
+        UserId = string.IsNullOrWhiteSpace(state.Provenance.OnBehalfOf.Id) ? null : state.Provenance.OnBehalfOf.Id,
+        Provider = state.RecordProvider,
+        Model = string.IsNullOrWhiteSpace(state.Model) ? null : state.Model,
+        IsRoom = state.IsRoom,
+        DiscussionId = string.IsNullOrWhiteSpace(state.DiscussionId) ? null : state.DiscussionId,
+        OriginApp = string.IsNullOrWhiteSpace(state.OriginApp) ? null : state.OriginApp,
+        Status = status,
+        CreatedAt = state.CreatedAt,
+        ConnectedAt = state.ConnectedAt,
+        ClosedAt = closedAt,
+        LastActivityAt = closedAt is { } closed && closed > state.LastActivityAt ? closed : state.LastActivityAt,
+        EndReason = endReason,
+        ErrorCode = errorCode ?? state.ProviderErrorCode,
+        DelegationCount = state.DelegationCount,
+    };
 
     private static VoiceSessionSnapshot Snapshot(SessionState state) => new(
         state.Id, state.ProviderName, state.Model, state.Voice, state.Status,

@@ -16,6 +16,7 @@ public class RedComputeDbContext : DbContext
     public DbSet<JobLifecycleEvent> JobEvents => Set<JobLifecycleEvent>();
     public DbSet<JobOutboxMessage> JobOutbox => Set<JobOutboxMessage>();
     internal DbSet<JobAuditHold> JobAuditHolds => Set<JobAuditHold>();
+    internal DbSet<VoiceCallRow> VoiceCalls => Set<VoiceCallRow>();
     public DbSet<LogEntry> LogEntries => Set<LogEntry>();
 
     public RedComputeDbContext()
@@ -184,7 +185,7 @@ public class RedComputeDbContext : DbContext
                 Epoch TEXT NOT NULL,
                 LastSequence INTEGER NOT NULL
             );
-            """;
+            """ + CreateVoiceCallsSql;
         cmd.ExecuteNonQuery();
 
         cmd.CommandText = $"SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = '{JobListIndex}'";
@@ -205,6 +206,34 @@ public class RedComputeDbContext : DbContext
             JobConcurrencyIndexBuiltIn = timer.Elapsed;
         }
     }
+
+    /// <summary>
+    /// The content-free Leaf Voice call records (<see cref="VoiceCallRow"/>). The same shape
+    /// <c>EnsureCreated</c> gives a fresh database, for one that predates it.
+    /// </summary>
+    internal const string CreateVoiceCallsSql = """
+
+        CREATE TABLE IF NOT EXISTS VoiceCalls (
+            Id TEXT NOT NULL PRIMARY KEY,
+            UserId TEXT NULL,
+            Provider TEXT NOT NULL,
+            Model TEXT NULL,
+            IsRoom INTEGER NOT NULL DEFAULT 0,
+            DiscussionId TEXT NULL,
+            OriginApp TEXT NULL,
+            Status TEXT NOT NULL,
+            CreatedAt TEXT NOT NULL,
+            ConnectedAt TEXT NULL,
+            ClosedAt TEXT NULL,
+            LastActivityAt TEXT NOT NULL,
+            EndReason TEXT NULL,
+            ErrorCode TEXT NULL,
+            DelegationCount INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS IX_VoiceCalls_UserId_CreatedAt ON VoiceCalls(UserId, CreatedAt);
+        CREATE INDEX IF NOT EXISTS IX_VoiceCalls_CreatedAt ON VoiceCalls(CreatedAt);
+        CREATE INDEX IF NOT EXISTS IX_VoiceCalls_Status ON VoiceCalls(Status);
+        """;
 
     /// <summary>
     /// Everything the job list filters, authorizes and sorts on, in one index. <c>Confidential</c>,
@@ -335,6 +364,28 @@ public class RedComputeDbContext : DbContext
                 value => value.ToString("O"), value => DateTimeOffset.Parse(value));
             entity.HasIndex(hold => hold.JobId);
             entity.HasIndex(hold => new { hold.Reason, hold.HeldAt });
+        });
+
+        modelBuilder.Entity<VoiceCallRow>(entity =>
+        {
+            entity.ToTable("VoiceCalls");
+            entity.HasKey(call => call.Id);
+            entity.Property(call => call.Provider).IsRequired();
+            entity.Property(call => call.Status).IsRequired();
+            // Round-trip UTC text, as the job tables: since and ordering compare these as strings.
+            entity.Property(call => call.CreatedAt).HasConversion(
+                value => value.ToUniversalTime().ToString("O"), value => DateTimeOffset.Parse(value));
+            entity.Property(call => call.LastActivityAt).HasConversion(
+                value => value.ToUniversalTime().ToString("O"), value => DateTimeOffset.Parse(value));
+            entity.Property(call => call.ConnectedAt).HasConversion(
+                value => value.HasValue ? value.Value.ToUniversalTime().ToString("O") : null,
+                value => value != null ? DateTimeOffset.Parse(value) : null);
+            entity.Property(call => call.ClosedAt).HasConversion(
+                value => value.HasValue ? value.Value.ToUniversalTime().ToString("O") : null,
+                value => value != null ? DateTimeOffset.Parse(value) : null);
+            entity.HasIndex(call => new { call.UserId, call.CreatedAt });
+            entity.HasIndex(call => call.CreatedAt);
+            entity.HasIndex(call => call.Status);
         });
 
         modelBuilder.Entity<LogEntry>(entity =>

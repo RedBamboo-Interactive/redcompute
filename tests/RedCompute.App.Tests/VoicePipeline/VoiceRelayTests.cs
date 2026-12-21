@@ -70,7 +70,8 @@ public sealed class VoiceRelayTests
             new() { Providers = new() { ["pipeline-instance"] = config } },
             new() { ["pipeline-instance"] = provider, ["other"] = other }, "pipeline-instance");
         using var http = new HttpClient(new CallbackHandler());
-        var coordinator = new VoiceSessionCoordinator(http, (_, _) => { }, "http://127.0.0.1:18804");
+        var records = new VoiceCallRecordTests.CapturingRecorder();
+        var coordinator = new VoiceSessionCoordinator(http, (_, _) => { }, "http://127.0.0.1:18804") { Records = records };
         var builder = WebApplication.CreateSlimBuilder();
         var options = new JwtOptions { SigningKey = "voice-turn-endpoint-tests-local-signing-key-12345" };
         var jwt = new JwtService(options);
@@ -124,11 +125,16 @@ public sealed class VoiceRelayTests
         Assert.Null(applied);
         Assert.Equal(1, mints);
         await coordinator.StopAllAsync(default);
+        // The call record names the provider as the voice-session capability lists it, not by its entity slug.
+        Assert.NotEmpty(records.Rows);
+        Assert.All(records.Rows, item => Assert.Equal("pipeline-instance", item.Row.Provider));
 
         async Task<(int Status, string Body)> Post(string path, object body, ExecutionIdentity? identity)
         {
+            // POST only: GET /voice-session/sessions (the call record list) shares the create route's pattern.
             var endpoint = ((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints)
-                .OfType<RouteEndpoint>().Single(endpoint => endpoint.RoutePattern.RawText == path);
+                .OfType<RouteEndpoint>().Single(endpoint => endpoint.RoutePattern.RawText == path
+                    && endpoint.Metadata.GetMetadata<IHttpMethodMetadata>()?.HttpMethods.Contains("POST") == true);
             var ctx = new DefaultHttpContext { RequestServices = app.Services };
             if (identity is not null)
                 ctx.User = jwt.ValidateToken(issuer.Issue(identity,

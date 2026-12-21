@@ -61,6 +61,7 @@ public class RelayServer
     private readonly InputAttachmentStore _inputAttachments;
     private SessionCallbackRegistry _callbacks;
     private VoiceSessionCoordinator? _voiceSessions;
+    private VoiceCallRecordStore? _voiceCallRecords;
     private readonly Action<string, Guid?> _log;
     private RedLeafStreamClient? _streamClient;
 
@@ -211,9 +212,13 @@ public class RelayServer
         _ = DetachedWork.Start(() => BadgeSigningBootstrap.ConfirmInBackground(jwt, redSuiteDir, "redcompute", m => RedComputeHost.LogService.Log(RedBamboo.AppHost.Logging.LogLevel.Info, "auth", m)));
         var authFactory = _app.Services.GetRequiredService<AuthenticatedHttpClientFactory>();
         _callbacks = new SessionCallbackRegistry(_log, authFactory);
+        _voiceCallRecords = StartVoiceCallRecords();
         _voiceSessions = new VoiceSessionCoordinator(
             authFactory.CreateClient(LoopbackDefaults.BaseAddress, TimeSpan.FromSeconds(15)),
-            _log, _config.RedLeafUrl);
+            _log, _config.RedLeafUrl)
+        {
+            Records = _voiceCallRecords,
+        };
         // Plugins call the invoker when they need it; it learns here which voice sessions may make ephemeral calls.
         RedComputeHost.CapabilityInvoker.AttachVoiceAuthority(_voiceSessions, _nodes);
 
@@ -584,7 +589,7 @@ public class RelayServer
                 _log($"[Voice] Exact turn-result capability could not be resolved ({ex.GetType().Name})", null);
                 return false;
             }
-        }, _qualityModes);
+        }, _qualityModes, _voiceCallRecords);
         _ = DetachedWork.Start(() => RunAttachmentCleanupAsync(ct));
         GenericCapabilityEndpoints.Map(_app, registry, _registry, _jobTracker, _log, _hardwareMonitor, _config, _nodes);
 
@@ -772,6 +777,14 @@ public class RelayServer
             "Fired every 2 seconds with live system hardware metrics",
             Fields: ["nodeId", "timestamp", "cpu", "ram", "gpus"]));
 
+        broadcaster.RegisterEvent(new WsEventSchema("voice-session.updated",
+            "Fired when a Leaf Voice call record is created or changes (admitted, connected, delegated, provider error, ended); "
+            + "the content-free record GET /voice-session/sessions lists",
+            "VoiceCallRecord",
+            ["id", "provider", "model", "isRoom", "discussionId", "originApp", "status", "createdAt", "connectedAt", "closedAt", "durationMs", "endReason", "errorCode", "delegationCount"]));
+        if (_voiceCallRecords is not null)
+            _voiceCallRecords.Changed += record => broadcaster.Broadcast("voice-session.updated", record);
+
         _jobTracker.JobCreated += job => BroadcastJob(broadcaster, "job.created", job);
         _jobTracker.JobUpdated += job => BroadcastJob(broadcaster, "job.updated", job);
         _jobTracker.JobEventAppended += evt =>
@@ -937,6 +950,26 @@ public class RelayServer
         => data.GetType().GetProperty("id")?.GetValue(data)?.ToString()
             ?? data.GetType().GetProperty("Id")?.GetValue(data)?.ToString();
 
+    /// <summary>
+    /// The call record store, after closing what a previous process left open. Null when the database cannot be
+    /// reached: calls then run unrecorded, as they did before records existed.
+    /// </summary>
+    private VoiceCallRecordStore? StartVoiceCallRecords()
+    {
+        try
+        {
+            var store = new VoiceCallRecordStore(() => new RedCompute.App.Data.RedComputeDbContext(), message => _log(message, null));
+            var reconciled = store.ReconcileInterruptedCalls();
+            if (reconciled > 0) _log($"[Voice] Closed {reconciled} call record(s) left open by the previous process (host_restart)", null);
+            return store;
+        }
+        catch (Exception ex)
+        {
+            _log($"[Voice] Call records unavailable: {ex.GetType().Name}: {ex.Message}", null);
+            return null;
+        }
+    }
+
     private static void BroadcastJob(WebSocketBroadcaster broadcaster, string eventType, RedCompute.Core.Jobs.JobRecord job)
     {
         if (job.Confidential)
@@ -1067,6 +1100,12 @@ public class RelayServer
             try { await _voiceSessions.StopAllAsync(CancellationToken.None); }
             catch { }
             _voiceSessions = null;
+        }
+        if (_voiceCallRecords is not null)
+        {
+            // The calls just closed land as host_shutdown; whatever misses this reads host_restart at the next start.
+            await _voiceCallRecords.DisposeAsync();
+            _voiceCallRecords = null;
         }
         await _docker.StopAllAsync();
 

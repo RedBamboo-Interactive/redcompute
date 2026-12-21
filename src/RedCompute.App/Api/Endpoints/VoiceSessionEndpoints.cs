@@ -15,7 +15,7 @@ public static partial class VoiceSessionEndpoints
 
     public static void Map(EndpointRegistry endpoints, CapabilityRegistry registry,
         VoiceSessionCoordinator coordinator, Func<HttpContext, string, bool>? boundSessionSupportsExactTurnResults = null,
-        QualityModeService? qualityModes = null)
+        QualityModeService? qualityModes = null, VoiceCallRecordStore? callRecords = null)
     {
         var relayTickets = new VoiceRelayTickets();
         MapRelayCredentials(endpoints, registry, relayTickets);
@@ -131,6 +131,8 @@ public static partial class VoiceSessionEndpoints
                     relay = relayTickets.Consume(relayTicket!, relayScope, relayProvider);
                     if (relay is null) return InvalidRelayTicket();
                 }
+                var capabilityProviderName = capability!.Providers
+                    .FirstOrDefault(entry => ReferenceEquals(entry.Value, backend)).Key;
                 var admission = await coordinator.CreateAsync(provider, new(
                     offerSdp ?? "", String(body, "model") ?? provider.DefaultModel,
                     voice ?? provider.DefaultVoice, instructions!, discussionId!, aiSessionId!, provenance,
@@ -147,6 +149,7 @@ public static partial class VoiceSessionEndpoints
                         TalkContinuity = History(body, "talkContinuity"),
                         AcceptsParallelConversation = body.TryGetProperty("acceptsParallelConversation", out var parallel)
                             && parallel.ValueKind == JsonValueKind.True,
+                        CapabilityProviderName = capabilityProviderName,
                     },
                     ctx.RequestAborted, supportsExactResults);
                 return Results.Json(new
@@ -190,6 +193,8 @@ public static partial class VoiceSessionEndpoints
                 description: "Selects the call's tool-free inference tier. Null uses Fast where available; omission uses provider settings.")
             .WithParam("acceptsExactTurnResults", "boolean", defaultValue: false, location: ParamLocation.Body,
                 description: "The client consumes exact queue-turn results. Admission reports supportsExactTurnResults.");
+
+        MapCallRecords(endpoints, callRecords);
 
         endpoints.MapGet("/voice-session/sessions/{id}/room-media", "Connect an authorized room's media to Leaf Voice",
             async (HttpContext ctx, string id) =>
@@ -343,6 +348,71 @@ public static partial class VoiceSessionEndpoints
             return closed ? Results.Ok(new { closed = true }) : Results.NotFound(new { error = "not_found" });
         });
     }
+
+    internal const string CallRecordsRoute = "/voice-session/sessions";
+
+    private static void MapCallRecords(EndpointRegistry endpoints, VoiceCallRecordStore? callRecords)
+        => endpoints.MapGet(CallRecordsRoute,
+            "List the caller's Leaf Voice call records, newest first: {items: VoiceCallRecord[], total}. Content-free "
+            + "(no SDP, instructions, history, transcripts, voice prompts or tokens). A record is written at admission and "
+            + "updated when the call connects, delegates, reports a provider error and, once, when it ends; calls a previous "
+            + "process left open read closed with endReason host_restart. Scoped like GET /voice-session/sessions/{id}: the "
+            + "call's beneficiary only. total counts the matches before limit. Live changes arrive as voice-session.updated.",
+            (HttpContext ctx, int? limit, string? since) =>
+            {
+                NoStore(ctx);
+                if (callRecords is null)
+                    return Error(503, "voice_call_records_unavailable", "Voice call records are not available");
+                if (limit is < 1)
+                    return Error(400, "invalid_limit", "limit must be at least 1");
+                if (!JobTimeRange.TryParse(since, null, out var range, out var rangeError))
+                    return rangeError!;
+                var (items, total) = callRecords.List(UserInfoHelper.ResolveUserId(ctx), IsTrustedInfrastructure(ctx),
+                    range.Since, Math.Min(limit ?? VoiceCallRecordStore.DefaultListLimit, VoiceCallRecordStore.MaxListLimit));
+                return Results.Json(new { items, total });
+            })
+            .WithParam("limit", "integer", description: "Most records to return, at most 5000.",
+                defaultValue: VoiceCallRecordStore.DefaultListLimit, location: ParamLocation.Query)
+            .WithParam("since", "string", description: "ISO 8601 instant: only calls created at or after it. A value with no offset is read as UTC.",
+                location: ParamLocation.Query)
+            .WithResponse(new
+            {
+                type = "object",
+                properties = new
+                {
+                    items = new
+                    {
+                        type = "array",
+                        items = new
+                        {
+                            type = "object",
+                            properties = new
+                            {
+                                id = new { type = "string", description = "The voice session id" },
+                                provider = new { type = "string", description = "The provider's name under voice-session, as /status lists it" },
+                                model = new { type = new[] { "string", "null" } },
+                                isRoom = new { type = "boolean" },
+                                discussionId = new { type = new[] { "string", "null" } },
+                                originApp = new { type = new[] { "string", "null" } },
+                                status = new { type = "string", @enum = new[] { "connecting", "active", "closed", "failed" } },
+                                createdAt = new { type = "string", format = "date-time" },
+                                connectedAt = new { type = new[] { "string", "null" }, format = "date-time" },
+                                closedAt = new { type = new[] { "string", "null" }, format = "date-time" },
+                                durationMs = new { type = new[] { "integer", "null" }, description = "connectedAt to closedAt" },
+                                endReason = new
+                                {
+                                    type = new[] { "string", "null" },
+                                    description = "client_close, peer_closed, provider_error, idle_timeout, max_lifetime, admission_failed, "
+                                        + "admission_cancelled, watchdog_failed, host_shutdown or host_restart",
+                                },
+                                errorCode = new { type = new[] { "string", "null" } },
+                                delegationCount = new { type = "integer" },
+                            },
+                        },
+                    },
+                    total = new { type = "integer", description = "Matches before limit" },
+                },
+            });
 
     internal static bool BoundSessionSupportsExactTurnResults(HttpContext context, string sessionId,
         SessionBindingCommands bindings, INodeRegistry? nodes, IJobTracker? jobs)

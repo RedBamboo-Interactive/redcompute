@@ -159,6 +159,18 @@ Response:
 
 `GET /voice-session/sessions/{id}` returns a confidentiality-safe lifecycle snapshot after authorization.
 
+`GET /voice-session/sessions?limit=&since=` lists durable, content-free call records, newest first:
+`{ items: VoiceCallRecord[], total }` (`limit` default 200, at most 5000; `since` filters on `createdAt`; `total`
+counts the matches before `limit`). A record (`VoiceCalls` table in the job database) holds the id, the provider's name
+under the voice-session capability, model, `isRoom`, `discussionId`, `originApp`, `status`
+(`connecting|active|closed|failed`), `createdAt`, `connectedAt`, `closedAt`, `durationMs`, `endReason`, `errorCode` and
+`delegationCount`; never SDP, instructions, history, transcripts, voice prompts or tokens. It is written at admission
+and updated on connection, delegation and provider error, and exactly once when the call ends: `client_close`,
+`peer_closed`, `provider_error`, `idle_timeout`, `max_lifetime`, `admission_failed`, `admission_cancelled`,
+`watchdog_failed`, `host_shutdown`, or, for a call a previous process left open, `host_restart` at its last known
+activity. Writes go through one background writer and never delay a call. It is scoped like the snapshot route (the
+call's beneficiary, or trusted RedLeaf infrastructure), and each change is broadcast as `voice-session.updated`.
+
 `POST /voice-session/sessions/{id}/delegations/{delegationId}/update` accepts `thinking`, `commentary`, or `failed` updates from the owning Nova execution. It is idempotent by `eventId`.
 
 `POST /voice-session/sessions/{id}/updates` delivers unsolicited backend content that no delegation asked for
