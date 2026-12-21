@@ -110,6 +110,7 @@ public class ProviderConfigService
                 ProviderType: "Acp", Status: "active", RuntimeBinding: "shared" }
                 && p.Capabilities.Contains("ai-inference"))?.OwnerPlugin;
             parsed.RemoveAll(IsAcpTransport);
+            if (_acpOwner != owner) _enabledAcpOwner = null;
             _acpOwner = owner;
             // An ACP-only installation is a complete snapshot even without a default model.
             var acpAvailable = await CheckAcpExtensionAsync(ct);
@@ -482,9 +483,10 @@ public class ProviderConfigService
         string.Equals(p.ProviderType, "Acp", StringComparison.OrdinalIgnoreCase);
 
     private volatile string? _acpOwner;
-    private volatile bool _acpEnabled;
+    // A transient status failure can preserve the picker, never permission to launch.
+    private volatile string? _enabledAcpOwner;
     private IAcpProfiles? _acp;
-    internal IAcpProfiles? LocalAcp => _acpEnabled ? _acp : null;
+    internal IAcpProfiles? LocalAcp => _acpOwner is { } owner && owner == _enabledAcpOwner ? _acp : null;
 
     internal void AttachAcp(IAcpProfiles client)
     {
@@ -495,7 +497,7 @@ public class ProviderConfigService
     internal async Task<bool> CheckAcpExtensionAsync(CancellationToken ct)
     {
         var owner = _acpOwner;
-        if (string.IsNullOrWhiteSpace(owner)) return _acpEnabled = false;
+        if (string.IsNullOrWhiteSpace(owner)) return false;
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -506,15 +508,21 @@ public class ProviderConfigService
             response.EnsureSuccessStatusCode();
             using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
             // Manifest-only extensions have no backend instance (loaded=false).
-            return _acpEnabled = _acpOwner == owner && doc.RootElement.TryGetProperty("plugins", out var plugins)
-                && plugins.ValueKind == JsonValueKind.Array && plugins.EnumerateArray().Any(p =>
+            if (_acpOwner != owner || !doc.RootElement.TryGetProperty("plugins", out var plugins)
+                || plugins.ValueKind != JsonValueKind.Array) return false;
+            var enabled = plugins.EnumerateArray().Any(p =>
                     GetString(p, "id") == "provider-acp" && GetString(p, "entityId") == owner
                     && GetString(p, "status") == "enabled" && p.TryGetProperty("disabled", out var disabled)
                     && disabled.ValueKind == JsonValueKind.False);
+            _enabledAcpOwner = enabled ? owner : null;
+            return enabled;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) when (ex is HttpRequestException or JsonException or OperationCanceledException or InvalidOperationException)
         {
-            return _acpEnabled = false;
+            if (ex is HttpRequestException { StatusCode: System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden })
+                _enabledAcpOwner = null;
+            return false;
         }
     }
 

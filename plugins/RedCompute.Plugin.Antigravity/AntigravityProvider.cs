@@ -186,12 +186,11 @@ public abstract partial class AcpSessionProvider : IPluginProvider, IPluginEvent
                 var profile = local.Profiles.FirstOrDefault(p => p.Slug == providerEntity && p.Enabled);
                 if (profile is null || !AllowsLocal(profile, provenance) || profile.Owner != userId || confidential || access.Unattended)
                     return Refused("Open an enabled local ACP profile as its owner in an interactive session.", "acp_owner_required");
-                if (profile.ConnectionError != null)
-                    return Refused(profile.ConnectionError, "acp_connection_required");
                 if (qualityTier != null && (!profile.Modes.TryGetValue(qualityTier, out var assigned) || assigned != info.Model)
                     || info.Model != null && !profile.Models.Any(m => m.Id == info.Model))
                     return Refused("Choose an assigned model in Providers.", "acp_model_unavailable");
-                saved = new SavedSession(info, "local", scratchDirectory, Profile: profile);
+                // A prior sign-in hint is display state, not part of the pinned launch.
+                saved = new SavedSession(info, "local", scratchDirectory, Profile: profile with { ConnectionError = null });
             }
             else
             {
@@ -277,9 +276,16 @@ public abstract partial class AcpSessionProvider : IPluginProvider, IPluginEvent
         => provenance.OnBehalfOf.Kind == "user" && provenance.OnBehalfOf.Id == profile.Owner
             && provenance.Assurance == JobProvenanceAssurance.Verified;
 
-    private protected async Task<Session?> OpenAsync(SavedSession saved, CancellationToken ct = default)
+    private protected async Task<Session?> OpenAsync(SavedSession saved, CancellationToken ct = default,
+        Action<string>? probeError = null)
     {
-        LastStartError = LastStartErrorCode = null;
+        if (probeError == null) LastStartError = LastStartErrorCode = null;
+        void Reject(string message, string code)
+        {
+            if (probeError != null) probeError(message);
+            else Refused(message, code);
+        }
+
         var authMode = saved.AuthMode;
         string cli;
         IReadOnlyList<string> args;
@@ -288,7 +294,7 @@ public abstract partial class AcpSessionProvider : IPluginProvider, IPluginEvent
         {
             if (this is not AcpProvider client || !await client.CanLaunchAsync(ct))
             {
-                Refused("Enable the ACP agents extension to start a local agent.", "acp_extension_unavailable");
+                Reject("Could not verify the ACP extension. Retry or check that it’s enabled.", "acp_extension_unavailable");
                 return null;
             }
             cli = local.Launch.Command;
@@ -395,6 +401,7 @@ public abstract partial class AcpSessionProvider : IPluginProvider, IPluginEvent
                 // A model change can supply an entirely new option set.
                 await SetNativeModeAsync(runtime, timeout.Token);
                 if (saved.Profile.Version == 0) return runtime;
+                if (this is AcpProvider client) client.ClearFailure(saved.Profile);
             }
             connection.Notification = update => OnUpdate(runtime, update);
             connection.AgentRequest = (method, packet) => OnAgentRequestAsync(runtime, method, packet);
@@ -406,11 +413,13 @@ public abstract partial class AcpSessionProvider : IPluginProvider, IPluginEvent
             connection?.Dispose();
             if (saved.Profile is { } localProfile && this is AcpProvider acp)
             {
-                Refused(ex is AcpException { Code: -32000 } ? "Sign in to the agent on this computer, then test again."
+                var signIn = ex is AcpException { Code: -32000 };
+                var message = signIn ? "Sign in to the agent on this computer, then retry or save the profile."
+                    : ex is OperationCanceledException ? "ACP startup did not complete. Retry when the agent is ready."
                     : ex is IOException && ex.Message.StartsWith("ACP ", StringComparison.Ordinal) && ex is not AcpException
-                        ? ex.Message : "ACP startup failed. Check the executable, sign-in, Ask mode, resume support and model.",
-                    "acp_start_failed");
-                if (localProfile.Version > 0) acp.RecordFailure(localProfile, LastStartError!);
+                        ? ex.Message : "ACP startup failed. Check the executable, sign-in, Ask mode, resume support and model.";
+                Reject(message, signIn ? "acp_connection_required" : "acp_start_failed");
+                if (signIn && localProfile.Version > 0) acp.RequireSignIn(localProfile, message);
                 return null;
             }
             _log($"[Antigravity] ACP start failed ({ex.GetType().Name}).", null);

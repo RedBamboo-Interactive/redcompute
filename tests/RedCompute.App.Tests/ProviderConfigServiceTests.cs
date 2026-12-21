@@ -167,6 +167,8 @@ public sealed class ProviderConfigServiceTests
     internal sealed class EntityHandler(string providersJson, string suiteConfigJson) : HttpMessageHandler
     {
         public bool Disabled { get; set; }
+        public bool PluginTimeout { get; set; }
+        public bool PluginForbidden { get; set; }
         public string ProvidersJson { get; set; } = providersJson;
         public string SuiteConfigJson { get; set; } = suiteConfigJson;
         public bool FailSuiteConfig { get; set; }
@@ -176,6 +178,12 @@ public sealed class ProviderConfigServiceTests
             var query = request.RequestUri?.Query ?? "";
             if (query.Contains("type=suite-config", StringComparison.Ordinal) && FailSuiteConfig)
                 throw new HttpRequestException("RedLeaf unavailable");
+
+            if (request.RequestUri?.AbsolutePath == "/api/plugins")
+            {
+                if (PluginTimeout) throw new TaskCanceledException("Plugin status timed out.");
+                if (PluginForbidden) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
+            }
 
             var json = query switch
             {

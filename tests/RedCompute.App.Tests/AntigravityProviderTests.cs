@@ -1,4 +1,6 @@
 using System.IO;
+using System.Security.Claims;
+using RedBamboo.AppHost.Auth;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using RedCompute.Core.Configuration;
@@ -369,11 +371,35 @@ public sealed class AntigravityProviderTests
             await modes.RefreshAsync();
             Assert.Equal("acp", catalog.Resolve(slug).Backend);
             Assert.DoesNotContain(catalog.GetAll(), p => p.Slug == "acp");
+            extension.PluginTimeout = true;
+            Assert.False(await catalog.CheckAcpExtensionAsync(default));
+            Assert.Contains("retry", (await host.ProbeAsync(launch, default)).Error, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(2, catalog.GetAll().Count);
+            using (var cancelled = new CancellationTokenSource())
+            {
+                cancelled.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => catalog.CheckAcpExtensionAsync(cancelled.Token));
+            }
+            Assert.Null(await Open(user, "deep"));
+            Assert.Equal("acp_extension_unavailable", host.LastStartErrorCode);
+            Assert.Empty(jobs.Created);
+            Assert.NotNull(catalog.FindAcp(slug));
+
+            extension.PluginTimeout = false;
+            extension.PluginForbidden = true;
+            Assert.False(await catalog.CheckAcpExtensionAsync(default));
+            Assert.Empty(catalog.GetAll());
+            extension.PluginForbidden = false;
+            Assert.True(await catalog.CheckAcpExtensionAsync(default));
             extension.Disabled = true;
             Assert.NotNull((await host.ProbeAsync(launch, default)).Error);
             Assert.Null(catalog.FindAcp(slug));
             Assert.Empty(catalog.GetAll());
             extension.Disabled = false;
+            extension.PluginTimeout = true;
+            Assert.False(await catalog.CheckAcpExtensionAsync(default));
+            Assert.Empty(catalog.GetAll());
+            extension.PluginTimeout = false;
             Assert.True(await catalog.CheckAcpExtensionAsync(default));
             Assert.Equal(2, catalog.GetAll().Count);
             Assert.Equal(Model, modes.Resolve("deep", slug).Model);
@@ -414,6 +440,10 @@ public sealed class AntigravityProviderTests
         await using var restored = CreateHost();
         Assert.Equal(2, restored.Profiles.Count);
         Assert.Null(await restored.ResumeSessionAsync(id, Provenance()));
+        extension.PluginTimeout = true;
+        Assert.Null(await restored.ResumeSessionAsync(id, user));
+        Assert.NotNull(catalog.FindAcp(slug));
+        extension.PluginTimeout = false;
         extension.Disabled = true;
         Assert.Null(await restored.ResumeSessionAsync(id, user));
         extension.Disabled = false;
@@ -426,6 +456,93 @@ public sealed class AntigravityProviderTests
     }
 
     [Fact]
+    public void AcpProfile_management_requires_a_person_even_for_an_agent_acting_for_an_admin()
+    {
+        var ctx = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        var login = new ClaimsIdentity([new Claim("sub", Owner)], "test");
+        ctx.User = new ClaimsPrincipal(login);
+        Assert.False(Api.Endpoints.SettingsEndpoints.CanEditAcp(ctx));
+        login.AddClaim(new Claim("roles", "admin"));
+        Assert.True(Api.Endpoints.SettingsEndpoints.CanEditAcp(ctx));
+        login.AddClaim(new Claim(ExecutionIdentityClaims.TokenUseClaim, ExecutionIdentityClaims.TokenUse));
+        ctx.Items[ExecutionIdentityClaims.HttpContextItemKey] = new ExecutionIdentity(
+            ExecutionIdentity.CurrentSchemaVersion, Guid.NewGuid().ToString(),
+            new ExecutionAppIdentity("nova", "Nova"),
+            new ExecutionActorIdentity("agent", "nova", "Nova", "agent-test"),
+            new ExecutionBeneficiaryIdentity("user", Owner), []);
+        Assert.False(Api.Endpoints.SettingsEndpoints.CanEditAcp(ctx));
+    }
+
+    [Fact]
+    public async Task AcpProfile_retries_startup_and_only_marks_explicit_sign_in_failures()
+    {
+        using var fixture = new ProbeHarness("acp-retry");
+        var script = Replied();
+        var launch = new AcpLaunch(fixture.Install("retry", script), [], []);
+        var jobs = new JobTracker();
+        await using var host = new AcpProvider("ai-session", jobs, (_, _) => { }, LocalExecutionHost.Shared, fixture.Root)
+            { CanLaunchAsync = _ => Task.FromResult(true) };
+        var profile = await host.SaveAsync(new AcpProfile("", "Vibe", 0, true, launch,
+            new() { ["deep"] = Model }, [], ""), Owner, false, default);
+        var actor = Provenance() with { Assurance = JobProvenanceAssurance.Verified, Actor = new JobActor("agent", "Test Agent") };
+        Task<UnifiedSessionInfo?> Open() => host.StartSessionAsync(fixture.Root, Model, Owner, null, null,
+            null, null, null, null, "deep", profile.Slug, null, actor);
+        var path = Path.Combine(fixture.CliDirectory, "retry.probe.json");
+        void Fail(int code)
+        {
+            var failed = Replied();
+            failed["rpc"]!["beforeResults"]!["initialize"] = new JsonArray(new JsonObject
+            {
+                ["jsonrpc"] = "2.0", ["id"] = 1,
+                ["error"] = new JsonObject { ["code"] = code, ["message"] = "private details" }
+            });
+            File.WriteAllText(path, failed.ToJsonString());
+        }
+        Assert.Null(await host.StartSessionAsync(fixture.Root, Model, Owner, null, null,
+            null, null, null, null, "deep", profile.Slug, null, actor, confidential: true));
+        Fail(-32603);
+        Assert.Null(await Open());
+        Assert.Null(Assert.Single(host.Profiles).ConnectionError);
+        Assert.DoesNotContain("private details", host.LastStartError);
+        Fail(-32000);
+        Assert.Null(await Open());
+        Assert.Contains("Sign in", Assert.Single(host.Profiles).ConnectionError);
+        Assert.Empty(jobs.Created);
+        File.WriteAllText(path, script.ToJsonString());
+        var started = await Open();
+        Assert.NotNull(started);
+        Assert.Null(Assert.Single(host.Profiles).ConnectionError);
+        Assert.Single(jobs.Created);
+        await host.StopSessionAsync(started.Id);
+    }
+
+    [Fact]
+    public async Task AcpProfile_probe_does_not_block_open_or_replace_its_error()
+    {
+        using var fixture = new ProbeHarness("acp-concurrent");
+        var launch = new AcpLaunch(fixture.Install("test", Replied()), [], []);
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checks = 0;
+        await using var host = new AcpProvider("ai-session", new JobTracker(), (_, _) => { }, LocalExecutionHost.Shared, fixture.Root)
+            { CanLaunchAsync = _ => ++checks == 2 ? gate.Task : Task.FromResult(true) };
+        var profile = await host.SaveAsync(new AcpProfile("", "Work", 0, true, launch,
+            new() { ["deep"] = Model }, [], ""), Owner, false, default);
+        var pending = host.ProbeAsync(launch, default);
+        try
+        {
+            Assert.False(pending.IsCompleted);
+            var actor = Provenance() with { Assurance = JobProvenanceAssurance.Verified };
+            var started = await host.StartSessionAsync(fixture.Root, Model, Owner, null, null, null, null, null,
+                null, "deep", profile.Slug, null, actor).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.NotNull(started);
+            await host.StopSessionAsync(started.Id);
+        }
+        finally { gate.TrySetResult(false); }
+        Assert.NotNull((await pending).Error);
+        Assert.Null(host.LastStartError);
+    }
+
+    [Fact]
     public async Task AcpProfile_rejects_unsafe_launch_and_unsupported_agent_before_job_creation()
     {
         using var fixture = new ProbeHarness("acp-invalid");
@@ -435,7 +552,10 @@ public sealed class AntigravityProviderTests
         var script = Replied();
         script["rpc"]!["results"]!["initialize"]!["agentCapabilities"] = new JsonObject();
         var launch = new AcpLaunch(fixture.Install("vibe-acp", script), [], []);
-        await Assert.ThrowsAsync<ArgumentException>(() => host.ProbeAsync(launch with { Arguments = ["--api-key"] }, default));
+        foreach (var arg in new[] { "--api-key", "--token", "--api-token", "--max-tokens=secret", "--max-tokens" })
+            await Assert.ThrowsAsync<ArgumentException>(() => host.ProbeAsync(launch with { Arguments = [arg] }, default));
+        foreach (string[] args in new string[][] { ["--max-tokens", "100"], ["--max-tokens=100"] })
+            Assert.NotNull((await host.ProbeAsync(launch with { Arguments = args }, default)).Error);
         await Assert.ThrowsAsync<ArgumentException>(() => host.ProbeAsync(launch with { Environment = new() { ["PATH"] = fixture.Root } }, default));
         Assert.NotNull((await host.ProbeAsync(launch, default)).Error);
         Assert.Empty(host.Profiles);

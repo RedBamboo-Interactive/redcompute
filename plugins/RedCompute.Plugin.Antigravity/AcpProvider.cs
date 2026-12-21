@@ -20,9 +20,12 @@ public sealed class AcpProvider : AcpSessionProvider, IAcpProfiles
     public static string ProviderTypeName => "Acp";
     public override string ProviderType => ProviderTypeName;
     private readonly SemaphoreSlim _editing = new(1, 1);
+    // Tests share a disposable working directory, but never the session lifecycle lock.
+    private readonly SemaphoreSlim _probing = new(1, 1);
     private volatile AcpProfile[] _profiles;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<(string Slug, int Version), string> _failures = new();
-    internal void RecordFailure(AcpProfile profile, string error) => _failures[(profile.Slug, profile.Version)] = error;
+    internal void RequireSignIn(AcpProfile profile, string error) => _failures[(profile.Slug, profile.Version)] = error;
+    internal void ClearFailure(AcpProfile profile) => _failures.TryRemove((profile.Slug, profile.Version), out _);
     public IReadOnlyList<AcpProfile> Profiles => _profiles.Select(p =>
         _failures.TryGetValue((p.Slug, p.Version), out var message) ? p with { ConnectionError = message } : p).ToArray();
 
@@ -38,13 +41,26 @@ public sealed class AcpProvider : AcpSessionProvider, IAcpProfiles
         _profiles = _store.ReadProfiles();
     }
 
+    private static bool SafeArguments(string[] args)
+    {
+        for (var i = 0; i < args.Length; ++i)
+        {
+            var arg = args[i];
+            if (arg is null || arg.Length > 1024 || arg.Any(char.IsControl)) return false;
+            if (arg == "--max-tokens" && i + 1 < args.Length && args[i + 1] is { } count && Regex.IsMatch(count, @"\A[0-9]{1,10}\z"))
+                continue;
+            if (Regex.IsMatch(arg, @"\A--max-tokens=[0-9]{1,10}\z")) continue;
+            if (Regex.IsMatch(arg, @"(?i)(api[-_]?key|token|password|secret|authorization|bearer\s)")) return false;
+        }
+        return true;
+    }
+
     // Resolve once on the local host, never against an untrusted project working directory.
     private AcpLaunch Resolve(AcpLaunch input)
     {
         if (input is not { Command.Length: > 0 and <= 1024, Arguments.Length: <= 32, Environment.Count: <= 8 }
             || input.Command.Any(char.IsControl)
-            || input.Arguments.Any(s => s is null || s.Length > 1024 || s.Any(char.IsControl)
-                || Regex.IsMatch(s, @"(?i)(api[-_]?key|token|password|secret|authorization|bearer\s)"))
+            || !SafeArguments(input.Arguments)
             || input.Environment.Any(e => e.Key is not ("VIBE_HOME" or "GEMINI_CLI_HOME" or "XDG_CONFIG_HOME" or "XDG_DATA_HOME")
                 || string.IsNullOrWhiteSpace(e.Value) || e.Value.Length > 1024 || !Path.IsPathFullyQualified(e.Value) || e.Value.Any(char.IsControl)))
             throw new ArgumentException("Use a local executable, separate arguments without credentials and absolute profile directories.");
@@ -69,17 +85,18 @@ public sealed class AcpProvider : AcpSessionProvider, IAcpProfiles
     public async Task<AcpProbe> ProbeAsync(AcpLaunch launch, CancellationToken ct)
     {
         launch = Resolve(launch);
-        await _lifecycle.WaitAsync(ct);
+        await _probing.WaitAsync(ct);
         try
         {
             var cwd = _host.PathRules.Combine(_storage, "connection-test");
             _host.Files.CreateDirectory(_host.Path(cwd));
             var profile = new AcpProfile("probe", "Connection test", 0, false, launch, [], [], "");
             var info = new UnifiedSessionInfo { Id = "probe", Provider = ProviderId, ProjectName = "Connection test", ProjectPath = cwd };
-            var session = await OpenAsync(new SavedSession(info, "local", null, Profile: profile), ct);
+            string? error = null;
+            var session = await OpenAsync(new SavedSession(info, "local", null, Profile: profile), ct, message => error = message);
             using var connection = session?.Connection;
             ct.ThrowIfCancellationRequested();
-            if (session is null) return new([], LastStartError ?? "Could not open an ACP session.");
+            if (session is null) return new([], error ?? "Could not open an ACP session.");
             var models = session.Options.Models.Where(m => !string.IsNullOrWhiteSpace(m.Id))
                 .DistinctBy(m => m.Id).Select(m => new AcpModel(m.Id, m.Name)).ToArray();
             try
@@ -90,7 +107,7 @@ public sealed class AcpProvider : AcpSessionProvider, IAcpProfiles
             catch (Exception ex) when (ex is IOException or OperationCanceledException) { /* close is optional */ }
             return models.Length > 0 ? new(models) : new([], "The agent advertised no selectable models.");
         }
-        finally { _lifecycle.Release(); }
+        finally { _probing.Release(); }
     }
 
     public async Task<AcpProfile> SaveAsync(AcpProfile draft, string owner, bool restore, CancellationToken ct)
@@ -118,7 +135,7 @@ public sealed class AcpProvider : AcpSessionProvider, IAcpProfiles
             if (_profiles.Any(p => p.Slug != saved.Slug && p.Owner == owner && p.Name.Equals(saved.Name, StringComparison.OrdinalIgnoreCase)))
                 throw new ArgumentException("Choose a distinct name for this profile.");
             _store.SaveProfile(saved);
-            if (prior != null) _failures.TryRemove((prior.Slug, prior.Version), out _);
+            if (prior != null) ClearFailure(prior);
             _profiles = _store.ReadProfiles();
             return saved;
         }
