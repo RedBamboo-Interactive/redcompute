@@ -104,13 +104,17 @@ public sealed partial class AntigravityProviderTests
         Assert.Equal("ready", first.GetProperty("state").GetString());
         Assert.False(first.GetProperty("canRestore").GetBoolean());
         Assert.Equal(2, first.GetProperty("models").GetArrayLength());
-        Assert.False(Directory.Exists(executionHost.LastWorkingDirectory));
+        var firstDirectory = Assert.IsType<string>(executionHost.LastWorkingDirectory);
+        Assert.False(Directory.Exists(firstDirectory));
         var failed = (await Call(edit, "probe", new { }, provider: "fixture-two")).Body;
         Assert.Equal("missing", failed.GetProperty("state").GetString());
         Assert.Empty(failed.GetProperty("models").EnumerateArray());
         cli.Install("fixture-two", Replied());
         var second = (await Call(edit, "probe", new { }, provider: "fixture-two")).Body;
         Assert.Equal("ready", second.GetProperty("state").GetString());
+        var secondDirectory = Assert.IsType<string>(executionHost.LastWorkingDirectory);
+        Assert.NotEqual(firstDirectory, secondDirectory);
+        Assert.False(Directory.Exists(secondDirectory));
         var secondConfigured = await Call(edit, "configure", new
         {
             version = second.GetProperty("version").GetInt64(), enabled = false, modes = new { deep = "gemini-4-carbon" },

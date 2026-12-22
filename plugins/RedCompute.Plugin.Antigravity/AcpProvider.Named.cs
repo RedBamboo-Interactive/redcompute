@@ -1,4 +1,3 @@
-using System.IO;
 using System.Text.Json;
 using RedCompute.Core.Sessions;
 using RedCompute.PluginSdk;
@@ -31,41 +30,32 @@ public sealed partial class AcpProvider
 
     public async Task<NamedAcpSettings> ProbeAsync(NamedAcpLaunch launch, CancellationToken ct)
     {
-        var directory = Directory.CreateTempSubdirectory("redcompute-acp-");
-        try
-        {
-            var info = new UnifiedSessionInfo { Id = "probe", Provider = ProviderId, ProjectName = "Connection test", ProjectPath = directory.FullName };
-            string? error = null;
-            var state = "error";
-            var session = await OpenAsync(new SavedSession(info, "local", null, NamedLaunch: launch), ct,
-                (message, code) =>
-                {
-                    error = message;
-                    state = code switch
-                    {
-                        "cli_missing" => "missing",
-                        "acp_connection_required" => "signin",
-                        "acp_timeout" => "timeout",
-                        _ => "error",
-                    };
-                });
-            using var connection = session?.Connection;
-            ct.ThrowIfCancellationRequested();
-            var models = session?.Options.Models.Where(m => !string.IsNullOrWhiteSpace(m.Id))
-                .DistinctBy(m => m.Id).Select(m => new AcpModel(m.Id, m.Name)).ToArray() ?? [];
-            if (models.Length > 0) state = "ready";
-            else error ??= "The agent advertised no selectable models.";
-            return _store.NamedSettings(launch, data => data with
+        using var directory = IsolatedWorkingDirectory.Create(_host, "redcompute-acp-");
+        var info = new UnifiedSessionInfo { Id = "probe", Provider = ProviderId, ProjectName = "Connection test", ProjectPath = directory.Path };
+        string? error = null;
+        var state = "error";
+        var session = await OpenAsync(new SavedSession(info, "local", null, NamedLaunch: launch), ct,
+            (message, code) =>
             {
-                Settings = data.Settings with { Models = models, State = state, Error = error },
+                error = message;
+                state = code switch
+                {
+                    "cli_missing" => "missing",
+                    "acp_connection_required" => "signin",
+                    "acp_timeout" => "timeout",
+                    _ => "error",
+                };
             });
-        }
-        finally
+        using var connection = session?.Connection;
+        ct.ThrowIfCancellationRequested();
+        var models = session?.Options.Models.Where(m => !string.IsNullOrWhiteSpace(m.Id))
+            .DistinctBy(m => m.Id).Select(m => new AcpModel(m.Id, m.Name)).ToArray() ?? [];
+        if (models.Length > 0) state = "ready";
+        else error ??= "The agent advertised no selectable models.";
+        return _store.NamedSettings(launch, data => data with
         {
-            try { directory.Delete(recursive: true); }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-        }
+            Settings = data.Settings with { Models = models, State = state, Error = error },
+        });
     }
 
     internal async Task<NamedAcpLaunch?> FindNamedLaunchAsync(string provider, CancellationToken ct)
