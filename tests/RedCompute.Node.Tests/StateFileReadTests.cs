@@ -14,6 +14,7 @@ namespace RedCompute.Node.Tests;
 /// Windows a read that meets the replace in flight, or a scanner that shares nothing, is refused for a moment; each reader
 /// waits it out (<c>TransientFileLocks</c>, 2 s) instead of failing the command or the agent's step.
 /// </summary>
+[Collection(TimingCollection.Name)]
 public sealed class StateFileReadTests : IDisposable
 {
     private const string NodeId = "node_01JTESTTESTTESTTESTTESTTES";

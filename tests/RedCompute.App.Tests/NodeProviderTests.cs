@@ -36,6 +36,7 @@ namespace RedCompute.App.Tests;
 /// a remote GPU has its own gate; a remote job is costed from
 /// its node's GPU; and RedCompute stopping never stops a node's runtime.
 /// </summary>
+[Collection(TimingCollection.Name)]
 public sealed class NodeProviderTests : IAsyncLifetime
 {
     private const string Admin = "user-admin";

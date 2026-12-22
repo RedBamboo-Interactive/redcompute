@@ -15,6 +15,7 @@ namespace RedCompute.Node.Tests;
 /// <see cref="AssetStoreRig"/>: the feature, the block list the write keeps beside <c>files/</c>, ranges served block by
 /// block against that list, every refusal with zero bytes, the separate pool of four, cancel, priority and confinement.
 /// </summary>
+[Collection(TimingCollection.Name)]
 public sealed class AssetStoreRangeHostTests : AssetStoreRig
 {
     // ================================================================= the feature

@@ -6,6 +6,7 @@ using Xunit;
 namespace RedCompute.NodeLink.Tests;
 
 /// <summary>Client, server and sessions over in-memory pipes, with short clocks.</summary>
+[Collection(TimingCollection.Name)]
 public sealed class LinkSessionTests
 {
     [Fact]

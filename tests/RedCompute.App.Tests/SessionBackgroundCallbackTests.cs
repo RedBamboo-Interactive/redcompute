@@ -12,6 +12,7 @@ namespace RedCompute.App.Tests;
 // delegation left nobody told when the woken turn finished. The turn is still reported, with
 // backgroundTasksRunning, and the registration re-arms for the woken turn under a distinct
 // deliverySequence. Idle with nothing running behaves exactly as before.
+[Collection(TimingCollection.Name)]
 public sealed class SessionBackgroundCallbackTests
 {
     private const string CompleteUrl = "http://localhost/complete";

@@ -13,6 +13,7 @@ namespace RedCompute.NodeLink.Tests;
 /// revoked-unverified, keys kept, runtime running. These tests run the link over real WebSockets (the same
 /// ManagedWebSocket Kestrel and ClientWebSocket use) on loopback TCP.
 /// </summary>
+[Collection(TimingCollection.Name)]
 public sealed class WebSocketCloseTests
 {
     private const string NodeId = LinkPair.NodeId;
