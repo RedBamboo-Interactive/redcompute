@@ -15,6 +15,7 @@ namespace RedCompute.NodeLink.Tests;
 /// ephemeral channel holds a gap-free prefix, and the whole of it unless the scenario legitimately
 /// lost the link session. Seeds: 200 per schedule, or NODELINK_FAULT_SEEDS. A failure names its seed.
 /// </summary>
+[Collection(TimingCollection.Name)]
 public sealed class FaultInjectionTests(ITestOutputHelper output)
 {
     private static int Seeds => int.TryParse(Environment.GetEnvironmentVariable("NODELINK_FAULT_SEEDS"), out var n) && n > 0 ? n : 200;

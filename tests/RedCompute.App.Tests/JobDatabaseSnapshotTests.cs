@@ -14,6 +14,7 @@ using Xunit;
 
 namespace RedCompute.App.Tests;
 
+[Collection(JobSnapshotCollection.Name)]
 public sealed class JobDatabaseSnapshotTests : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "rc-snapshot-" + Guid.NewGuid().ToString("N"));

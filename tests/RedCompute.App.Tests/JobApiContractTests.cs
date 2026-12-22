@@ -23,6 +23,7 @@ using Xunit;
 
 namespace RedCompute.App.Tests;
 
+[Collection(JobSnapshotCollection.Name)]
 public sealed partial class JobApiContractTests : IAsyncLifetime
 {
     private readonly string _directory = Path.Combine(
