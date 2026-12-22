@@ -148,7 +148,8 @@ public sealed partial class CapabilityInvoker
     {
         if (string.IsNullOrWhiteSpace(raw)) return "empty";
         if (kind == VoiceInferenceKind.WorkIntent) return "invalid_format";
-        if (target.Provider == "codex") return "invalid_format";
+        if (target.Provider == "codex")
+            return string.IsNullOrWhiteSpace(ReadCodexEmotion(raw).Text) ? "no_speech" : "invalid_format";
         if (raw.Length > 1_500 || !ResponseSchema.TryExtractJson(raw, out var json, out _)) return "unparseable";
         var schema = kind == VoiceInferenceKind.SpokenDelivery ? VoiceDeliverySchema : VoiceDecisionSchema;
         return schema.Validate(json).Count != 0 ? "schema_invalid" : "invalid_route";
@@ -252,7 +253,20 @@ public sealed partial class CapabilityInvoker
             var acknowledgment = text[(lineEnd + 1)..].Trim();
             return new(null) { Acknowledgment = IsPlainVoiceText(acknowledgment, 120) ? acknowledgment : null, Emotion = emotion };
         }
-        return IsPlainVoiceText(text, 240) ? new(text) { Emotion = emotion } : null;
+        if (IsPlainVoiceText(text, 240)) return new(text) { Emotion = emotion };
+        return SpeechBeforeTrailingListen(text, 240) is { } spoken ? new(spoken) { Emotion = emotion } : null;
+    }
+
+    /// <summary>
+    /// A good reply followed by a stray trailing <c>__LEAF_LISTEN__</c> is the reply: the token is salvaged away when it is
+    /// only a trailing token and what remains is plain voice text. Null otherwise (the token elsewhere stays invalid).
+    /// </summary>
+    private static string? SpeechBeforeTrailingListen(string text, int maximumLength)
+    {
+        var trimmed = text.TrimEnd();
+        if (!trimmed.EndsWith(VoiceListen, StringComparison.Ordinal)) return null;
+        var rest = trimmed[..^VoiceListen.Length].TrimEnd();
+        return rest.Length > 0 && IsPlainVoiceText(rest, maximumLength) ? rest : null;
     }
 
     private static (string? Text, VoiceEmotion Emotion) ReadCodexEmotion(string? raw)
@@ -282,7 +296,7 @@ public sealed partial class CapabilityInvoker
             && !text.Contains(VoiceEmotionPrefix, StringComparison.OrdinalIgnoreCase) && !text.Any(char.IsControl)
             && !text.Contains('`') && !text.Contains("://", StringComparison.Ordinal);
 
-    private static VoiceConversationDecision? ReadVoiceDecision(VoiceInferenceTarget target, string? raw, VoiceInferenceKind kind)
+    internal static VoiceConversationDecision? ReadVoiceDecision(VoiceInferenceTarget target, string? raw, VoiceInferenceKind kind)
     {
         if (kind == VoiceInferenceKind.WorkIntent)
         {
@@ -296,8 +310,9 @@ public sealed partial class CapabilityInvoker
             if (!delivery) return ReadCodexVoiceDecision(raw);
             var (spoken, emotion) = ReadCodexEmotion(raw);
             if (spoken == VoiceListen) return new(null) { Listen = true, Emotion = emotion };
-            return spoken is not null && IsPlainVoiceText(spoken, MaxDeliveryChars)
-                ? new(spoken) { Emotion = emotion } : null;
+            if (spoken is not null && IsPlainVoiceText(spoken, MaxDeliveryChars)) return new(spoken) { Emotion = emotion };
+            return spoken is not null && SpeechBeforeTrailingListen(spoken, MaxDeliveryChars) is { } salvaged
+                ? new(salvaged) { Emotion = emotion } : null;
         }
 
         var schema = delivery ? VoiceDeliverySchema : VoiceDecisionSchema;

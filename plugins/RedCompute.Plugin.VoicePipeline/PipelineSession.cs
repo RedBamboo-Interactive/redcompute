@@ -1132,6 +1132,7 @@ internal sealed class PipelineSession
                 ? await Choose().ConfigureAwait(false)
                 : new TurnChoice(audibilityReply, null, true, VoiceEmotion.Neutral);
             routing.Token.ThrowIfCancellationRequested();
+            bool asked = false;
             if (!choice.HasDecision)
             {
                 MarkDecisionUnavailable(job, choice, attempt: 1);
@@ -1151,10 +1152,29 @@ internal sealed class PipelineSession
                         }
                     }
                     Mark("model_decision_retry", job.UtteranceId);
+                    asked = true;
                     choice = await Choose().ConfigureAwait(false);
                     routing.Token.ThrowIfCancellationRequested();
                     if (!choice.HasDecision) MarkDecisionUnavailable(job, choice, attempt: 2);
                 }
+            }
+            // On a one-to-one call a wrongly silent turn costs more than answering an aside: one independent second look.
+            if (choice.Listen && !asked && _audience is null && audibilityReply is null
+                && _time.GetElapsedTime(decisionStarted) < DecisionRetryWindow)
+            {
+                lock (_state)
+                {
+                    if (IsClosing) return (DirectOutcome.Handled, null, VoiceEmotion.Neutral);
+                    if (InputInSpeech || NewerInputWaiting(job.Seq))
+                    {
+                        Mark("model_decision_deferred", job.UtteranceId);
+                        return (DirectOutcome.Requeue, null, VoiceEmotion.Neutral);
+                    }
+                }
+                Mark("model_listen_retry", job.UtteranceId);
+                choice = await Choose().ConfigureAwait(false);
+                routing.Token.ThrowIfCancellationRequested();
+                if (!choice.HasDecision) MarkDecisionUnavailable(job, choice, attempt: 2);
             }
             if (choice.Listen)
             {

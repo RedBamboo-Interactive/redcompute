@@ -170,6 +170,100 @@ public sealed class VoiceNeverSilentTests
         Assert.DoesNotContain(lines, line => line.Contains("Workspace") || line.Contains("I hear you"));
     }
 
+    [Theory]
+    [InlineData("That sounds like a lot of work. __LEAF_LISTEN__", "That sounds like a lot of work.", false)]
+    [InlineData("That sounds like a lot of work.\n__LEAF_LISTEN__\n__LEAF_EMOTION__: neutral", "That sounds like a lot of work.", false)]
+    [InlineData("__LEAF_LISTEN__", null, true)]
+    [InlineData("__LEAF_LISTEN__\n__LEAF_EMOTION__: neutral", null, true)]
+    public void A_reply_with_a_stray_trailing_listen_token_is_still_the_reply(string raw, string? speech, bool listen)
+    {
+        var decision = CapabilityInvoker.ReadCodexVoiceDecision(raw);
+        Assert.NotNull(decision);
+        Assert.Equal(speech, decision.Speech);
+        Assert.Equal(listen, decision.Listen);
+        var delivery = CapabilityInvoker.ReadVoiceDecision(new("codex", "m", null), raw, CapabilityInvoker.VoiceInferenceKind.SpokenDelivery);
+        Assert.Equal(speech, delivery!.Speech);
+        Assert.Equal(listen, delivery.Listen);
+    }
+
+    [Theory]
+    [InlineData("__LEAF_LISTEN__ That sounds like a lot.")]
+    [InlineData("That __LEAF_LISTEN__ sounds like a lot.")]
+    [InlineData("__LEAF_LISTEN__ __LEAF_LISTEN__")]
+    public void The_listen_token_anywhere_but_the_end_still_makes_no_decision(string raw)
+        => Assert.Null(CapabilityInvoker.ReadCodexVoiceDecision(raw));
+
+    [Fact]
+    public void An_emotion_only_output_is_no_decision_with_the_reason_no_speech()
+    {
+        var codex = new VoiceInferenceTarget("codex", "m", null);
+        Assert.Null(CapabilityInvoker.ReadCodexVoiceDecision("__LEAF_EMOTION__: neutral"));
+        Assert.Equal("no_speech", CapabilityInvoker.DiagnoseVoiceFailure(codex, "__LEAF_EMOTION__: neutral",
+            CapabilityInvoker.VoiceInferenceKind.Conversation));
+        Assert.Equal("invalid_format", CapabilityInvoker.DiagnoseVoiceFailure(codex, "Look at https://example.test",
+            CapabilityInvoker.VoiceInferenceKind.Conversation));
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task A_one_to_one_listen_is_asked_again_and_the_second_answer_is_spoken()
+    {
+        var answers = new ConcurrentQueue<VoiceConversationDecision?>();
+        answers.Enqueue(new(null) { Listen = true });
+        answers.Enqueue(new("That sounds like a busy few hours."));
+        var (lines, _, calls) = await RunOneToOneAsync(answers, requeue: false);
+
+        Assert.Contains(lines, l => l.Contains("stage=model_listen_retry "));
+        Assert.DoesNotContain(lines, l => l.Contains("stage=model_listen "));
+        Assert.Contains("That sounds like a busy few hours.", calls.SpokenTexts);
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task A_one_to_one_listen_confirmed_by_the_second_look_is_honoured()
+    {
+        var answers = new ConcurrentQueue<VoiceConversationDecision?>();
+        answers.Enqueue(new(null) { Listen = true });
+        answers.Enqueue(new(null) { Listen = true });
+        var (lines, _, calls) = await RunOneToOneAsync(answers, requeue: false);
+        await UntilAsync(() => lines.Any(l => l.Contains("stage=model_listen ")), 3_000);
+
+        Assert.Single(lines, l => l.Contains("stage=model_listen_retry "));
+        Assert.Contains(lines, l => l.Contains("stage=model_listen "));
+        Assert.DoesNotContain(lines, l => l.Contains("stage=model_holding_line "));
+        Assert.Empty(calls.SpokenTexts);
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task A_room_listen_is_honoured_at_once()
+    {
+        var answers = new ConcurrentQueue<VoiceConversationDecision?>();
+        answers.Enqueue(new(null) { Listen = true });
+        answers.Enqueue(new("I should not be asked twice."));
+        var lines = new ConcurrentQueue<string>();
+        var calls = Script(answers);
+        calls.SttDefaultText = Second;
+        var events = new EventLog();
+        var provider = NewProvider(Config(Enable), lines.Enqueue, calls, _ => throw new InvalidOperationException("Room requested a device peer."));
+        await provider.StartAsync();
+        var session = await provider.CreateVoiceSessionAsync(
+            Request(parallelConversation: true) with { OfferSdp = "", RoomAgentName = "Nova" }, events.Sink, default);
+        using var socket = new RoomVoiceMediaTests.MediaSocket();
+        var media = provider.RunRoomMediaAsync(session.ProviderSessionId, socket, default);
+        try
+        {
+            await events.WaitForType("session.started");
+            socket.Send(new { type = "roster", participants = new[] { new { key = "caller", name = "Caller" } } });
+            await RoomVoiceMediaTests.FeedTurnAsync(socket);
+            Assert.True(await UntilAsync(() => lines.Any(l => l.Contains("stage=model_listen ")), 10_000), string.Join(Environment.NewLine, lines));
+            Assert.DoesNotContain(lines, l => l.Contains("stage=model_listen_retry "));
+            Assert.Empty(calls.SpokenTexts);
+        }
+        finally
+        {
+            await provider.CloseVoiceSessionAsync(session.ProviderSessionId, default);
+            await media;
+        }
+    }
+
     [Fact]
     public void A_model_output_without_a_decision_is_diagnosed_by_kind_never_by_content()
     {
