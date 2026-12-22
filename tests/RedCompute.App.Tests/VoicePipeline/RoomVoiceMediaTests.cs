@@ -54,7 +54,7 @@ public sealed class RoomVoiceMediaTests
         }
     }
 
-    private static async Task FeedTurnAsync(MediaSocket socket)
+    internal static async Task FeedTurnAsync(MediaSocket socket)
     {
         var voiced = new byte[640];
         for (var i = 0; i < 320; i++) System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(voiced.AsSpan(i * 2), 6000);
@@ -66,7 +66,7 @@ public sealed class RoomVoiceMediaTests
         }
     }
 
-    private sealed class MediaSocket : WebSocket
+    internal sealed class MediaSocket : WebSocket
     {
         private readonly Channel<byte[]> _input = Channel.CreateUnbounded<byte[]>();
         public ConcurrentQueue<(WebSocketMessageType Type, byte[] Bytes)> Output { get; } = new();

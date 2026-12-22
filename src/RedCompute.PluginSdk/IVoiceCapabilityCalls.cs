@@ -89,6 +89,26 @@ public sealed record VoiceConversationDecision(string? Speech)
     /// thought or words addressed to someone else; for a delivery it leaves the written result in the discussion.
     /// </summary>
     public bool Listen { get; init; }
+
+    /// <summary>
+    /// Set instead of a decision when the model produced none: why (<c>empty</c>, <c>unparseable</c>, <c>invalid_format</c>,
+    /// <c>schema_invalid</c>, <c>cancelled</c>, <c>timeout</c>, <c>provider_error</c> ...). Never content. The reader treats
+    /// such an answer as no decision at all.
+    /// </summary>
+    public string? Unavailable { get; init; }
+
+    /// <summary>Length of the raw model output when <see cref="Unavailable"/> is set (never its text).</summary>
+    public int RawLength { get; init; }
+
+    public static VoiceConversationDecision NoDecision(string reason, int rawLength = 0)
+        => new((string?)null) { Unavailable = reason, RawLength = rawLength };
+}
+
+/// <summary>Markers the voice pipeline puts into its own prompts so the model call can adapt its output rules.</summary>
+public static class VoiceCallPrompts
+{
+    /// <summary>Present in the speaking prompt of a multi-party room call, absent from a one-to-one call.</summary>
+    public const string RoomCallMarker = "This is a room call with several people.";
 }
 
 /// <summary>

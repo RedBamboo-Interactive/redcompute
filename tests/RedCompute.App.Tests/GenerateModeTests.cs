@@ -20,6 +20,10 @@ namespace RedCompute.App.Tests;
 [Collection("Unified session endpoint mapping")]
 public sealed class GenerateModeTests
 {
+    // A failed model call answers either nothing or a no-decision that carries only its reason.
+    private static void AssertNoDecision(VoiceConversationDecision? decision)
+        => Assert.True(decision is null || decision.Unavailable is not null && decision.Speech is null && !decision.Listen);
+
     [Fact]
     public async Task Ollama_voice_target_requires_the_call_grant_and_cannot_fall_through_to_generic_inference()
     {
@@ -47,18 +51,18 @@ public sealed class GenerateModeTests
         invoker.AttachVoiceAuthority(authority);
         VoiceHistoryMessage[] history = [new("assistant", "Bonjour."), new("user", "Salut.")];
 
-        Assert.Null(await invoker.DecideVoiceTurnAsync(new SessionCallAuthorization("call"), "Use French.", history, default));
-        Assert.Null(await invoker.DecideVoiceTurnAsync(authorization, "Use French.",
+        AssertNoDecision(await invoker.DecideVoiceTurnAsync(new SessionCallAuthorization("call"), "Use French.", history, default));
+        AssertNoDecision(await invoker.DecideVoiceTurnAsync(authorization, "Use French.",
             [new("user", new string('a', 1_501))], default));
         Assert.Equal(0, calls);
         Assert.Equal("Salut !", (await invoker.DecideVoiceTurnAsync(authorization, "Use French.", history, default))!.Speech);
 
         raw = """{"route":"speak","text":"Salut !","tool":"anything"}""";
-        Assert.Null(await invoker.DecideVoiceTurnAsync(authorization, "Use French.", history, default));
+        AssertNoDecision(await invoker.DecideVoiceTurnAsync(authorization, "Use French.", history, default));
         raw = null;
-        Assert.Null(await invoker.DecideVoiceTurnAsync(authorization, "Use French.", history, default));
+        AssertNoDecision(await invoker.DecideVoiceTurnAsync(authorization, "Use French.", history, default));
         lifetime.Cancel();
-        Assert.Null(await invoker.DecideVoiceTurnAsync(authorization, "Use French.", history, default));
+        AssertNoDecision(await invoker.DecideVoiceTurnAsync(authorization, "Use French.", history, default));
         Assert.Equal(3, calls);
         Assert.Equal(0, fixture.GenerateCalls);
     }
@@ -79,10 +83,10 @@ public sealed class GenerateModeTests
         invoker.AttachVoiceAuthority(authority);
         VoiceHistoryMessage[] history = [new("user", "Hello.")];
 
-        Assert.Null(await invoker.DecideVoiceTurnAsync(authorization, "Fixture persona.", history, default));
+        AssertNoDecision(await invoker.DecideVoiceTurnAsync(authorization, "Fixture persona.", history, default));
         Assert.Equal(0, fixture.GenerateCalls);
         authority.Grant = authority.Grant with { InferenceTarget = new("test", "pinned-model", "low") };
-        Assert.Null(await invoker.DecideVoiceTurnAsync(new SessionCallAuthorization("call"), "Fixture persona.", history, default));
+        AssertNoDecision(await invoker.DecideVoiceTurnAsync(new SessionCallAuthorization("call"), "Fixture persona.", history, default));
         Assert.Equal(0, fixture.GenerateCalls);
 
         var decision = await invoker.DecideVoiceTurnAsync(authorization, "Fixture persona.", history, default);
@@ -94,12 +98,12 @@ public sealed class GenerateModeTests
         Assert.Equal(120, fixture.LastRequest.MaxTokens);
 
         fixture.Isolation = SessionIsolation.SandboxedBestEffort;
-        Assert.Null(await invoker.DecideVoiceTurnAsync(authorization, "Fixture persona.", history, default));
+        AssertNoDecision(await invoker.DecideVoiceTurnAsync(authorization, "Fixture persona.", history, default));
         fixture.Isolation = SessionIsolation.VerifiedToolFree;
         fixture.Text = """{"route":"speak","text":"Hello there.","tool":"anything"}""";
-        Assert.Null(await invoker.DecideVoiceTurnAsync(authorization, "Fixture persona.", history, default));
+        AssertNoDecision(await invoker.DecideVoiceTurnAsync(authorization, "Fixture persona.", history, default));
         lifetime.Cancel();
-        Assert.Null(await invoker.DecideVoiceTurnAsync(authorization, "Fixture persona.", history, default));
+        AssertNoDecision(await invoker.DecideVoiceTurnAsync(authorization, "Fixture persona.", history, default));
         Assert.Equal(3, fixture.GenerateCalls);
     }
 
@@ -119,7 +123,7 @@ public sealed class GenerateModeTests
             new("test", "pinned-model", "low"))));
         VoiceHistoryMessage[] messages = [new("user", new string('a', 2_000))];
 
-        Assert.Null(await invoker.DecideVoiceTurnAsync(authorization, "Route.", messages, default));
+        AssertNoDecision(await invoker.DecideVoiceTurnAsync(authorization, "Route.", messages, default));
         var delivery = await invoker.ComposeVoiceDeliveryAsync(authorization, "Render the result.", messages, default);
         Assert.Equal(spoken, delivery?.Speech);
         Assert.True(fixture.LastRequest!.RequireToolFree);

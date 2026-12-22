@@ -227,10 +227,10 @@ internal sealed class PipelineSession
         _rateLimited, _closed.Task.IsCompleted);
 
     private void Mark(string name, string? utteranceId = null, long? atMs = null, string? speechId = null,
-        string? delegationId = null)
+        string? delegationId = null, string? detail = null)
     {
         try { _trace?.Invoke(_id, name, DateTimeOffset.UtcNow); } catch { }
-        _log($"[voice-pipeline] {_id}: stage={name} elapsedMs={atMs ?? _clock.ElapsedMilliseconds} "
+        _log($"[voice-pipeline] {_id}: stage={name}{(detail is null ? "" : " " + detail)} elapsedMs={atMs ?? _clock.ElapsedMilliseconds} "
             + $"utteranceId={utteranceId ?? "-"} speechId={speechId ?? "-"} delegationId={delegationId ?? "-"}");
     }
 
@@ -1125,12 +1125,37 @@ internal sealed class PipelineSession
             var audibilityReply = _parallelConversation && earlier.Length == 0
                 ? AudibilityReply(text, speech.Settings.TtsLanguage) : null;
             Mark(audibilityReply is null ? "model_start" : "direct_audibility_check", job.UtteranceId);
+            long decisionStarted = _time.GetTimestamp();
+            Task<TurnChoice> Choose() => _conversation!.ChooseAsync(SpeakerText(job, text), pending, routing.Token, speech.Settings,
+                earlierStillRecognizing, [.. earlier.Select(turn => SpeakerText(turn.Job, turn.Text))]);
             var choice = audibilityReply is null
-                ? await _conversation!.ChooseAsync(SpeakerText(job, text), pending, routing.Token, speech.Settings,
-                    earlierStillRecognizing, [.. earlier.Select(turn => SpeakerText(turn.Job, turn.Text))]).ConfigureAwait(false)
+                ? await Choose().ConfigureAwait(false)
                 : new TurnChoice(audibilityReply, null, true, VoiceEmotion.Neutral);
             routing.Token.ThrowIfCancellationRequested();
-            if (!choice.HasDecision) Mark("model_decision_unavailable", job.UtteranceId);
+            if (!choice.HasDecision)
+            {
+                MarkDecisionUnavailable(job, choice, attempt: 1);
+                // A decision lost to a failed model call is not a decision to stay silent: ask once more while the person
+                // is still waiting, unless a greeting already has its answer.
+                if (_parallelConversation && audibilityReply is null
+                    && GreetingFallback(text, speech.Settings.TtsLanguage) is null
+                    && _time.GetElapsedTime(decisionStarted) < DecisionRetryWindow)
+                {
+                    lock (_state)
+                    {
+                        if (IsClosing) return (DirectOutcome.Handled, null, VoiceEmotion.Neutral);
+                        if (InputInSpeech || NewerInputWaiting(job.Seq))
+                        {
+                            Mark("model_decision_deferred", job.UtteranceId);
+                            return (DirectOutcome.Requeue, null, VoiceEmotion.Neutral);
+                        }
+                    }
+                    Mark("model_decision_retry", job.UtteranceId);
+                    choice = await Choose().ConfigureAwait(false);
+                    routing.Token.ThrowIfCancellationRequested();
+                    if (!choice.HasDecision) MarkDecisionUnavailable(job, choice, attempt: 2);
+                }
+            }
             if (choice.Listen)
             {
                 lock (_state)
@@ -1144,7 +1169,15 @@ internal sealed class PipelineSession
             }
             var sentences = choice.Reply ?? (_parallelConversation ? choice.Acknowledgment : null);
             if (sentences is null && _parallelConversation && !choice.HasDecision)
+            {
                 sentences = GreetingFallback(text, speech.Settings.TtsLanguage);
+                // A person on a one-to-one call who spoke to us never gets silence. A room keeps today's behaviour.
+                if (sentences is null && _audience is null && !DelegationStartedFor(batch))
+                {
+                    sentences = HoldingLine(speech.Settings.TtsLanguage);
+                    if (sentences is not null) Mark("model_holding_line", job.UtteranceId);
+                }
+            }
             if (sentences is null)
             {
                 Mark(_parallelConversation ? "model_no_speech" : "model_delegate", job.UtteranceId);
@@ -1186,7 +1219,7 @@ internal sealed class PipelineSession
         catch (Exception) when (routing.IsCancellationRequested)
         {
             // Fresh speech took the floor. The turn is decided again together with what comes next.
-            Mark("model_decision_cancelled", job.UtteranceId);
+            Mark("model_decision_cancelled", job.UtteranceId, detail: "reason=cancelled");
             return (IsClosing ? DirectOutcome.Handled : DirectOutcome.Requeue, null, VoiceEmotion.Neutral);
         }
         finally
@@ -1203,6 +1236,26 @@ internal sealed class PipelineSession
             }
         }
     }
+
+    private static readonly TimeSpan DecisionRetryWindow = TimeSpan.FromSeconds(4);
+
+    private void MarkDecisionUnavailable(TurnJob job, TurnChoice choice, int attempt)
+        => Mark("model_decision_unavailable", job.UtteranceId,
+            detail: $"reason={choice.Unavailable ?? "unspecified"} len={choice.RawLength}" + (attempt > 1 ? $" attempt={attempt}" : ""));
+
+    /// <summary>A delegation (background work) for any of these turns is already running: it will speak for them.</summary>
+    private bool DelegationStartedFor(CommittedTurn[] batch)
+    {
+        lock (_state)
+            return _hybridDelegations.Values.Any(work => batch.Any(turn => turn.Job.Seq == work.Turn));
+    }
+
+    private static IReadOnlyList<string>? HoldingLine(string language) => language switch
+    {
+        "English" => ["Mmh, go on."],
+        "French" => ["Mmh, je t'écoute."],
+        _ => null,
+    };
 
     private static IReadOnlyList<string>? AudibilityReply(string text, string language)
     {

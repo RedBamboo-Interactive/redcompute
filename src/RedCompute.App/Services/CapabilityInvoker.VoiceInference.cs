@@ -36,6 +36,19 @@ public sealed partial class CapabilityInvoker
         If the words were addressed to someone else, are an unfinished thought, or need no reply at all,
         write exactly __LEAF_LISTEN__ and nothing else. You keep listening and nobody hears anything.
         """;
+    // One-to-one calls: a statement addressed to the agent is never "no reply at all".
+    private const string CodexVoiceOutputOneToOne = """
+        Write a conversational reply in one or two short plain sentences. Keep the spoken words
+        free of JSON, labels, quotes around the answer, and stage directions.
+        A request to remember, save, or recall information about the person is work, even if you could guess
+        or give general advice. A greeting or social aside does not change the work route.
+        If the request requires work, write __LEAF_DELEGATE__ on the first line and one short, natural
+        acknowledgment on the second line. Make it specific to the request. Your work proceeds while the acknowledgment is spoken. Acknowledge the intent in the first person and keep
+        internal session details out of speech. Avoid unverified results, invented progress, or external commitments.
+        A statement, news, a story or a correction addressed to you gets a short spoken reply, even when it asks nothing.
+        Only if the words were clearly addressed to someone else, or are clearly an unfinished thought,
+        write exactly __LEAF_LISTEN__ and nothing else. You keep listening and nobody hears anything.
+        """;
     private const string CodexDeliveryListen = """
         If the conversation has moved on so that saying this result now would interrupt or confuse it,
         write exactly __LEAF_LISTEN__ instead. The written result stays in the discussion.
@@ -94,7 +107,7 @@ public sealed partial class CapabilityInvoker
             if (!ValidVoicePrompt(system, messages, kind))
             {
                 report("invalid_prompt");
-                return null;
+                return VoiceConversationDecision.NoDecision("invalid_prompt");
             }
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct, sessionToken);
             budget.CancelAfter(TimeSpan.FromSeconds(5));
@@ -116,16 +129,29 @@ public sealed partial class CapabilityInvoker
         if (!result.Success)
         {
             report("provider_failed");
-            return null;
+            return VoiceConversationDecision.NoDecision("provider_error");
         }
         if (result.Isolation != SessionIsolation.VerifiedToolFree)
         {
             report("isolation_rejected");
-            return null;
+            return VoiceConversationDecision.NoDecision("isolation_rejected");
         }
         var decision = ReadVoiceDecision(target, result.Text, kind);
-        if (decision is null) report(string.IsNullOrWhiteSpace(result.Text) ? "empty_reply" : "invalid_reply");
-        return decision;
+        if (decision is not null) return decision;
+        var reason = DiagnoseVoiceFailure(target, result.Text, kind);
+        report(reason == "empty" ? "empty_reply" : "invalid_reply");
+        return VoiceConversationDecision.NoDecision(reason, result.Text?.Length ?? 0);
+    }
+
+    /// <summary>Why a raw model output produced no decision. Never returns or logs the text.</summary>
+    internal static string DiagnoseVoiceFailure(VoiceInferenceTarget target, string? raw, VoiceInferenceKind kind)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "empty";
+        if (kind == VoiceInferenceKind.WorkIntent) return "invalid_format";
+        if (target.Provider == "codex") return "invalid_format";
+        if (raw.Length > 1_500 || !ResponseSchema.TryExtractJson(raw, out var json, out _)) return "unparseable";
+        var schema = kind == VoiceInferenceKind.SpokenDelivery ? VoiceDeliverySchema : VoiceDecisionSchema;
+        return schema.Validate(json).Count != 0 ? "schema_invalid" : "invalid_route";
     }
 
     private static bool ValidVoicePrompt(string system, IReadOnlyList<VoiceHistoryMessage> messages, VoiceInferenceKind kind)
@@ -145,7 +171,7 @@ public sealed partial class CapabilityInvoker
         var schema = plainSpeech ? null : delivery ? VoiceDeliverySchema : VoiceDecisionSchema;
         var outputInstructions = schema?.PromptInstruction() ?? (delivery
             ? $"Write the complete spoken reply in one paragraph, up to {MaxDeliveryChars} characters. Return only the words to speak.\n{CodexDeliveryListen}"
-            : CodexVoiceOutput);
+            : system.Contains(VoiceCallPrompts.RoomCallMarker, StringComparison.Ordinal) ? CodexVoiceOutput : CodexVoiceOutputOneToOne);
         if (plainSpeech) outputInstructions += "\n\n" + CodexEmotionOutput;
         return new(target.Model, system + "\n\n" + outputInstructions,
             history, delivery ? 220 : 120, target.Effort,
@@ -168,9 +194,10 @@ public sealed partial class CapabilityInvoker
         IReadOnlyList<VoiceHistoryMessage> messages, CancellationToken ct, VoiceInferenceKind kind)
     {
         var grant = _voice?.Authorize(authorization);
-        if (grant?.InferenceTarget is not { } target || string.IsNullOrWhiteSpace(target.Model)
-            || !ValidVoicePrompt(system, messages, kind))
+        if (grant?.InferenceTarget is not { } target || string.IsNullOrWhiteSpace(target.Model))
             return null;
+        if (!ValidVoicePrompt(system, messages, kind))
+            return VoiceConversationDecision.NoDecision("invalid_prompt");
 
         using var call = CancellationTokenSource.CreateLinkedTokenSource(ct, grant.SessionToken);
         call.CancelAfter(TimeSpan.FromSeconds(kind == VoiceInferenceKind.WorkIntent ? 12 : 5));
@@ -182,7 +209,8 @@ public sealed partial class CapabilityInvoker
                 var bounded = messages.Select(message => (message.Role, message.Content)).ToArray();
                 var decisionText = await OllamaVoiceCompletion(target.Model, system, bounded, call.Token).ConfigureAwait(false);
                 call.Token.ThrowIfCancellationRequested();
-                return ReadVoiceDecision(target, decisionText, kind);
+                return ReadVoiceDecision(target, decisionText, kind)
+                    ?? VoiceConversationDecision.NoDecision(DiagnoseVoiceFailure(target, decisionText, kind), decisionText?.Length ?? 0);
             }
             if (_registry?.Get("ai-session")?.Providers.TryGetValue(target.Provider, out var backend) != true
                 || backend is not ISessionProvider provider
@@ -198,14 +226,16 @@ public sealed partial class CapabilityInvoker
         }
         catch (OperationCanceledException)
         {
-            LogVoiceInference(grant, target, "cancelled_or_timed_out");
-            return null;
+            // The caller's token firing is a cancel (fresh speech, session end); the call's own bound is a timeout.
+            var cancelled = ct.IsCancellationRequested || grant.SessionToken.IsCancellationRequested;
+            LogVoiceInference(grant, target, cancelled ? "cancelled" : "timeout");
+            return VoiceConversationDecision.NoDecision(cancelled ? "cancelled" : "timeout");
         }
         catch (Exception)
         {
             // Provider errors can include model input.
             LogVoiceInference(grant, target, "provider_exception");
-            return null;
+            return VoiceConversationDecision.NoDecision("provider_error");
         }
     }
 
