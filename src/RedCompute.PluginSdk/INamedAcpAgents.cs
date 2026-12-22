@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using RedCompute.Core.Jobs;
 using RedCompute.Core.Sessions;
 
@@ -8,7 +9,11 @@ public sealed record NamedAcpLaunch(string InstallationId, string NodeId, string
     string ExtensionId, string Provider, string Revision, string Executable);
 
 public sealed record NamedAcpSettings(long Version, bool Enabled, Dictionary<string, string> Modes,
-    string State, AcpModel[] Models, string? Error = null);
+    string State, AcpModel[] Models, string? Error = null)
+{
+    [JsonIgnore]
+    public bool CanRestore { get; init; }
+}
 
 public interface INamedAcpAgents
 {

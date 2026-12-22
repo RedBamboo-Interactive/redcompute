@@ -4,6 +4,7 @@ using System.Net.Http;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -39,7 +40,7 @@ public sealed partial class AntigravityProviderTests
         using var leaf = new NamedLeaf();
         using var http = new HttpClient(leaf);
         var config = new RedComputeConfig { RedLeafUrl = "http://fixture.invalid" };
-        var catalog = new ProviderConfigService(config, (_, _) => { }, http);
+        var catalog = new ProviderConfigService(config, (_, _) => { }, http, () => leaf.Token);
         catalog.AttachAcp(host);
         catalog.AttachNamedAcp(host, "node_fixture");
         using var qualityHttp = new HttpClient(new QualityModeServiceTests.CatalogHandler(modesJson: "[]"));
@@ -101,6 +102,7 @@ public sealed partial class AntigravityProviderTests
         Assert.Equal(400, (await Call(edit, "probe", new { executable = "other" })).Status);
         var first = (await Call(edit, "probe", new { })).Body;
         Assert.Equal("ready", first.GetProperty("state").GetString());
+        Assert.False(first.GetProperty("canRestore").GetBoolean());
         Assert.Equal(2, first.GetProperty("models").GetArrayLength());
         Assert.False(Directory.Exists(executionHost.LastWorkingDirectory));
         var failed = (await Call(edit, "probe", new { }, provider: "fixture-two")).Body;
@@ -109,10 +111,24 @@ public sealed partial class AntigravityProviderTests
         cli.Install("fixture-two", Replied());
         var second = (await Call(edit, "probe", new { }, provider: "fixture-two")).Body;
         Assert.Equal("ready", second.GetProperty("state").GetString());
-        Assert.Equal(200, (await Call(edit, "configure", new
+        var secondConfigured = await Call(edit, "configure", new
         {
             version = second.GetProperty("version").GetInt64(), enabled = false, modes = new { deep = "gemini-4-carbon" },
+        }, provider: "fixture-two");
+        Assert.Equal(200, secondConfigured.Status);
+        Assert.Equal(200, (await Call(edit, "configure", new
+        {
+            version = secondConfigured.Body.GetProperty("version").GetInt64(), enabled = false, modes = new { deep = Model },
         }, provider: "fixture-two")).Status);
+        var reduced = Replied();
+        var choices = (JsonArray)reduced["rpc"]!["results"]!["session/new"]!["configOptions"]![0]!["options"]!;
+        choices.RemoveAt(1);
+        File.WriteAllText(Path.Combine(cli.CliDirectory, "fixture-two.probe.json"), reduced.ToJsonString());
+        var reducedProbe = (await Call(edit, "probe", new { }, provider: "fixture-two")).Body;
+        Assert.Equal("ready", reducedProbe.GetProperty("state").GetString());
+        Assert.False(reducedProbe.GetProperty("canRestore").GetBoolean());
+        Assert.Equal(400, (await Call(edit, "restore", new { version = reducedProbe.GetProperty("version").GetInt64() },
+            provider: "fixture-two")).Status);
         Assert.Empty(jobs.Created);
         var launch = Assert.Single((await catalog.RefreshNamedAcpAsync(default))!.Agents, a => a.Launch.Provider == "fixture-one").Launch;
         var launches = executionHost.Starts;
@@ -120,6 +136,7 @@ public sealed partial class AntigravityProviderTests
         Assert.Equal(400, (await Call(edit, "configure", new { version, enabled = true, modes = new { deep = "made-up" } })).Status);
         var configured = await Call(edit, "configure", new { version, enabled = true, modes = new { deep = Model } });
         Assert.Equal(200, configured.Status);
+        Assert.True(configured.Body.GetProperty("canRestore").GetBoolean());
         Assert.Equal(409, (await Call(edit, "restore", new { version })).Status);
         var mapped = (await Call(picker)).Body[0].GetProperty("profile");
         Assert.Equal(Model, mapped.GetProperty("modes").GetProperty("deep").GetString());
@@ -134,8 +151,18 @@ public sealed partial class AntigravityProviderTests
         Assert.Equal(Model, session.Model);
         Assert.Equal(Native, session.ProviderSessionId);
         var owner = SessionPersonInput.Stamp(Provenance(), true);
+        leaf.Token = null;
+        var requests = leaf.AgentRequests;
+        Assert.Null(await host.ResumeSessionAsync(session.Id, owner));
+        Assert.Null(await host.StartSessionAsync(cli.Root, Model, Owner, null, null, null, null, null,
+            null, "deep", "fixture-one", null, owner));
+        Assert.Equal(requests, leaf.AgentRequests);
+        Assert.Null(catalog.NamedAcpSnapshot);
+        leaf.Token = NamedLeaf.ServiceToken;
+        Assert.NotNull(await catalog.RefreshNamedAcpAsync(default));
         leaf.Status = HttpStatusCode.ServiceUnavailable;
         Assert.Null(await host.ResumeSessionAsync(session.Id, owner));
+        Assert.NotNull(catalog.NamedAcpSnapshot);
         leaf.Status = HttpStatusCode.OK;
         var reply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         host.SessionStreamEvent += (_, item) => { if (item.Type == "status" && item.Content == "idle") reply.TrySetResult(); };
@@ -196,12 +223,18 @@ public sealed partial class AntigravityProviderTests
 
     private sealed class NamedLeaf : HttpMessageHandler
     {
+        internal const string ServiceToken = "fixture-compute-service";
+        internal string? Token { get; set; } = ServiceToken;
+        internal int AgentRequests { get; private set; }
         internal HttpStatusCode Status { get; set; } = HttpStatusCode.OK;
         internal string Revision { get; set; } = "initial";
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             if (request.RequestUri!.AbsolutePath != "/api/internal/compute/acp-agents")
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]") });
+            AgentRequests++;
+            Assert.Equal("Bearer", request.Headers.Authorization?.Scheme);
+            Assert.Equal(ServiceToken, request.Headers.Authorization?.Parameter);
             var payload = new
             {
                 installationId = "fixture-install", ownerId = Owner,

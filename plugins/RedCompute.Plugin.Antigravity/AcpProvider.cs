@@ -11,8 +11,7 @@ using RedCompute.PluginSdk.Hosting.Local;
 
 namespace RedCompute.Plugin.Antigravity;
 
-/// <summary>One node-local ACP client. Launch authority comes exclusively from the
-/// interactive administrator's profile, never from a session request or entity settings.</summary>
+/// <summary>One node-local ACP client for manual profiles and verified named extensions.</summary>
 public sealed partial class AcpProvider : AcpSessionProvider, IAcpProfiles, INamedAcpAgents
 {
     public Func<CancellationToken, Task<bool>> CanLaunchAsync { internal get; set; } = _ => Task.FromResult(false);

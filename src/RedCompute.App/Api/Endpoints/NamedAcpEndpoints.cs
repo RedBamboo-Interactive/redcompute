@@ -73,10 +73,10 @@ internal static class NamedAcpEndpoints
     }
 
     private static SetupRow Row(NamedAcpAgent agent, NamedAcpSettings state) => new(agent.Launch.ExtensionId,
-        agent.Launch.Provider, agent.Name, state.State, state.Models, state.Modes, state.Enabled, state.Version, state.Error);
+        agent.Launch.Provider, agent.Name, state.State, state.Models, state.Modes, state.Enabled, state.Version, state.CanRestore, state.Error);
 
     private sealed record SetupRow(string ExtensionId, string Provider, string Name, string State, AcpModel[] Models,
-        Dictionary<string, string> Modes, bool Enabled, long Version,
+        Dictionary<string, string> Modes, bool Enabled, long Version, bool CanRestore,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Error);
 
     internal static bool TryParse(string action, JsonElement body, out long version, out bool enabled, out Dictionary<string, string> modes)

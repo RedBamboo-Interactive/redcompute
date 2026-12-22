@@ -83,7 +83,14 @@ public sealed partial class AcpProvider
 }
 
 internal sealed record NamedAcpConfiguration(bool Enabled, Dictionary<string, string> Modes);
-internal sealed record NamedAcpData(NamedAcpSettings Settings, NamedAcpConfiguration? Previous = null);
+internal sealed record NamedAcpData(NamedAcpSettings Settings, NamedAcpConfiguration? Previous = null)
+{
+    internal NamedAcpSettings ToSettings(long version) => Settings with
+    {
+        Version = version,
+        CanRestore = Previous is not null && Previous.Modes.Values.All(id => Settings.Models.Any(model => model.Id == id)),
+    };
+}
 
 internal sealed partial class AntigravitySessionStore
 {
@@ -110,7 +117,7 @@ internal sealed partial class AntigravitySessionStore
             }
         }
 
-        if (data is not null && update is null) return data.Settings;
+        if (data is not null && update is null) return data.ToSettings(data.Settings.Version);
         data ??= new(new(0, false, [], "untested", []));
         data = update?.Invoke(data) ?? data;
         cmd.CommandText = """
@@ -121,6 +128,6 @@ internal sealed partial class AntigravitySessionStore
         cmd.Parameters.AddWithValue("$data", JsonSerializer.Serialize(data, Json));
         var version = (long)cmd.ExecuteScalar()!;
         tx.Commit();
-        return data.Settings with { Version = version };
+        return data.ToSettings(version);
     }
 }

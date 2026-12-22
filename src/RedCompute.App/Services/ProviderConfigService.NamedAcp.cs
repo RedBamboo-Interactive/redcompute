@@ -48,11 +48,13 @@ public partial class ProviderConfigService
         if (_namedAcpNode is not { } node || NamedAcp is null) return null;
         try
         {
+            var token = _serviceToken();
+            if (string.IsNullOrWhiteSpace(token)) return _namedAcpSnapshot = null;
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(3));
             using var request = new HttpRequestMessage(HttpMethod.Get, $"{_config.RedLeafUrl.TrimEnd('/')}/api/internal/compute/acp-agents");
             request.Headers.CacheControl = new() { NoCache = true, NoStore = true };
-            if (_serviceToken() is { } token) request.Headers.Authorization = new("Bearer", token);
+            request.Headers.Authorization = new("Bearer", token);
             using var response = await _http.SendAsync(request, timeout.Token);
             if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized)
                 _namedAcpSnapshot = null;

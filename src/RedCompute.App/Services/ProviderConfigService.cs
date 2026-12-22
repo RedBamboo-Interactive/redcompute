@@ -74,13 +74,16 @@ public partial class ProviderConfigService
         AliasMap.FirstOrDefault(pair => pair.Value.Equals(reference, StringComparison.OrdinalIgnoreCase)).Key;
 
     public ProviderConfigService(RedComputeConfig config, Action<string, Guid?> log, HttpClient? http = null)
+        : this(config, log, http, null) { }
+
+    internal ProviderConfigService(RedComputeConfig config, Action<string, Guid?> log, HttpClient? http, Func<string?>? serviceToken)
     {
         _config = config;
         _log = log;
         if (http != null)
         {
             _http = http;
-            _serviceToken = () => null;
+            _serviceToken = serviceToken ?? (() => null);
         }
         else
         {
