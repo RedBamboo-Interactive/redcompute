@@ -139,6 +139,7 @@ public abstract partial class AcpSessionProvider : IPluginProvider, IPluginEvent
     public bool AllowsInput(string sessionId, JobProvenance provenance)
     {
         var saved = _store.Get(sessionId);
+        if (saved?.NamedLaunch is { } named) return AllowsNamed(named, provenance);
         if (saved?.Profile is { } local) return AllowsLocal(local, provenance);
         return saved is not null && (saved.AuthMode != Personal || AllowsPersonalInput(saved, provenance));
     }
@@ -183,14 +184,32 @@ public abstract partial class AcpSessionProvider : IPluginProvider, IPluginEvent
             {
                 if (!string.IsNullOrWhiteSpace(developerInstructions))
                     throw new NotSupportedException("This ACP agent does not support native developer instructions.");
-                var profile = local.Profiles.FirstOrDefault(p => p.Slug == providerEntity && p.Enabled);
-                if (profile is null || !AllowsLocal(profile, provenance) || profile.Owner != userId || confidential || access.Unattended)
-                    return Refused("Open an enabled local ACP profile as its owner in an interactive session.", "acp_owner_required");
-                if (qualityTier != null && (!profile.Modes.TryGetValue(qualityTier, out var assigned) || assigned != info.Model)
-                    || info.Model != null && !profile.Models.Any(m => m.Id == info.Model))
-                    return Refused("Choose an assigned model in Providers.", "acp_model_unavailable");
-                // A prior sign-in hint is display state, not part of the pinned launch.
-                saved = new SavedSession(info, "local", scratchDirectory, Profile: profile with { ConnectionError = null });
+                if (NamedAcpAccess.IsNamed(providerEntity))
+                {
+                    var launch = await local.FindNamedLaunchAsync(providerEntity!, default);
+                    if (launch is null)
+                        return Refused("Could not verify the ACP extension.", "acp_extension_unavailable");
+                    if (launch.OwnerId != userId || !AllowsNamed(launch, provenance) || confidential || access.Unattended)
+                        return Refused("Open this ACP agent as its owner in an interactive session.", "acp_owner_required");
+                    var settings = local.GetSettings(launch);
+                    if (!settings.Enabled)
+                        return Refused("Enable the ACP agent in Settings.", "acp_extension_unavailable");
+                    if (info.Model is null || settings.State != "ready" || !settings.Models.Any(m => m.Id == info.Model)
+                        || qualityTier != null && settings.Modes.GetValueOrDefault(qualityTier) != info.Model)
+                        return Refused("Choose an advertised model or assign the quality tier in Settings.", "acp_model_unavailable");
+                    saved = new SavedSession(info, "local", scratchDirectory, NamedLaunch: launch);
+                }
+                else
+                {
+                    var profile = local.Profiles.FirstOrDefault(p => p.Slug == providerEntity && p.Enabled);
+                    if (profile is null || !AllowsLocal(profile, provenance) || profile.Owner != userId || confidential || access.Unattended)
+                        return Refused("Open an enabled local ACP profile as its owner in an interactive session.", "acp_owner_required");
+                    if (qualityTier != null && (!profile.Modes.TryGetValue(qualityTier, out var assigned) || assigned != info.Model)
+                        || info.Model != null && !profile.Models.Any(m => m.Id == info.Model))
+                        return Refused("Choose an assigned model in Providers.", "acp_model_unavailable");
+                    // A prior sign-in hint is display state, not part of the pinned launch.
+                    saved = new SavedSession(info, "local", scratchDirectory, Profile: profile with { ConnectionError = null });
+                }
             }
             else
             {
@@ -242,11 +261,19 @@ public abstract partial class AcpSessionProvider : IPluginProvider, IPluginEvent
         {
             var saved = _store.Get(id);
             if (saved is null) return Refused("ACP session not found.", "session_not_found");
+            if (saved.NamedLaunch is { } named && (provenance is null || !AllowsNamed(named, provenance)))
+                return Refused("Reopen this ACP session as its owner.", "acp_owner_required");
             if (saved.Profile is { } profile && (provenance is null || !AllowsLocal(profile, provenance)))
                 return Refused("Reopen this ACP session as its owner.", "acp_owner_required");
             if (saved.AuthMode == Personal && (provenance is null || !AllowsPersonalInput(saved, provenance)))
                 return Refused(DirectRequired, "person_required");
-            if (_sessions.TryGetValue(id, out var running)) return running.Saved.Info;
+            if (_sessions.TryGetValue(id, out var running))
+            {
+                if (saved.NamedLaunch is { } pinned && this is AcpProvider local
+                    && !await local.IsNamedLaunchCurrentAsync(pinned, probing: false, default))
+                    return Refused("Could not verify the pinned ACP launch or the agent is disabled.", "acp_extension_unavailable");
+                return running.Saved.Info;
+            }
             if (!SessionStopReasons.IsAutoResumable(saved.Info.StopReason))
                 return Refused("This ACP session has ended.", "session_not_resumable");
             var runtime = await OpenAsync(saved);
@@ -276,13 +303,17 @@ public abstract partial class AcpSessionProvider : IPluginProvider, IPluginEvent
         => provenance.OnBehalfOf.Kind == "user" && provenance.OnBehalfOf.Id == profile.Owner
             && provenance.Assurance == JobProvenanceAssurance.Verified;
 
+    private static bool AllowsNamed(NamedAcpLaunch launch, JobProvenance provenance)
+        => !SessionTurnQuestions.RequiresNonInteractive(provenance)
+            && (SessionPersonInput.IsDirect(provenance, launch.OwnerId) || NamedAcpAccess.AllowsAgent(provenance, launch.OwnerId));
+
     private protected async Task<Session?> OpenAsync(SavedSession saved, CancellationToken ct = default,
-        Action<string>? probeError = null)
+        Action<string, string>? probeError = null)
     {
         if (probeError == null) LastStartError = LastStartErrorCode = null;
         void Reject(string message, string code)
         {
-            if (probeError != null) probeError(message);
+            if (probeError != null) probeError(message, code);
             else Refused(message, code);
         }
 
@@ -290,7 +321,25 @@ public abstract partial class AcpSessionProvider : IPluginProvider, IPluginEvent
         string cli;
         IReadOnlyList<string> args;
         Dictionary<string, string> env;
-        if (saved.Profile is { } local)
+        if (saved.NamedLaunch is { } named && this is AcpProvider shared)
+        {
+            AcpLaunch? launch;
+            try { launch = await shared.VerifyNamedLaunchAsync(named, probeError != null, ct); }
+            catch (ArgumentException)
+            {
+                Reject("Executable not found on this computer.", "cli_missing");
+                return null;
+            }
+            if (launch is null)
+            {
+                Reject("Could not verify the pinned ACP launch or the agent is disabled.", "acp_extension_unavailable");
+                return null;
+            }
+            cli = launch.Command;
+            args = launch.Arguments;
+            env = BuildEnvironment("local", null);
+        }
+        else if (saved.Profile is { } local)
         {
             if (this is not AcpProvider client || !await client.CanLaunchAsync(ct))
             {
@@ -360,9 +409,9 @@ public abstract partial class AcpSessionProvider : IPluginProvider, IPluginEvent
             var canResume = capabilities.Field("sessionCapabilities").Field("resume").ValueKind == JsonValueKind.Object;
             // session/load replays history before its response. The live event sink is
             // attached only after opening, so that replay never duplicates the mirror.
-            if (!canResume && (saved.Profile is null || capabilities.Field("loadSession").ValueKind != JsonValueKind.True))
+            if (!canResume && (!saved.IsLocalAcp || capabilities.Field("loadSession").ValueKind != JsonValueKind.True))
                 throw new IOException("ACP session resume or load is required.");
-            if (saved.Profile is null)
+            if (!saved.IsLocalAcp)
             {
                 if (!initialize.Items("authMethods").Any(method => method.Text("id") == authMode))
                     throw new IOException("This Antigravity build does not advertise the requested sign-in mode.");
@@ -394,14 +443,20 @@ public abstract partial class AcpSessionProvider : IPluginProvider, IPluginEvent
             var runtime = new Session(saved with { ProcessId = process.Id, ProcessStarted = process.CreatedUtcTicks }, connection);
             runtime.Options = AcpOptions.From(opened);
             await SetNativeModeAsync(runtime, timeout.Token);
+            if (saved.NamedLaunch is not null && probeError != null) return runtime;
+            var pinnedModel = info.Model;
+            if (saved.NamedLaunch is not null && pinnedModel is null)
+                throw new IOException("ACP session has no pinned model.");
             if (!await SelectModelAsync(runtime, info.Model, info.Effort, timeout.Token))
                 throw new IOException("The requested Antigravity model or thinking level is unavailable for this account.");
-            if (saved.Profile != null)
+            if (saved.IsLocalAcp)
             {
                 // A model change can supply an entirely new option set.
                 await SetNativeModeAsync(runtime, timeout.Token);
-                if (saved.Profile.Version == 0) return runtime;
-                if (this is AcpProvider client) client.ClearFailure(saved.Profile);
+                if (saved.NamedLaunch is not null && (runtime.Options.Model?.Current ?? runtime.Options.LegacyModel) != pinnedModel)
+                    throw new IOException("ACP did not confirm the pinned model in Ask mode.");
+                if (saved.Profile is { Version: 0 }) return runtime;
+                if (saved.Profile is { } profile && this is AcpProvider client) client.ClearFailure(profile);
             }
             connection.Notification = update => OnUpdate(runtime, update);
             connection.AgentRequest = (method, packet) => OnAgentRequestAsync(runtime, method, packet);
@@ -411,6 +466,17 @@ public abstract partial class AcpSessionProvider : IPluginProvider, IPluginEvent
         catch (Exception ex) when (ex is IOException or OperationCanceledException or InvalidOperationException or System.ComponentModel.Win32Exception)
         {
             connection?.Dispose();
+            if (saved.NamedLaunch is not null)
+            {
+                var (message, code) = ex switch
+                {
+                    AcpException { Code: -32000 } => ("Sign in to the agent on this computer, then retry.", "acp_connection_required"),
+                    OperationCanceledException => ("ACP startup timed out.", "acp_timeout"),
+                    _ => ("ACP startup failed. Check Ask mode, resume support and model availability.", "acp_start_failed"),
+                };
+                Reject(message, code);
+                return null;
+            }
             if (saved.Profile is { } localProfile && this is AcpProvider acp)
             {
                 var signIn = ex is AcpException { Code: -32000 };

@@ -115,11 +115,6 @@ public class QualityModeService : IProviderQualityModeResolver
 
             modesJson = await _http.GetStringAsync($"{baseUrl}/api/entities?type=quality-mode&limit=100", ct);
             var parsed = ParseModes(modesJson, parsedTiers);
-            if (parsed.Count == 0)
-            {
-                _log("[QualityModes] RedLeaf returned no usable quality-mode entities; keeping current snapshot", null);
-                return;
-            }
 
             try
             {
@@ -156,7 +151,7 @@ public class QualityModeService : IProviderQualityModeResolver
     public bool LoadedFromCache => _loadedFromCache;
     public bool HasSnapshot
     {
-        get { lock (_lock) { return _tiers.Count > 0 && _modes.Count > 0; } }
+        get { lock (_lock) { return _tiers.Count > 0; } }
     }
 
     /// <summary>One bounded startup attempt, followed by last-known-good disk recovery.</summary>
@@ -269,7 +264,7 @@ public class QualityModeService : IProviderQualityModeResolver
         Dictionary<string, QualityTier> tiers;
         lock (_lock) { modes = _modes; tiers = _tiers; }
 
-        if (tiers.Count == 0 || modes.Count == 0)
+        if (tiers.Count == 0)
         {
             failure = QualityResolutionFailure.CatalogUnavailable;
             return false;
@@ -282,6 +277,11 @@ public class QualityModeService : IProviderQualityModeResolver
             else if (!profile.Modes.TryGetValue(requested, out var model)) failure = QualityResolutionFailure.ModelUnavailable;
             else resolved = new ResolvedMode(profile.Slug, model, null, "acp", QualityTier: requested);
             return resolved is not null;
+        }
+        if (modes.Count == 0)
+        {
+            failure = QualityResolutionFailure.CatalogUnavailable;
+            return false;
         }
         if (!tiers.ContainsKey(requested)
             || !modes.TryGetValue(requested, out var candidates)
@@ -486,7 +486,7 @@ public class QualityModeService : IProviderQualityModeResolver
 
             var tiers = ParseTiers(tiersJson);
             var modes = ParseModes(modesJson, tiers);
-            if (tiers.Count == 0 || modes.Count == 0) return false;
+            if (tiers.Count == 0) return false;
 
             var pricingJson = root.TryGetProperty("pricing", out var pricingValue) && pricingValue.ValueKind == JsonValueKind.String
                 ? pricingValue.GetString() : null;
@@ -565,7 +565,7 @@ public class QualityModeService : IProviderQualityModeResolver
         if (root.ValueKind == JsonValueKind.Array)
             array = root;
         else if (root.ValueKind != JsonValueKind.Object || !TryFindArray(root, out array))
-            return result;
+            throw new JsonException("Expected a quality-mode entity list.");
 
         foreach (var item in array.EnumerateArray())
         {
@@ -582,6 +582,8 @@ public class QualityModeService : IProviderQualityModeResolver
                 Provider = _providerConfig.ResolveReference(mode.Provider),
             });
         }
+        if (result.Count == 0 && array.GetArrayLength() > 0)
+            throw new JsonException("No usable quality-mode entities.");
         return result;
     }
 

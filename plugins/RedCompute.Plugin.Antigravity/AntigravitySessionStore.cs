@@ -200,4 +200,8 @@ internal sealed partial class AntigravitySessionStore
 }
 
 internal sealed record SavedSession(UnifiedSessionInfo Info, string AuthMode, string? ScratchDirectory,
-    int? ProcessId = null, long? ProcessStarted = null, string? PendingUid = null, string? DeveloperInstructions = null, string? PersonalProfile = null, AcpProfile? Profile = null);
+    int? ProcessId = null, long? ProcessStarted = null, string? PendingUid = null, string? DeveloperInstructions = null,
+    string? PersonalProfile = null, AcpProfile? Profile = null, NamedAcpLaunch? NamedLaunch = null)
+{
+    internal bool IsLocalAcp => Profile is not null || NamedLaunch is not null;
+}

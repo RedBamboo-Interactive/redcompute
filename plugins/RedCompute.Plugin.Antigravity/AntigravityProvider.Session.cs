@@ -24,6 +24,9 @@ public abstract partial class AcpSessionProvider
     {
         if (!_sessions.TryGetValue(id, out var session))
             return SessionInputDeliveryResult.Unavailable("session_not_resident", "Reopen the ACP agent session before sending.", retryable: true);
+        if (session.Saved.NamedLaunch is { } named
+            && (SessionPersonInput.Current is not { } callerIdentity || !AllowsNamed(named, callerIdentity)))
+            return SessionInputDeliveryResult.Rejected("acp_owner_required", "Only the ACP agent owner can send input.");
         if (session.Saved.Profile is { } profile
             && (SessionPersonInput.Current is not { } identity || !AllowsLocal(profile, identity)))
             return SessionInputDeliveryResult.Rejected("acp_owner_required", "Only the profile owner can send input.");

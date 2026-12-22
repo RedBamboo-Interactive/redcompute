@@ -169,6 +169,9 @@ public static partial class UnifiedSessionEndpoints
 
         bool CanReadSession(HttpContext context, UnifiedSessionInfo session)
             => (!ControllerRemoteSessions.IsLogicalId(session.Id) || (NodeAccess.Subject(context.User) is { } owner && owner == session.UserId))
+                && (session.Provider != "acp" || !NamedAcpAccess.IsNamed(session.ProviderEntity)
+                    || ComputeResourceAccess.IsTrustedInfrastructure(context)
+                    || NamedAcpEndpoints.InteractiveOwner(context) is { } acpOwner && acpOwner == session.UserId)
                 && ComputeResourceAccess.CanReadSession(
                 context,
                 session,
@@ -579,11 +582,31 @@ public static partial class UnifiedSessionEndpoints
             if (body.ValueKind != JsonValueKind.Object)
                 return Error(400, "invalid_body", "Request body must be a JSON object");
 
+            var requestedProvider = RequestedProvider(ctx, body);
+            NamedAcpSettings? namedSettings = null;
+            if (requestedProvider is not null && _providerConfig is { } providers && providers.CouldBeNamedAcp(requestedProvider))
+            {
+                var catalog = await providers.RefreshNamedAcpAsync(ctx.RequestAborted);
+                var named = catalog?.Agents.FirstOrDefault(agent => agent.Launch.Provider == requestedProvider);
+                if (named is not null)
+                {
+                    if (NamedAcpEndpoints.InteractiveOwner(ctx) != named.Launch.OwnerId)
+                        return Error(403, "acp_owner_required", "Open this ACP agent as its owner in an interactive session.");
+                    if (RemoteSessionStartRequest.IsRequested(body))
+                        return Error(422, "local_provider", "Local ACP agents run on this computer.");
+                    namedSettings = providers.NamedAcp!.GetSettings(named.Launch);
+                    if (!namedSettings.Enabled)
+                        return Error(422, "acp_extension_unavailable", "Enable the ACP agent in Settings.");
+                }
+                else if (catalog is null && providers.NamedAcpSnapshot?.Agents.Any(a => a.Launch.Provider == requestedProvider) == true)
+                    return Error(503, "acp_extension_unavailable", "Could not verify the ACP extension.");
+            }
+
             if (RemoteSessionStartRequest.IsRequested(body))
                 return remote is null ? Error(503, "remote_session_unavailable", "No registered remote session controller is configured")
                     : await remote.StartAsync(ctx, body, (preview, provenance, ct) => AuthorizeRemoteStart(ctx, preview, provenance, ct));
 
-            var (q, qualityError) = ResolveQuality(ctx, body);
+            var (q, qualityError) = ResolveQuality(ctx, body, namedSettings);
             if (qualityError != null) return qualityError;
             var requestedExecutionProfile = body.TryGetProperty("executionProfile", out var profileValue)
                 && profileValue.ValueKind != JsonValueKind.Null
@@ -600,10 +623,10 @@ public static partial class UnifiedSessionEndpoints
                 return nodeError.ToResult();
             var zero = nodes?.LocalNodeId ?? INodeRegistry.LocalAlias;
             // Conversation-only sessions allocate their isolated workspace on the controller.
-            var localProfile = _providerConfig?.FindAcp(q.ProviderName);
-            if (localProfile != null && explicitNode != null && PlacementParser.IsRemote(explicitNode, nodes))
+            var localAcp = namedSettings != null || _providerConfig?.FindAcp(q.ProviderName) != null;
+            if (localAcp && explicitNode != null && PlacementParser.IsRemote(explicitNode, nodes))
                 return Error(422, "local_provider", "Local ACP profiles run on this computer.");
-            var nodeId = explicitNode ?? (conversationOnly || localProfile != null ? zero : NodeAccess.SessionDefault(ctx.User, nodes,
+            var nodeId = explicitNode ?? (conversationOnly || localAcp ? zero : NodeAccess.SessionDefault(ctx.User, nodes,
                 config.Capabilities.GetValueOrDefault(SessionCapability)?.DefaultNodeId));
             var why = explicitNode is null ? PlacementResolution.Default : PlacementResolution.Explicit;
             if (PlacementParser.IsRemote(nodeId, nodes))
@@ -832,6 +855,9 @@ public static partial class UnifiedSessionEndpoints
                 return Error(provider.LastStartErrorCode switch
                 {
                     "person_required" => 403,
+                    "acp_owner_required" when namedSettings != null => 403,
+                    "acp_extension_unavailable" when namedSettings != null => 503,
+                    "acp_model_unavailable" when namedSettings != null => 422,
                     "antigravity_auth_required" => 422,
                     _ => 500,
                 }, provider.LastStartErrorCode ?? "start_failed", provider.LastStartError ?? "Failed to start session");
@@ -2823,9 +2849,22 @@ public static partial class UnifiedSessionEndpoints
             await _providerConfig.RefreshForListingAsync(ctx.RequestAborted);
             var defaultSlug = _providerConfig.DefaultProviderSlug;
             var entry = registry.Get("ai-session");
-            var providers = FilterInferenceProviders(_providerConfig.GetAll(), _quality.GetAll())
-                .Where(p => _providerConfig.FindAcp(p.Slug) is not { } profile || profile.Owner == ResolveUserId(ctx)).Select(p =>
+            var namedRows = new Dictionary<string, (NamedAcpAgent Agent, NamedAcpSettings Settings)>();
+            if (NamedAcpEndpoints.InteractiveOwner(ctx) is { } owner && _providerConfig.NamedAcp is { } namedRuntime)
             {
+                var catalog = _providerConfig.NamedAcpSnapshot;
+                if (catalog?.OwnerId == owner)
+                    foreach (var agent in catalog.Agents.Where(a => _providerConfig.CouldBeNamedAcp(a.Launch.Provider)))
+                        namedRows.Add(agent.Launch.Provider, (agent, namedRuntime.GetSettings(agent.Launch)));
+            }
+            var namedProviders = namedRows.Values.Select(row => new ProviderEntityConfig(row.Agent.Launch.ExtensionId,
+                row.Agent.Launch.Provider, row.Agent.Name, "acp", "ph-bold ph-waveform", null, null, null, "active", "Local ACP agent")
+            { ProviderType = "Acp", Capabilities = ["ai-inference"], Color = "var(--color-accent-gold)" });
+            var providers = FilterInferenceProviders(_providerConfig.GetAll(), _quality.GetAll())
+                .Where(p => _providerConfig.FindAcp(p.Slug) is not { } profile || profile.Owner == ResolveUserId(ctx))
+                .Concat(namedProviders).Select(p =>
+            {
+                var named = namedRows.GetValueOrDefault(p.Slug).Settings;
                 var runtime = entry == null
                     ? null
                     : FindRegisteredSessionProvider(entry, p.Slug, p.Backend);
@@ -2833,7 +2872,8 @@ public static partial class UnifiedSessionEndpoints
                 string? runtimeError = runtime == null ? "provider_plugin_not_loaded" : null;
                 if (runtime != null)
                 {
-                    try { models = _providerConfig.ProfileModels(p) ?? ProviderConfigService.GetSharedOpenCodeModels(p) ?? runtime.GetAvailableModels(); }
+                    try { models = named?.Models.Select(m => new ModelInfo { Id = m.Id, Name = m.Name }).ToList()
+                            ?? _providerConfig.ProfileModels(p) ?? ProviderConfigService.GetSharedOpenCodeModels(p) ?? runtime.GetAvailableModels(); }
                     catch (Exception ex)
                     {
                         runtimeError = "model_discovery_failed";
@@ -2855,12 +2895,16 @@ public static partial class UnifiedSessionEndpoints
                     defaultModel = p.DefaultModel,
                     hasApiKey = !string.IsNullOrEmpty(p.ApiKey),
                     isDefault = string.Equals(p.Slug, defaultSlug, StringComparison.OrdinalIgnoreCase),
-                    runtimeAvailable = runtime != null,
+                    runtimeAvailable = runtime != null && (named == null || named is { Enabled: true, State: "ready" }),
                     runtimeProviderId = runtime?.ProviderId,
-                    profile = _providerConfig.FindAcp(p.Slug) is { } local ? new
-                    {
-                        local.Version, local.Modes, error = local.ConnectionError, permissions = "Ask", localOnly = true, nodeId = nodes?.LocalNodeId,
-                    } : null,
+                    profile = named != null
+                        ? new NamedAcpEndpoints.PickerProfile(named.Version,
+                            named is { Enabled: true, State: "ready" }
+                                ? named.Modes.Where(m => named.Models.Any(model => model.Id == m.Value)).ToDictionary() : [],
+                            named.Error, "Ask", true, nodes?.LocalNodeId, p.Id)
+                        : _providerConfig.FindAcp(p.Slug) is { } local
+                            ? new NamedAcpEndpoints.PickerProfile(local.Version, local.Modes, local.ConnectionError, "Ask", true, nodes?.LocalNodeId)
+                            : null,
                     runtimeCapabilities = runtime?.Capabilities.ToString(),
                     toolFreeGenerate = runtime?.Capabilities.HasFlag(SessionCapabilities.ToolFreeGenerate) == true,
                     vision = runtime?.Capabilities.HasFlag(SessionCapabilities.GenerateVision) == true,
@@ -3741,13 +3785,30 @@ public static partial class UnifiedSessionEndpoints
         return env;
     }
 
-    private static (QualityResolution Resolution, IResult? Error) ResolveQuality(HttpContext ctx, JsonElement body)
+    private static string? RequestedProvider(HttpContext ctx, JsonElement body)
+        => (body.TryGetProperty("provider", out var provider) && provider.ValueKind == JsonValueKind.String ? provider.GetString() : null)
+            ?? ctx.Request.Headers["X-Provider"].FirstOrDefault();
+
+    private static (QualityResolution Resolution, IResult? Error) ResolveQuality(HttpContext ctx, JsonElement body,
+        NamedAcpSettings? named = null)
     {
         var model = body.TryGetProperty("model", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() : null;
         var effort = body.TryGetProperty("effort", out var ef) && ef.ValueKind == JsonValueKind.String ? ef.GetString() : null;
         var tier = body.TryGetProperty("qualityTier", out var qt) && qt.ValueKind == JsonValueKind.String ? qt.GetString() : null;
-        var explicitProvider = body.TryGetProperty("provider", out var pv) && pv.ValueKind == JsonValueKind.String ? pv.GetString() : null;
-        explicitProvider ??= ctx.Request.Headers["X-Provider"].FirstOrDefault();
+        var explicitProvider = RequestedProvider(ctx, body);
+
+        if (named is not null)
+        {
+            tier = string.IsNullOrWhiteSpace(tier) ? null : tier.Trim().ToLowerInvariant();
+            if (tier != null && _quality?.GetTiers().Any(t => t.Slug.Equals(tier, StringComparison.OrdinalIgnoreCase)) != true)
+                return (new(null, effort, explicitProvider), QualityResolutionError(tier, explicitProvider, _quality?.HasSnapshot == true
+                    ? QualityResolutionFailure.UnknownTier : QualityResolutionFailure.CatalogUnavailable));
+            if (tier != null) model ??= named.Modes.GetValueOrDefault(tier);
+            if (named.State != "ready" || model is null || !named.Models.Any(choice => choice.Id == model)
+                || tier != null && named.Modes.GetValueOrDefault(tier) != model)
+                return (new(null, effort, explicitProvider), Error(422, "acp_model_unavailable", "Choose an advertised model or assign the quality tier in Settings."));
+            return (new QualityResolution(model, effort, explicitProvider, "acp", QualityTier: tier), null);
+        }
 
         // Explicit model wins, and no tier means nothing to resolve — leave request values untouched.
         // Still resolve provider config so endpoint/apiKey flow through even without a quality tier.

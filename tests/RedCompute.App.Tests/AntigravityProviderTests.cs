@@ -13,7 +13,7 @@ using Xunit;
 
 namespace RedCompute.App.Tests;
 
-public sealed class AntigravityProviderTests
+public sealed partial class AntigravityProviderTests
 {
     private const string Model = "gemini-4-neon";
     private const string Owner = "leaf-owner";
@@ -648,6 +648,7 @@ public sealed class AntigravityProviderTests
         }
 
         public void MarkRunning(Guid jobId) { }
+        public JobRecord? GetJob(Guid jobId) => Created.FirstOrDefault(job => job.Id == jobId);
         public void MarkCompleted(Guid jobId, string? outputLocation = null, long? outputSizeBytes = null,
             string? contentType = null, string? resultJson = null, double? costUsd = null) => Completed = jobId;
         public void MarkFailed(Guid jobId, string errorMessage, string? errorDetails = null, string? resultJson = null) { }

@@ -13,7 +13,7 @@ namespace RedCompute.Plugin.Antigravity;
 
 /// <summary>One node-local ACP client. Launch authority comes exclusively from the
 /// interactive administrator's profile, never from a session request or entity settings.</summary>
-public sealed class AcpProvider : AcpSessionProvider, IAcpProfiles
+public sealed partial class AcpProvider : AcpSessionProvider, IAcpProfiles, INamedAcpAgents
 {
     public Func<CancellationToken, Task<bool>> CanLaunchAsync { internal get; set; } = _ => Task.FromResult(false);
     public override string ProviderId => "acp";
@@ -93,7 +93,7 @@ public sealed class AcpProvider : AcpSessionProvider, IAcpProfiles
             var profile = new AcpProfile("probe", "Connection test", 0, false, launch, [], [], "");
             var info = new UnifiedSessionInfo { Id = "probe", Provider = ProviderId, ProjectName = "Connection test", ProjectPath = cwd };
             string? error = null;
-            var session = await OpenAsync(new SavedSession(info, "local", null, Profile: profile), ct, message => error = message);
+            var session = await OpenAsync(new SavedSession(info, "local", null, Profile: profile), ct, (message, _) => error = message);
             using var connection = session?.Connection;
             ct.ThrowIfCancellationRequested();
             if (session is null) return new([], error ?? "Could not open an ACP session.");

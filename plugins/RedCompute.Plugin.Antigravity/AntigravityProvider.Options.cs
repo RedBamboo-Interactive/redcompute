@@ -22,6 +22,8 @@ public abstract partial class AcpSessionProvider
     {
         _sessions.TryGetValue(sessionId, out var session);
         var saved = session?.Saved ?? _store.Get(sessionId);
+        if (saved?.NamedLaunch is not null)
+            return Task.FromResult(new SessionInferenceOptions(saved.Info.Model, saved.Info.Effort, []));
         return Task.FromResult(new SessionInferenceOptions(saved?.Info.Model, saved?.Info.Effort,
             session?.Options.Models ?? (saved is null ? [] : _catalogs.GetValueOrDefault(CatalogKey(saved)) ?? []))
         {
@@ -31,7 +33,7 @@ public abstract partial class AcpSessionProvider
 
     public async Task<bool> TrySetInferenceSettingsAsync(string sessionId, string? model, string? effort, CancellationToken ct)
     {
-        if (!_sessions.TryGetValue(sessionId, out var session)) return false;
+        if (!_sessions.TryGetValue(sessionId, out var session) || session.Saved.NamedLaunch is not null) return false;
         await session.Gate.WaitAsync(ct);
         try
         {
@@ -68,7 +70,7 @@ public abstract partial class AcpSessionProvider
     private async Task SetNativeModeAsync(Session session, CancellationToken ct)
     {
         var options = session.Options;
-        var ask = session.Saved.Profile != null && (options.Mode?.Has("ask") == true || options.LegacyModes.Contains("ask"))
+        var ask = session.Saved.IsLocalAcp && (options.Mode?.Has("ask") == true || options.LegacyModes.Contains("ask"))
             ? "ask" : "default";
         if (options.Mode is { } mode)
         {
@@ -113,7 +115,7 @@ public abstract partial class AcpSessionProvider
         var info = session.Saved.Info;
         info.Model = effective.Model?.Current ?? effective.LegacyModel;
         info.Effort = effective.Thought?.Current;
-        _catalogs[CatalogKey(session.Saved)] = effective.Models.ToArray();
+        if (session.Saved.NamedLaunch is null) _catalogs[CatalogKey(session.Saved)] = effective.Models.ToArray();
         return info.Model is not null;
     }
 

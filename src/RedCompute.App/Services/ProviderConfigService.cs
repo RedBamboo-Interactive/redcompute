@@ -38,7 +38,7 @@ public sealed record VaultedProviderCoordinate(string CapabilitySlug, string Pro
 /// Falls back to config.json values for any field not present in the entity, and to a
 /// read-only entity-cache.json when RedLeaf is unreachable at boot.
 /// </summary>
-public class ProviderConfigService
+public partial class ProviderConfigService
 {
     private readonly RedComputeConfig _config;
     private readonly Action<string, Guid?> _log;
@@ -245,7 +245,8 @@ public class ProviderConfigService
                     {
                         await Task.WhenAll(
                             RefreshDefaultProviderAsync(TimeSpan.FromSeconds(2)),
-                            CheckAcpExtensionAsync(CancellationToken.None));
+                            CheckAcpExtensionAsync(CancellationToken.None),
+                            RefreshNamedAcpAsync(CancellationToken.None));
                     }
                     catch (Exception ex) { _log($"[ProviderConfig] Background listing refresh failed: {ex.Message}", null); }
                     finally

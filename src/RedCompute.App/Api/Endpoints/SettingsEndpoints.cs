@@ -29,6 +29,7 @@ public static class SettingsEndpoints
         _registry = registry;
         _providerConfig = providerConfig;
         MapAcpProfiles(endpoints, providerConfig);
+        NamedAcpEndpoints.Map(endpoints, providerConfig);
 
         endpoints.MapGet("/settings", "Current settings including capability/provider config", (HttpContext ctx) =>
         {

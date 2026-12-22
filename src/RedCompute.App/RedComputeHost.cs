@@ -261,6 +261,8 @@ public static class RedComputeHost
             {
                 providers.Add("acp", runtime);
                 ProviderConfig.AttachAcp(acp);
+                if (runtime is INamedAcpAgents named && nodeRuntime is null && Nodes.StampNodeId is { } nodeId)
+                    ProviderConfig.AttachNamedAcp(named, nodeId);
             }
             Registry.Register(slug, definition, capConfig, providers, capConfig.ActiveProvider);
             var names = providers.Count > 0 ? string.Join(", ", providers.Keys) : "none";
