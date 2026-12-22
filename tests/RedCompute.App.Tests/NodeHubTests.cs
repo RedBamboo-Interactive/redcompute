@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.WebSockets;
 using Microsoft.AspNetCore.Builder;
@@ -369,14 +370,16 @@ public sealed class NodeHubTests : IAsyncLifetime
     [Fact]
     public async Task A_goodbye_leaves_its_reason_when_the_link_closes()
     {
-        var changes = new List<NodeStatusChange>();
-        _registry.StatusChanged += changes.Add;
+        var changes = new ConcurrentQueue<NodeStatusChange>();
+        _registry.StatusChanged += changes.Enqueue;
         var node = new PipedNode(_hub, _node);
         await WaitAsync(() => _registry.Find(_node)?.Status == NodeStatus.Online, "the link");
 
         await node.Client.Session!.CallAsync(NodeHub.ByeMethod, new System.Text.Json.Nodes.JsonObject { ["reason"] = "unpair" });
         await node.DisposeAsync();
-        await WaitAsync(() => _registry.Find(_node)?.Status == NodeStatus.Offline, "the link to close");
+        // The registry updates its state before notifying observers outside its lock.
+        await WaitAsync(() => changes.Any(change => change.Node.Status == NodeStatus.Offline), "the offline event");
+        Assert.Equal(NodeStatus.Offline, _registry.Find(_node)?.Status);
 
         Assert.Equal("unpaired_by_node", _registry.Find(_node)!.StatusReason);
         Assert.Equal([NodeStatus.Online, NodeStatus.Offline], changes.Select(change => change.Node.Status));

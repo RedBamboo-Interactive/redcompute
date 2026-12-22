@@ -20,6 +20,7 @@ namespace RedCompute.Node.Tests;
 /// its parameters, the forward to a running runtime on its allowlist (a stand-in ComfyUI on Kestrel), the managed
 /// lifecycle under Kept containment with adoption, and every stop: kill-all, revoke, unpair.
 /// </summary>
+[Collection(TimingCollection.Name)]
 public sealed class RuntimeAgentTests : IAsyncLifetime
 {
     private const string Attached = "comfy-a";
