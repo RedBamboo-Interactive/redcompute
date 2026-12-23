@@ -13,7 +13,7 @@ using RedCompute.PluginSdk;
 
 namespace RedCompute.Plugin.TtsElevenLabs;
 
-public class TtsElevenLabsProvider : IPluginProvider, ICustomEndpointProvider, ILiveSpeechSynthesis
+public partial class TtsElevenLabsProvider : IPluginProvider, ICustomEndpointProvider, ILiveSpeechSynthesis
 {
     private readonly ProviderConfig _config;
     private readonly string _capabilitySlug;
@@ -258,6 +258,8 @@ public class TtsElevenLabsProvider : IPluginProvider, ICustomEndpointProvider, I
     // ICustomEndpointProvider
     public void MapCustomEndpoints(WebApplication app)
     {
+        app.MapPost(SoundEffectsPath, GenerateSoundEffectAsync);
+
         app.MapGet("/tts/elevenlabs/voices", async (HttpContext ctx) =>
         {
             if (string.IsNullOrWhiteSpace(_apiKey))
@@ -315,6 +317,21 @@ public class TtsElevenLabsProvider : IPluginProvider, ICustomEndpointProvider, I
             Method = "GET",
             Path = "/tts/elevenlabs/voices",
             Description = "List available ElevenLabs voices"
+        },
+        new EndpointManifest
+        {
+            Method = "POST",
+            Path = SoundEffectsPath,
+            Description = "Generate one ElevenLabs sound effect with a signed user execution. Never retry an unknown outcome.",
+            RequestBody = new
+            {
+                text = "Required prompt, 1 to 450 characters",
+                duration_seconds = "Required number, 0.5 to 30",
+                loop = "Optional boolean, default false",
+                prompt_influence = "Optional number, 0 to 1, default 0.35",
+                model_id = SoundEffectsModel,
+            },
+            Response = new { success = "audio/mpeg", failure = "JSON error and outcome (not_sent, rejected or unknown)" }
         }
     ];
 }
