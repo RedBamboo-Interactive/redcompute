@@ -1115,6 +1115,153 @@ public sealed class VoicePipelineConversationTests
         finally { await provider.CloseVoiceSessionAsync(id, default); }
     }
 
+    [Theory(Timeout = 30_000)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task The_heard_signal_reaches_the_host_before_routing_on_parallel_calls_only(bool parallel)
+    {
+        var calls = new FakeCalls { SttDefaultText = "I'm a bit tired tonight." };
+        var log = new EventLog();
+        calls.Decide = (_, _) => Task.FromResult<VoiceConversationDecision?>(new("Long day?"));
+        calls.Compose = (system, history, ct) => system.StartsWith("Classify only", StringComparison.Ordinal)
+            ? Task.FromResult<VoiceConversationDecision?>(new("none")) : calls.Decide(history, ct);
+        using var peer = new FakePeer();
+        var (provider, id) = await OpenAsync(calls, peer, log, Enable, parallelConversation: parallel);
+        try
+        {
+            peer.Say();
+            await log.WaitForType("session.output_transcript.delta");
+            var order = log.All.Select(e => e.Type).ToList();
+            var heard = log.Of("session.input_transcript.heard");
+            if (parallel)
+            {
+                var one = Assert.Single(heard);
+                Assert.Equal("I'm a bit tired tonight.", one.Delta);
+                Assert.NotNull(one.UtteranceId);
+                Assert.Equal(Assert.Single(log.Of("session.input_transcript.delta")).UtteranceId, one.UtteranceId);
+                Assert.True(order.IndexOf("session.input_transcript.heard") < order.IndexOf("session.input_transcript.delta"));
+                Assert.True(order.IndexOf("session.input_transcript.heard") < order.IndexOf("session.output_transcript.delta"));
+            }
+            else Assert.Empty(heard);
+            Assert.DoesNotContain(peer.Sent, json => json.Contains("heard", StringComparison.Ordinal)); // never the browser
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task A_hint_joins_the_context_and_is_spoken_only_when_the_fast_layer_decides_to()
+    {
+        var wakes = 0;
+        var speak = false;
+        var calls = new FakeCalls { SttDefaultText = "Hello." };
+        calls.Decide = (history, _) =>
+        {
+            if (!history[^1].Content.StartsWith("(Nobody is speaking", StringComparison.Ordinal))
+                return Task.FromResult<VoiceConversationDecision?>(new("Hi."));
+            Interlocked.Increment(ref wakes);
+            Assert.Contains(history, m => m.Content.StartsWith("Note for this conversation, not said aloud yet", StringComparison.Ordinal)
+                && m.Content.Contains("long year"));
+            Assert.DoesNotContain(history, m => m.Content.Contains("Verified", StringComparison.Ordinal));
+            return Task.FromResult<VoiceConversationDecision?>(speak ? new("Oh, and it may have been a long year.") : new(null) { Listen = true });
+        };
+        calls.Compose = (system, history, ct) => system.StartsWith("Classify only", StringComparison.Ordinal)
+            ? Task.FromResult<VoiceConversationDecision?>(new("none")) : calls.Decide(history, ct);
+        using var peer = new FakePeer();
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, Enable, parallelConversation: true);
+        try
+        {
+            await log.WaitForType("session.started");
+            await provider.SendBackendUpdateAsync(id, new("h1", "hint-1", VoiceBackendUpdateModes.Hint, "It may have been a long year."), default);
+            Assert.True(await UntilAsync(() => Volatile.Read(ref wakes) == 1, 10_000));
+            await Task.Delay(300);
+            Assert.Empty(log.Of("session.output_transcript.delta")); // the fast layer chose to listen: nothing said
+
+            speak = true;
+            await provider.SendBackendUpdateAsync(id, new("h2", "hint-2", VoiceBackendUpdateModes.Hint, "Also: a long year, maybe."), default);
+            var said = await log.WaitAsync(e => e.Type == "session.output_transcript.delta" && e.Delta!.StartsWith("Oh, and", StringComparison.Ordinal), 20_000);
+            Assert.NotNull(said);
+            Assert.Equal(2, Volatile.Read(ref wakes));
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task A_hint_wake_yields_to_new_speech()
+    {
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var wakeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new FakeCalls { SttDefaultText = "Quick question." };
+        calls.Decide = async (history, ct) =>
+        {
+            if (!history[^1].Content.StartsWith("(Nobody is speaking", StringComparison.Ordinal))
+                return new("Go ahead.");
+            wakeStarted.TrySetResult();
+            await hold.Task.WaitAsync(ct);
+            return new("Oh, and the note.");
+        };
+        calls.Compose = (system, history, ct) => system.StartsWith("Classify only", StringComparison.Ordinal)
+            ? Task.FromResult<VoiceConversationDecision?>(new("none")) : calls.Decide(history, ct);
+        using var peer = new FakePeer();
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, Enable, parallelConversation: true);
+        try
+        {
+            await log.WaitForType("session.started");
+            await provider.SendBackendUpdateAsync(id, new("h1", "hint-1", VoiceBackendUpdateModes.Hint, "A tentative note."), default);
+            await wakeStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            peer.Say();
+            await log.WaitAsync(e => e.Type == "session.output_transcript.delta" && e.Delta == "Go ahead. ");
+            hold.SetResult();
+            await Task.Delay(500);
+            Assert.DoesNotContain(log.Of("session.output_transcript.delta"), e => e.Delta!.Contains("the note"));
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task Shadow_activity_with_no_open_task_is_in_the_live_view_but_never_wakes_the_fast_layer()
+    {
+        var reactions = 0;
+        var calls = new FakeCalls { SttDefaultText = "Hello." };
+        calls.Decide = (history, _) =>
+        {
+            if (history[^1].Content.StartsWith("Latest work steps", StringComparison.Ordinal)
+                || history[^1].Content.StartsWith("(Nobody is speaking", StringComparison.Ordinal))
+                Interlocked.Increment(ref reactions);
+            return Task.FromResult<VoiceConversationDecision?>(new("Hi."));
+        };
+        var seen = new System.Collections.Concurrent.ConcurrentBag<string>();
+        calls.Compose = (system, history, ct) => { seen.Add(system); return system.StartsWith("Classify only", StringComparison.Ordinal)
+            ? Task.FromResult<VoiceConversationDecision?>(new("none")) : calls.Decide(history, ct); };
+        using var peer = new FakePeer();
+        var log = new EventLog();
+        var (provider, id) = await OpenAsync(calls, peer, log, Enable, parallelConversation: true);
+        try
+        {
+            await log.WaitForType("session.started");
+            await provider.SendBackendUpdateAsync(id, new("a1", "act-1", VoiceBackendUpdateModes.Activity, "Reading the calendar."), default);
+            await Task.Delay(2_500); // past the quiet window and the reaction spacing
+            Assert.Equal(0, Volatile.Read(ref reactions));
+            Assert.Empty(log.Of("session.output_transcript.delta"));
+            peer.Say();
+            await log.WaitForType("session.output_transcript.delta");
+            Assert.Contains(seen, system => system.Contains("Reading the calendar.", StringComparison.Ordinal));
+        }
+        finally { await provider.CloseVoiceSessionAsync(id, default); }
+    }
+
+    [Theory]
+    [InlineData("hint", true)]
+    [InlineData("speak", true)]
+    [InlineData("context", true)]
+    [InlineData("activity", true)]
+    [InlineData("whisper", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void Only_the_known_backend_update_modes_are_accepted(string? mode, bool known)
+        => Assert.Equal(known, VoiceBackendUpdateModes.IsKnown(mode));
+
     [Fact(Timeout = 30_000)]
     public async Task An_interrupted_reply_reports_exactly_the_words_that_reached_playback()
     {

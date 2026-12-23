@@ -94,6 +94,9 @@ internal sealed class PipelineSession
         EphemeralErrorCodes.ProviderNotFound, EphemeralErrorCodes.ProviderNotSupported, EphemeralErrorCodes.ValidationFailed,
     };
 
+    /// <summary>Host-only event: a user utterance's final text was committed (parallel conversation calls).</summary>
+    internal const string HeardEvent = "session.input_transcript.heard";
+
     private readonly string _id;
     private readonly VoicePipelineSettings _settings;
     private readonly IVoicePeer _peer;
@@ -153,6 +156,9 @@ internal sealed class PipelineSession
     private readonly SemaphoreSlim _floorSignal = new(0, int.MaxValue);
     private long _turnSeq, _lastActivityMs = -1_000_000, _lastReactionMs = -1_000_000;
     private long _lastRateLimitedMs = -1_000_000;
+    // A hint waiting for a natural opening: when the oldest unspoken one arrived (-1 = none) and when the latest did.
+    private const long HintSettleMs = 400, HintExpiryMs = 20_000;
+    private long _hintWakePendingSinceMs = -1, _lastHintMs = -1_000_000;
     private int _delegations, _interrupts, _stale, _sentences, _speechFailures, _sttFailures, _rateLimited;
 
     private sealed record TurnJob(string UtteranceId, DetectedTurn Turn, long StartMs, long EndMs,
@@ -308,7 +314,8 @@ internal sealed class PipelineSession
         await foreach (var outgoing in _events.Reader.ReadAllAsync())
         {
             var evt = outgoing.Event;
-            if (evt.Type != "session.delegation.steer")
+            // The heard signal is for the host only: the browser never sees it.
+            if (evt.Type is not ("session.delegation.steer" or HeardEvent))
                 Safe.Run(() => _peer.SendText(Serialize(evt, outgoing.CaptionId, outgoing.CaptionFinal, outgoing.Reason,
                     outgoing.OccurredAt)), _log);
             if (evt.Type is "session.input_transcript.preview" or "session.input_transcript.preview_ended"
@@ -848,7 +855,15 @@ internal sealed class PipelineSession
             {
                 _unsettled.Remove(job.Seq);
                 if (text is not null && !IsClosing && AdmitRoomTurn(job, text) is { } admitted)
+                {
+                    // Before the turn reaches the floor and so before any routing; a plain channel write.
+                    if (_parallelConversation && AudienceAllows(admitted.SoloVersion))
+                    {
+                        Emit(HeardEvent, delta: text, startMs: job.StartMs, utteranceId: job.UtteranceId, speaker: job.Track.Speaker);
+                        Mark("heard_sent", job.UtteranceId);
+                    }
                     _floor.Add(new(admitted, text));
+                }
             }
             _floorSignal.Release();
         }
@@ -1345,6 +1360,19 @@ internal sealed class PipelineSession
                 Mark("sol_activity");
                 return true;
             }
+            if (update.Mode == VoiceBackendUpdateModes.Hint)
+            {
+                // Context for the fast layer's next reply, never verified and never spoken on its own. When the moment
+                // is quiet the fast layer gets one chance to weave it in (HintWakeDue); bursts coalesce into one wake.
+                _conversation?.RememberHint(update.Content);
+                Mark("hint_received");
+                if (_parallelConversation)
+                {
+                    _lastHintMs = _clock.ElapsedMilliseconds;
+                    _hintWakePendingSinceMs = _hintWakePendingSinceMs >= 0 ? _hintWakePendingSinceMs : _lastHintMs;
+                }
+                return true;
+            }
             _conversation?.RememberVerified(update.Content);
             // Said only when nobody is speaking or being listened to. Newer speech can replace pending speech.
             if (update.Mode == VoiceBackendUpdateModes.Speak) _pendingBackendSpeak = update;
@@ -1590,6 +1618,7 @@ internal sealed class PipelineSession
             if (await SpeakProgressAsync().ConfigureAwait(false)) continue;
             if (await PrepareDraftAsync().ConfigureAwait(false)) continue;
             if (ReactionDue()) _ = Run("reaction", ReactToActivityAsync);
+            else if (HintWakeDue()) _ = Run("hint-wake", WakeOnHintAsync);
             using var routing = CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
             Delegation? delegation;
             VoiceBackendUpdate? update = null;
@@ -1687,6 +1716,62 @@ internal sealed class PipelineSession
                 || !_hybridDelegations.Values.Any(d => !d.Answered)) return false;
             _lastReactionMs = now;
             return true;
+        }
+    }
+
+    // A note from the deeper session is waiting and the moment is quiet: nobody speaking, nothing being recognized or
+    // decided, nothing playing. It shares the reaction slot and its spacing; a hint that waits too long is only context.
+    private bool HintWakeDue()
+    {
+        if (!_parallelConversation || _conversation is null || Volatile.Read(ref _hintWakePendingSinceMs) < 0) return false;
+        lock (_state)
+        {
+            long now = _clock.ElapsedMilliseconds;
+            if (IsClosing || !_conversation.HasUnseenHint || now - _hintWakePendingSinceMs > HintExpiryMs)
+            {
+                _hintWakePendingSinceMs = -1; // a decision already saw it, or the moment has passed
+                return false;
+            }
+            if (_routing is not null || now - _lastHintMs < HintSettleMs || now - _lastReactionMs < ReactionSpacingMs
+                || !UserQuiet() || _unsettled.Count > 0 || IsSpeaking()) return false;
+            _hintWakePendingSinceMs = -1;
+            _lastReactionMs = now;
+            return true;
+        }
+    }
+
+    private async Task WakeOnHintAsync()
+    {
+        using var routing = CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
+        int epoch;
+        lock (_state)
+        {
+            if (IsClosing || _routing is not null || !UserQuiet() || _unsettled.Count > 0 || IsSpeaking()) return;
+            _routing = routing; // fresh speech cancels it, and interactive speech preempts it
+            epoch = _epoch;
+        }
+        try
+        {
+            Mark("hint_wake");
+            var (sentences, emotion) = await _conversation!.ReactToHintAsync(routing.Token, Volatile.Read(ref _callSpeech).Settings)
+                .ConfigureAwait(false);
+            lock (_state)
+            {
+                if (sentences is null || routing.IsCancellationRequested || epoch != _epoch || IsClosing
+                    || !UserQuiet() || _unsettled.Count > 0 || IsSpeaking())
+                {
+                    Mark("hint_listen");
+                    return;
+                }
+                EnqueueSpeech(ItemKind.Spoken, sentences, delta: true, emotion: emotion);
+                Mark("hint_spoken");
+            }
+        }
+        catch (OperationCanceledException) when (routing.IsCancellationRequested) { Mark("hint_listen"); }
+        finally
+        {
+            lock (_state)
+                if (ReferenceEquals(_routing, routing)) _routing = null;
         }
     }
 

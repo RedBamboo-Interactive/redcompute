@@ -260,7 +260,7 @@ public static partial class VoiceSessionEndpoints
                 || !VoiceBackendUpdateModes.IsKnown(mode)
                 || string.IsNullOrWhiteSpace(content) || content.Length > 4_000)
                 return Error(400, "invalid_update",
-                    "updateId (up to 200 characters), mode (speak, context or activity) and content (up to 4000 characters) are required");
+                    "updateId (up to 200 characters), mode (speak, context, activity or hint) and content (up to 4000 characters) are required");
             try
             {
                 var outcome = await coordinator.UpdateBackendAsync(id, updateId!, mode!, content!,

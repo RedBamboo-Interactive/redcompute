@@ -469,7 +469,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         CancellationToken ct)
     {
         if (!VoiceBackendUpdateModes.IsKnown(mode))
-            throw new ArgumentException("mode must be speak, context or activity", nameof(mode));
+            throw new ArgumentException("mode must be speak, context, activity or hint", nameof(mode));
         if (!_sessions.TryGetValue(id, out var state) || !CanAccess(state, userId, trustedInfrastructure))
             return VoiceBackendUpdateOutcome.NotFound;
         if (!state.Provider.SupportsBackendUpdates) return VoiceBackendUpdateOutcome.Unsupported;
@@ -719,6 +719,12 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                     else
                         await AppendTranscriptAsync(state, "user", evt, CancellationToken.None);
                     break;
+                case "session.input_transcript.heard"
+                    when state.ParallelConversation && state.Status == "connected"
+                        && evt.UtteranceId is { Length: > 0 } heardId && !string.IsNullOrWhiteSpace(evt.Delta):
+                    // Advisory and best-effort: never awaited under the gate, so it cannot hold up the next event.
+                    _ = NotifyHeardAsync(state, heardId, evt);
+                    break;
                 case "session.output_transcript.delta":
                     if (evt.SpeechId is { } speechId)
                         await AppendExplicitTranscriptAsync(state, "assistant", $"assistant:{speechId}", evt);
@@ -840,6 +846,22 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         transcript.EndMs = evt.EndMs ?? transcript.EndMs;
         if (evt.TranscriptFinal)
             await FinalizeExplicitTranscriptAsync(state, key, evt.TranscriptReason ?? "completed");
+    }
+
+    private async Task NotifyHeardAsync(SessionState state, string utteranceId, VoiceProviderEvent evt)
+    {
+        try
+        {
+            using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await NotifyAsync(state, "voice.speech.heard", $"heard:{utteranceId}", new
+            {
+                utteranceId,
+                speaker = evt.Speaker,
+                content = evt.Delta,
+                offsetMs = evt.StartMs,
+            }, budget.Token);
+        }
+        catch (Exception ex) { _log($"[Voice] heard signal dropped for {state.Id}: {ex.GetType().Name}", null); }
     }
 
     private async Task FinalizeExplicitTranscriptAsync(SessionState state, string key, string reason)

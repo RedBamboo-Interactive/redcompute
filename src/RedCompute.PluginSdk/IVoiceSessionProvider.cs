@@ -84,8 +84,10 @@ public static class VoiceBackendUpdateModes
     public const string Speak = "speak";
     public const string Context = "context";
     public const string Activity = "activity";
+    /// <summary>A tentative note for the fast layer: context it may weave in, never spoken verbatim by itself.</summary>
+    public const string Hint = "hint";
 
-    public static bool IsKnown(string? mode) => mode is Speak or Context or Activity;
+    public static bool IsKnown(string? mode) => mode is Speak or Context or Activity or Hint;
 }
 
 /// <summary>

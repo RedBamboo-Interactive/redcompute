@@ -221,7 +221,7 @@ public sealed class OpenAILiveProvider : IPluginProvider, IVoiceSessionProvider
             ["type"] = update.Mode switch
             {
                 VoiceBackendUpdateModes.Speak => "session.commentary.append",
-                VoiceBackendUpdateModes.Context or VoiceBackendUpdateModes.Activity => "session.thinking.append",
+                VoiceBackendUpdateModes.Context or VoiceBackendUpdateModes.Activity or VoiceBackendUpdateModes.Hint => "session.thinking.append",
                 _ => throw new ArgumentException("Unknown backend update mode", nameof(update)),
             },
             ["event_id"] = update.EventId,
