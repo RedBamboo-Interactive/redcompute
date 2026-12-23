@@ -291,11 +291,14 @@ internal static class SessionProcessContainment
     [SupportedOSPlatform("windows")]
     private static ContainedProcessTree ContainCore(Process root, string owner, string? keepLedger, Action? onReaped = null)
     {
+        var rootHandle = root.SafeHandle;
+        var rootCreated = Native.CreationTicks(rootHandle);
+        if (rootCreated <= 0) throw new Win32Exception("Could not determine session root creation time.");
         var port = EnsurePort();
         var job = Native.CreateJobObject(IntPtr.Zero, null);
         if (job.IsInvalid) throw new Win32Exception();
         var key = (nuint)Interlocked.Increment(ref _nextKey);
-        var tree = new ContainedProcessTree(job, key, owner, root.Id, Native.CreationTicks(root.SafeHandle), keepLedger);
+        var tree = new ContainedProcessTree(job, key, owner, root.Id, rootCreated, keepLedger);
         if (onReaped is not null) tree.Reaped += _ => onReaped();
         try
         {
@@ -303,10 +306,9 @@ internal static class SessionProcessContainment
             if (keepLedger is null) Native.SetKillOnClose(job);
             Native.AssociatePort(job, port, key);
             Trees[key] = tree;
-            // A kept process may sit in a job that refuses nesting; parentage still tracks it.
-            if (!Native.AssignProcessToJobObject(job, root.SafeHandle) && keepLedger is null) throw new Win32Exception();
+            tree.AssignRoot(rootHandle);
             // A child the root spawned before assignment is not a member; adopt it by ancestry.
-            tree.AdoptPreAssignmentChildren();
+            tree.Scan(Native.Snapshot());
         }
         catch
         {
@@ -810,42 +812,56 @@ internal sealed class ContainedProcessTree : IContainedTree
     private void Touch() => Interlocked.Exchange(ref _lastActivity, DateTime.UtcNow.Ticks);
 
     /// <summary>
-    /// Track the root at once (its NEW_PROCESS notification is asynchronous), and the children it
-    /// may have started before it was assigned.
+    /// Assign and track the root using its original process handle. A kept root whose
+    /// existing job refuses the assignment is still a verified identity outside this job.
     /// </summary>
     [SupportedOSPlatform("windows")]
-    internal void AdoptPreAssignmentChildren()
+    internal void AssignRoot(SafeProcessHandle rootHandle)
     {
-        OnMemberAdded(RootPid);
-        Scan(SessionProcessContainment.Native.Snapshot());
+        lock (_gate)
+        {
+            // Seed before the pump can handle the root's asynchronous job notifications.
+            using var identity = SessionProcessContainment.Native.Duplicate(rootHandle.DangerousGetHandle())
+                ?? throw new Win32Exception("Could not retain the session root handle.");
+            var member = SessionProcessContainment.Native.AssignProcessToJobObject(_job, rootHandle);
+            if (!member && !IsKept) throw new Win32Exception();
+            _tracked.Add(RootPid, new Tracked(identity.DangerousGetHandle(), RootCreatedUtcTicks, member));
+            identity.SetHandleAsInvalid();
+            if (!member) _escapees.Add(RootPid, RootCreatedUtcTicks);
+        }
+        if (IsKept) PersistLedger();
     }
 
     [SupportedOSPlatform("windows")]
     internal void OnMemberAdded(int pid)
     {
         Touch();
+        var removedEscapee = false;
         lock (_gate)
         {
             if (_reaped) return;
             if (_tracked.TryGetValue(pid, out var known))
             {
-                if (!known.Member) _tracked[pid] = known with { Member = true };
-                _escapees.Remove(pid);
-                return;
+                // A retained handle pins the known identity. Promotion still requires membership.
+                if (known.Member || known.Created <= 0
+                    || !SessionProcessContainment.Native.InJob(known.Handle, _job)) return;
+                _tracked[pid] = known with { Member = true };
+                removedEscapee = _escapees.Remove(pid);
             }
-        }
-        var handle = SessionProcessContainment.Native.OpenForIdentity(pid);
-        if (handle == IntPtr.Zero) return;
-        var (created, _) = SessionProcessContainment.Native.Times(handle);
-        lock (_gate)
-        {
-            if (_reaped || !_tracked.TryAdd(pid, new Tracked(handle, created, Member: true)))
+            else
             {
-                SessionProcessContainment.Native.Close(handle);
-                return;
+                // A completion packet carries only a PID, which can already have been reused.
+                using var opened = new SafeFileHandle(SessionProcessContainment.Native.OpenForIdentity(pid), ownsHandle: true);
+                if (opened.IsInvalid) return;
+                var handle = opened.DangerousGetHandle();
+                var (created, _) = SessionProcessContainment.Native.Times(handle);
+                if (created <= 0 || (pid == RootPid && created != RootCreatedUtcTicks)
+                    || !SessionProcessContainment.Native.InJob(handle, _job)) return;
+                _tracked.Add(pid, new Tracked(handle, created, Member: true));
+                opened.SetHandleAsInvalid();
             }
         }
-        if (IsKept) PersistLedger();
+        if (removedEscapee || IsKept) PersistLedger();
     }
 
     [SupportedOSPlatform("windows")]
@@ -940,7 +956,6 @@ internal sealed class ContainedProcessTree : IContainedTree
     {
         Scan(SessionProcessContainment.Native.Snapshot());
         (int Pid, long Created)[] escapees;
-        (int Pid, long Created)[] unjoined;
         int members;
         SafeFileHandle? exitJob = null;
         List<SafeFileHandle?> processes = [];
@@ -951,9 +966,6 @@ internal sealed class ContainedProcessTree : IContainedTree
             members = _tracked.Count(pair => pair.Value.Member && pair.Key != RootPid
                 && !SessionProcessContainment.Native.HasExited(pair.Value.Handle));
             escapees = _escapees.Select(pair => (pair.Key, pair.Value)).ToArray();
-            // A kept process whose assignment the OS refused is a "member" outside the job.
-            unjoined = _tracked.Where(pair => pair.Value.Member && !SessionProcessContainment.Native.InJob(pair.Value.Handle, _job))
-                .Select(pair => (pair.Key, pair.Value.Created)).ToArray();
             if (!IsKept)
             {
                 // The root's automatic reap and an explicit wait share the same exit proof.
@@ -970,8 +982,6 @@ internal sealed class ContainedProcessTree : IContainedTree
             SessionProcessContainment.Native.TerminateJobObject(exitJob ?? _job, 1);
             var killed = escapees.Count(escapee =>
                 SessionProcessContainment.KillIdentity(escapee.Pid, escapee.Created, $"{Owner} root {RootPid}", ignoreProtection: IsKept));
-            foreach (var (pid, created) in unjoined)
-                SessionProcessContainment.KillIdentity(pid, created, $"{Owner} root {RootPid}", ignoreProtection: IsKept);
             // After any persist that was already writing: _reaped stops the next ones, this removes what the last wrote.
             lock (_persistGate)
             {
@@ -1018,6 +1028,7 @@ internal sealed class ContainedProcessTree : IContainedTree
     /// <summary>Release everything once the job is empty, or when containment never took.</summary>
     internal void Abandon()
     {
+        lock (_gate) _reaped = true;
         ReleaseHandles();
         _job.Dispose();
         SessionProcessContainment.Forget(this);

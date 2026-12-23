@@ -115,6 +115,71 @@ public sealed class SessionProcessContainmentTests : IDisposable
         Assert.False(IsAlive(orphan));
     }
 
+    [WindowsFact("Requires independent Windows Job Objects")]
+    public async Task A_membership_notification_cannot_claim_a_fixture_outside_its_job()
+    {
+        using var root = StartPing();
+        using var outside = StartPing();
+        using var otherRoot = StartPing();
+        var tree = Assert.IsType<ContainedProcessTree>(SessionProcessContainment.Contain(root, "subject"));
+        var other = Assert.IsType<ContainedProcessTree>(SessionProcessContainment.Contain(otherRoot, "control"));
+        try
+        {
+            tree.OnMemberAdded(root.Id);
+            tree.OnMemberAdded(outside.Id);
+            tree.OnMemberAdded(otherRoot.Id);
+
+            Assert.True(tree.Contains(root.Id));
+            Assert.False(tree.Tracks(outside.Id, SessionProcessContainment.CreationUtcTicks(outside)));
+            Assert.False(tree.Tracks(otherRoot.Id, SessionProcessContainment.CreationUtcTicks(otherRoot)));
+
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            Assert.True(await tree.TryReapAndConfirmExitAsync(deadline.Token));
+            Assert.True(root.HasExited);
+            Assert.False(outside.HasExited);
+            Assert.False(otherRoot.HasExited);
+        }
+        finally
+        {
+            other.Reap();
+        }
+    }
+
+    [WindowsFact("Requires native process identity and job membership")]
+    public void Membership_notifications_preserve_escapees_and_require_the_exact_root_identity()
+    {
+        using var root = StartPing();
+        using var member = StartPing();
+        using var escapee = StartPing();
+        using var job = SessionProcessContainment.Native.CreateJobObject(IntPtr.Zero, null);
+        Assert.False(job.IsInvalid);
+        Assert.True(SessionProcessContainment.Native.AssignProcessToJobObject(job, root.SafeHandle));
+        Assert.True(SessionProcessContainment.Native.AssignProcessToJobObject(job, member.SafeHandle));
+        var tree = new ContainedProcessTree(job, 0, "identity-check", root.Id,
+            SessionProcessContainment.CreationUtcTicks(root) - 1);
+        try
+        {
+            var created = SessionProcessContainment.CreationUtcTicks(escapee);
+            var handle = SessionProcessContainment.Native.OpenForIdentity(escapee.Id);
+            Assert.NotEqual(IntPtr.Zero, handle);
+            tree.Seed(escapee.Id, handle, created, member: false);
+
+            tree.OnMemberAdded(escapee.Id);
+            tree.OnMemberAdded(escapee.Id);
+            tree.OnMemberAdded(root.Id);
+            tree.OnMemberAdded(member.Id);
+
+            Assert.Contains((escapee.Id, created), tree.Escapees);
+            Assert.False(tree.Contains(escapee.Id));
+            Assert.False(tree.Contains(root.Id));
+            Assert.True(tree.Contains(member.Id));
+        }
+        finally
+        {
+            tree.Abandon();
+        }
+    }
+
     [Fact]
     public async Task A_pwsh_Start_Process_escapee_is_proven_by_parentage_and_reaped()
     {
