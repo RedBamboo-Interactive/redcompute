@@ -1772,8 +1772,16 @@ public static partial class UnifiedSessionEndpoints
                 return NotSupported(provider.ProviderId, "interactive messaging");
 
             JsonElement body;
-            try { body = await ctx.Request.ReadFromJsonAsync<JsonElement>(ctx.RequestAborted); }
-            catch { return Error(400, "invalid_body", "Request body must be valid JSON"); }
+            try
+            {
+                body = await ctx.Request.ReadFromJsonAsync<JsonElement>(ctx.RequestAborted);
+                if (body.ValueKind == JsonValueKind.Object)
+                    ValidateMessageJsonStrings(body);
+            }
+            catch
+            {
+                return Error(400, "invalid_body", "Request body must be valid JSON");
+            }
             if (body.ValueKind != JsonValueKind.Object)
                 return Error(400, "invalid_body", "Request body must be a JSON object");
 
@@ -4366,6 +4374,28 @@ public static partial class UnifiedSessionEndpoints
             service = new { type = "string", @enum = new[] { "redleaf", "redcompute" } },
             runId = new { type = "string", maxLength = 100, pattern = "^[A-Za-z0-9-]+$" } },
     };
+
+    private static void ValidateMessageJsonStrings(JsonElement value)
+    {
+        // JsonElement decodes strings lazily. Validate them before staging attachments or admitting input.
+        switch (value.ValueKind)
+        {
+            case JsonValueKind.Object:
+                foreach (var property in value.EnumerateObject())
+                {
+                    _ = property.Name;
+                    ValidateMessageJsonStrings(property.Value);
+                }
+                break;
+            case JsonValueKind.Array:
+                foreach (var item in value.EnumerateArray())
+                    ValidateMessageJsonStrings(item);
+                break;
+            case JsonValueKind.String:
+                _ = value.GetString();
+                break;
+        }
+    }
 
     private static IResult QueueError(SessionInputQueueStoreException ex) => ex.Code switch
     {

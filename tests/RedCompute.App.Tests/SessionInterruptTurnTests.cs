@@ -539,6 +539,42 @@ public sealed class SessionInterruptAdmissionEndpointTests
         Assert.Equal("also", item.GetProperty("turnId").GetString());
     }
 
+    [Theory]
+    [InlineData("""{"content":"café"}""")]
+    [InlineData("""{"input":[{"type":"text","text":"café"}]}""")]
+    [InlineData("""{"content":"hello","metadata":{"label":"café"}}""")]
+    public async Task Message_rejects_invalid_utf8_before_admission(string body)
+    {
+        using var f = new SessionInterruptTurnTests.Fixture();
+        await using var api = await Api.CreateAsync(f);
+
+        var (status, reply) = await api.PostMessageBytesAsync(Encoding.Latin1.GetBytes(body));
+
+        Assert.Equal(400, status);
+        Assert.Equal("invalid_body", reply.GetProperty("error").GetString());
+        Assert.Empty(await f.Store.ListAsync("session", "owner", true));
+        Assert.Empty(f.Runtime.Delivered);
+    }
+
+    [Theory]
+    [InlineData("""{"content":"café"}""", false)]
+    [InlineData("""{"input":[{"type":"text","text":"café"}]}""", false)]
+    [InlineData("""{"content":"café"}""", true)]
+    public async Task Message_delivers_accented_text_in_the_declared_encoding(string body, bool utf16)
+    {
+        using var f = new SessionInterruptTurnTests.Fixture();
+        await using var api = await Api.CreateAsync(f);
+        var encoding = utf16 ? Encoding.Unicode : Encoding.UTF8;
+
+        var (status, reply) = await api.PostMessageBytesAsync(encoding.GetBytes(body),
+            $"application/json; charset={encoding.WebName}");
+
+        Assert.Equal(200, status);
+        Assert.True(reply.GetProperty("accepted").GetBoolean());
+        Assert.Equal("café", Assert.Single(f.Runtime.Delivered));
+        Assert.Equal("café", Assert.Single(await f.Store.ListAsync("session", "owner", true)).DisplayContent);
+    }
+
     [Fact]
     public async Task The_steer_route_answers_the_item_and_the_outcome_and_its_siblings_access_rules()
     {
@@ -624,12 +660,15 @@ public sealed class SessionInterruptAdmissionEndpointTests
             return new Api(app, message, user) { _steer = steer, Stranger = stranger };
         }
 
-        internal async Task<(int Status, JsonElement Reply)> PostMessageAsync(object body)
+        internal Task<(int Status, JsonElement Reply)> PostMessageAsync(object body)
+            => PostMessageBytesAsync(JsonSerializer.SerializeToUtf8Bytes(body));
+
+        internal async Task<(int Status, JsonElement Reply)> PostMessageBytesAsync(
+            byte[] bytes, string contentType = "application/json")
         {
             var ctx = new DefaultHttpContext { RequestServices = _app.Services, User = _user };
             ctx.SetEndpoint(_message); ctx.Request.RouteValues["id"] = "session";
-            ctx.Request.Method = "POST"; ctx.Request.ContentType = "application/json";
-            var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(body));
+            ctx.Request.Method = "POST"; ctx.Request.ContentType = contentType;
             ctx.Request.Body = new MemoryStream(bytes); ctx.Request.ContentLength = bytes.Length;
             ctx.Features.Set<Microsoft.AspNetCore.Http.Features.IHttpRequestBodyDetectionFeature>(new BodyFeature());
             ctx.Response.Body = new MemoryStream();
