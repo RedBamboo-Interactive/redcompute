@@ -9,7 +9,7 @@ using static RedCompute.App.Tests.VoicePipeline.VoicePipelineTestKit;
 namespace RedCompute.App.Tests.VoicePipeline;
 
 /// <summary>Trial 2: a direct remark on a call is never answered by silence (diagnostics, retry, holding line, prompt rules).</summary>
-[Collection("VoicePipeline")]
+[Collection(TimingCollection.Name)]
 public sealed class VoiceNeverSilentTests
 {
     private static void Enable(Dictionary<string, object?> options)
@@ -49,7 +49,7 @@ public sealed class VoiceNeverSilentTests
     }
 
     private static async Task<(ConcurrentQueue<string> Lines, EventLog Log, FakeCalls Calls)> RunOneToOneAsync(
-        ConcurrentQueue<VoiceConversationDecision?> answers, bool requeue, string language = "en")
+        ConcurrentQueue<VoiceConversationDecision?> answers, bool requeue, string language = "en", bool expectsSpeech = true)
     {
         var lines = new ConcurrentQueue<string>();
         var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -68,18 +68,20 @@ public sealed class VoiceNeverSilentTests
         await provider.StartAsync();
         var request = Request(parallelConversation: true);
         var created = await provider.CreateVoiceSessionAsync(request, log.Sink, default);
-        await log.WaitForType("session.started");
         try
         {
+            await log.WaitForType("session.started");
             peer.Say();
             if (requeue)
             {
                 await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
                 peer.Say();
             }
-            await UntilAsync(() => lines.Any(line => line.Contains("stage=model_no_speech ") || line.Contains("stage=model_speak ")
-                || line.Contains("stage=model_holding_line ")), 8_000);
-            await UntilAsync(() => false, 400); // let the holding line or the speech reach the log
+            if (expectsSpeech)
+                await log.WaitForType("session.output_transcript.delta", 8_000);
+            else
+                Assert.True(await UntilAsync(() => lines.Any(line => line.Contains("stage=model_listen ")), 8_000),
+                    string.Join(Environment.NewLine, lines));
         }
         finally { await provider.CloseVoiceSessionAsync(created.ProviderSessionId, default); }
         return (lines, log, calls);
@@ -223,8 +225,7 @@ public sealed class VoiceNeverSilentTests
         var answers = new ConcurrentQueue<VoiceConversationDecision?>();
         answers.Enqueue(new(null) { Listen = true });
         answers.Enqueue(new(null) { Listen = true });
-        var (lines, _, calls) = await RunOneToOneAsync(answers, requeue: false);
-        await UntilAsync(() => lines.Any(l => l.Contains("stage=model_listen ")), 3_000);
+        var (lines, _, calls) = await RunOneToOneAsync(answers, requeue: false, expectsSpeech: false);
 
         Assert.Single(lines, l => l.Contains("stage=model_listen_retry "));
         Assert.Contains(lines, l => l.Contains("stage=model_listen "));

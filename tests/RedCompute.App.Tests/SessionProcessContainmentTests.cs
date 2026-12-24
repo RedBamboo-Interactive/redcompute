@@ -11,6 +11,12 @@ using Xunit;
 
 namespace RedCompute.App.Tests;
 
+// These fixtures replace the process-wide ledger and protection settings and check real process exit.
+[CollectionDefinition("Session process containment", DisableParallelization = true)]
+public sealed class SessionProcessContainmentCollection
+{
+}
+
 // A session's processes die with the session, however they detached; a registered long-lived
 // server does not. Real processes: what failed on 11 Nov was the operating system's view of
 // ancestry, which no fake can reproduce. Evidence: memory/artifacts/7e8aa955.

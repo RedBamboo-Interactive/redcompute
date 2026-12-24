@@ -6,6 +6,7 @@ using Xunit;
 
 namespace RedCompute.App.Tests;
 
+[Collection(TimingCollection.Name)]
 public sealed class WindowsSessionGitBashTests
 {
     [WindowsFact("Git for Windows mount tables are local to the MSYS runtime installation")]

@@ -19,6 +19,7 @@ namespace RedCompute.App.Tests;
 /// and scratch (K2), repository checkouts and branches with real git, and the mapping onto today's
 /// launch inputs.
 /// </summary>
+[Collection(TimingCollection.Name)]
 public sealed class PlacementResolverTests : IDisposable
 {
     private static readonly Guid RepositoryId = Guid.Parse("7e1e0000-0000-4000-8000-000000000001");
