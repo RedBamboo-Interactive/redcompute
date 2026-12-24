@@ -91,6 +91,77 @@ public sealed class ReceiverPromotionTests : IDisposable
         Assert.False(ReceiverPromotion.Assess(_layout, Unclaimed).MayStop);
     }
 
+    private string Staging() => Path.Combine(_layout.DataRoot(), ".leaf-move", "offsite-staging");
+
+    private string Channel(bool withFiles = true)
+    {
+        var channel = Path.Combine(Staging(), "transfer-channel");
+        Directory.CreateDirectory(Path.Combine(channel, "repository", "data"));
+        File.WriteAllText(Path.Combine(channel, "repository", "config"), "x");
+        if (withFiles)
+        {
+            File.WriteAllText(Path.Combine(channel, "channel.json"), "{}");
+            File.WriteAllText(Path.Combine(channel, "channel.pk8"), "k");
+        }
+        return channel;
+    }
+
+    [Fact]
+    public void A_folder_holding_only_the_transfer_channel_is_stoppable()
+    {
+        Channel();
+        var verdict = ReceiverPromotion.Assess(_layout, Unclaimed);
+        Assert.True(verdict.MayStop);
+        Assert.Contains("transfer channel", verdict.Reason);
+    }
+
+    [Fact]
+    public void A_channel_folder_with_only_the_repository_is_stoppable()
+    {
+        Channel(withFiles: false);
+        Assert.True(ReceiverPromotion.Assess(_layout, Unclaimed).MayStop);
+    }
+
+    [Theory]
+    [InlineData("incoming")]
+    [InlineData("ready")]
+    [InlineData("cluster")]
+    [InlineData("anything-else")]
+    public void A_channel_beside_anything_else_in_the_staging_folder_fails_safe(string name)
+    {
+        Channel();
+        Directory.CreateDirectory(Path.Combine(Staging(), name));
+        Assert.False(ReceiverPromotion.Assess(_layout, Unclaimed).MayStop);
+    }
+
+    [Fact]
+    public void A_channel_beside_a_stray_file_or_unknown_member_fails_safe()
+    {
+        var channel = Channel();
+        File.WriteAllText(Path.Combine(Staging(), "stray.txt"), "x");
+        Assert.False(ReceiverPromotion.Assess(_layout, Unclaimed).MayStop);
+        File.Delete(Path.Combine(Staging(), "stray.txt"));
+        Assert.True(ReceiverPromotion.Assess(_layout, Unclaimed).MayStop);
+        File.WriteAllText(Path.Combine(channel, "other"), "x");
+        Assert.False(ReceiverPromotion.Assess(_layout, Unclaimed).MayStop);
+        File.Delete(Path.Combine(channel, "other"));
+        File.WriteAllText(Path.Combine(_layout.DataRoot(), ".leaf-move", "extra"), "x");
+        Assert.False(ReceiverPromotion.Assess(_layout, Unclaimed).MayStop);
+    }
+
+    [Fact]
+    public void A_channel_does_not_override_a_return_folder_an_unclaimed_check_or_a_real_journal()
+    {
+        Channel();
+        Assert.False(ReceiverPromotion.Assess(_layout, new ReceiverProbe(true, true, "ready")).MayStop);
+        Journal("{\"state\":\"applying\",\"cutover\":{\"accepted\":true}}");
+        Assert.False(ReceiverPromotion.Assess(_layout, Unclaimed).MayStop);
+        Journal("{\"state\":\"cancelled\",\"cutover\":{\"accepted\":false}}");
+        Assert.True(ReceiverPromotion.Assess(_layout, Unclaimed).MayStop);
+        Directory.CreateDirectory(Path.Combine(_layout.DataRoot(), ".leaf-move-return"));
+        Assert.False(ReceiverPromotion.Assess(_layout, Unclaimed).MayStop);
+    }
+
     [Fact]
     public void A_return_journal_folder_fails_safe()
     {

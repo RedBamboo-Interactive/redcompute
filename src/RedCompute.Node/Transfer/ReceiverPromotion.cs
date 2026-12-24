@@ -49,9 +49,13 @@ public static class ReceiverPromotion
                 return new(false, "the receiver has a return journal");
             var file = JournalFile(root);
             if (!File.Exists(file))
-                return Directory.Exists(Path.Combine(root, MoveFolder))
-                    ? new(false, "the receiver has a Leaf Move folder but no restore journal in it, so its state cannot be read")
-                    : new(true, "no Leaf Move folder: a fresh unclaimed receiver");
+            {
+                if (!Directory.Exists(Path.Combine(root, MoveFolder)))
+                    return new(true, "no Leaf Move folder: a fresh unclaimed receiver");
+                return HoldsOnlyTheTransferChannel(root)
+                    ? new(true, "no restore journal, and the Leaf Move folder holds only the transfer channel (its repository and state): nothing was restored")
+                    : new(false, "the receiver has a Leaf Move folder but no restore journal in it, so its state cannot be read");
+            }
             var journal = JsonNode.Parse(File.ReadAllText(file)) as JsonObject;
             var state = Member(journal, "state")?.GetValue<string>();
             if (state is null || !BeforeGrant.Contains(state, StringComparer.Ordinal))
@@ -71,6 +75,49 @@ public static class ReceiverPromotion
         {
             return new(false, "the receiver's restore journal could not be read");
         }
+    }
+
+    /// <summary>RedLeaf's <c>LeafMoveTransferChannel</c> folder under the staging root: <c>channel.json</c>, <c>channel.pk8</c>
+    /// and <c>repository/</c>. The channel opens (with the source's stage) before any restore journal exists.</summary>
+    public const string ChannelFolder = "transfer-channel";
+
+    private static readonly string[] ChannelFiles = ["channel.json", "channel.pk8"];
+    private const string ChannelRepository = "repository";
+
+    /// <summary>True only when <c>.leaf-move</c> is exactly <c>offsite-staging/transfer-channel/{channel.json, channel.pk8,
+    /// repository/}</c> (every part optional but the channel folder itself): no incoming, ready or cluster parts, no link,
+    /// nothing unrecognised. The repository's own content is the channel's and is not read.</summary>
+    private static bool HoldsOnlyTheTransferChannel(string root)
+    {
+        var move = Path.Combine(root, MoveFolder);
+        var staging = Path.Combine(move, StagingFolder);
+        var channel = Path.Combine(staging, ChannelFolder);
+        if (!OnlyDirectories(move, [StagingFolder]) || !OnlyDirectories(staging, [ChannelFolder])) return false;
+        if (!Directory.Exists(channel) || IsLink(channel)) return false;
+        foreach (var entry in new DirectoryInfo(channel).EnumerateFileSystemInfos())
+        {
+            if (entry.LinkTarget is not null || entry.Attributes.HasFlag(FileAttributes.ReparsePoint)) return false;
+            var ok = entry is DirectoryInfo
+                ? string.Equals(entry.Name, ChannelRepository, StringComparison.Ordinal)
+                : ChannelFiles.Contains(entry.Name, StringComparer.Ordinal);
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    private static bool OnlyDirectories(string folder, string[] allowed)
+    {
+        if (!Directory.Exists(folder) || IsLink(folder)) return false;
+        foreach (var entry in new DirectoryInfo(folder).EnumerateFileSystemInfos())
+            if (entry is not DirectoryInfo || IsLink(entry.FullName) || !allowed.Contains(entry.Name, StringComparer.Ordinal))
+                return false;
+        return true;
+    }
+
+    private static bool IsLink(string path)
+    {
+        var info = new DirectoryInfo(path);
+        return info.LinkTarget is not null || info.Attributes.HasFlag(FileAttributes.ReparsePoint);
     }
 
     private static JsonNode? Member(JsonObject? json, string name)
