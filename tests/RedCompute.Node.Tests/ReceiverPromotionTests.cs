@@ -83,11 +83,22 @@ public sealed class ReceiverPromotionTests : IDisposable
     public void A_leaf_move_folder_without_the_journal_fails_safe()
     {
         Directory.CreateDirectory(Path.Combine(_layout.DataRoot(), ".leaf-move"));
-        Assert.False(ReceiverPromotion.Assess(_layout, Unclaimed).MayStop);
+        // An empty .leaf-move holds no state (same as none): stoppable. Anything in it makes it unreadable.
+        Assert.True(ReceiverPromotion.Assess(_layout, Unclaimed).MayStop);
         // A journal at the path leaf-node used to read does not count as the journal.
         File.WriteAllText(Path.Combine(_layout.DataRoot(), ".leaf-move", "restore.json"), "{\"state\":\"cancelled\"}");
         Assert.False(ReceiverPromotion.Assess(_layout, Unclaimed).MayStop);
-        Directory.CreateDirectory(Path.Combine(_layout.DataRoot(), ".leaf-move", "offsite-staging"));
+        Assert.False(ReceiverPromotion.Assess(_layout, Unclaimed).MayStop);
+    }
+
+    [Fact]
+    public void An_empty_staging_folder_left_by_a_reclaimed_channel_is_stoppable()
+    {
+        Directory.CreateDirectory(Staging());
+        Assert.True(ReceiverPromotion.Assess(_layout, Unclaimed).MayStop);
+        Directory.CreateDirectory(Path.Combine(Staging(), "transfer-channel"));
+        Assert.True(ReceiverPromotion.Assess(_layout, Unclaimed).MayStop);
+        Directory.CreateDirectory(Path.Combine(Staging(), "incoming"));
         Assert.False(ReceiverPromotion.Assess(_layout, Unclaimed).MayStop);
     }
 

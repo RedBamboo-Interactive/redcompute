@@ -85,15 +85,19 @@ public static class ReceiverPromotion
     private const string ChannelRepository = "repository";
 
     /// <summary>True only when <c>.leaf-move</c> is exactly <c>offsite-staging/transfer-channel/{channel.json, channel.pk8,
-    /// repository/}</c> (every part optional but the channel folder itself): no incoming, ready or cluster parts, no link,
+    /// repository/}</c> (every part optional: an empty <c>.leaf-move</c> or an empty <c>offsite-staging</c>, what a reclaimed channel leaves, holds no state either): no incoming, ready or cluster parts, no link,
     /// nothing unrecognised. The repository's own content is the channel's and is not read.</summary>
     private static bool HoldsOnlyTheTransferChannel(string root)
     {
         var move = Path.Combine(root, MoveFolder);
         var staging = Path.Combine(move, StagingFolder);
         var channel = Path.Combine(staging, ChannelFolder);
-        if (!OnlyDirectories(move, [StagingFolder]) || !OnlyDirectories(staging, [ChannelFolder])) return false;
-        if (!Directory.Exists(channel) || IsLink(channel)) return false;
+        if (!OnlyDirectories(move, [StagingFolder])) return false;
+        // An empty folder holds no state: a channel reclaimed after a failed seed leaves .leaf-move/offsite-staging empty.
+        if (!Directory.Exists(staging)) return true;
+        if (!OnlyDirectories(staging, [ChannelFolder])) return false;
+        if (!Directory.Exists(channel)) return true;
+        if (IsLink(channel)) return false;
         foreach (var entry in new DirectoryInfo(channel).EnumerateFileSystemInfos())
         {
             if (entry.LinkTarget is not null || entry.Attributes.HasFlag(FileAttributes.ReparsePoint)) return false;
