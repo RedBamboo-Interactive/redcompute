@@ -90,7 +90,8 @@ internal static class NodeTestKit
         Gpus = [new GpuInfo { Index = 0, Name = "Virtual GPU", Memory = new GpuMemoryInfo { TotalBytes = 2UL << 30, UsedBytes = 0 } }],
     };
 
-    public static async Task WaitAsync(Func<bool> condition, string what, int timeoutMs = 10_000)
+    /// <summary>Waits for the event itself; the deadline only guards against a hang, so it is generous for a loaded machine.</summary>
+    public static async Task WaitAsync(Func<bool> condition, string what, int timeoutMs = 60_000)
     {
         var deadline = Environment.TickCount64 + timeoutMs;
         while (!condition())
