@@ -110,6 +110,7 @@ public sealed class ControlAndCommandTests : IDisposable
             ? new JsonObject { ["ok"] = true, ["pong"] = true }
             : throw new NodeCommandException("unknown_verb", "no")), NodeLog.None);
         server.Start();
+        await ControlAcceptsAConnectionAsync(_home.Paths);
 
         var answer = await ControlClient.SendAsync(_home.Paths, new JsonObject { ["verb"] = "ping" });
         Assert.True(answer!["pong"]!.GetValue<bool>());
@@ -118,6 +119,42 @@ public sealed class ControlAndCommandTests : IDisposable
         Assert.Equal("unknown_verb", refused["error"]!.GetValue<string>());
         if (!OperatingSystem.IsWindows())
             Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(_home.Paths.ControlSocket));
+    }
+
+    /// <summary>
+    /// Waits until the control channel accepts a connection (a bare connect, no request). The server creates its pipe
+    /// instance on a pool thread after Start returns, so on a loaded machine a client's short connect budget can run
+    /// out before it exists; the test waits for the event instead of racing it.
+    /// </summary>
+    private static async Task ControlAcceptsAConnectionAsync(NodePaths paths)
+    {
+        using var giveUp = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while (true)
+        {
+            try
+            {
+                if (OperatingSystem.IsWindows())
+                {
+                    await using var pipe = new System.IO.Pipes.NamedPipeClientStream(".", ControlChannel.PipeName(paths),
+                        System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous | System.IO.Pipes.PipeOptions.CurrentUserOnly);
+                    await pipe.ConnectAsync(500, giveUp.Token);
+                }
+                else
+                {
+                    using var socket = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.Unix, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Unspecified);
+                    await socket.ConnectAsync(new System.Net.Sockets.UnixDomainSocketEndPoint(paths.ControlSocket), giveUp.Token);
+                }
+                return;
+            }
+            catch (Exception error) when ((error is TimeoutException or IOException or System.Net.Sockets.SocketException) && !giveUp.IsCancellationRequested)
+            {
+                await Task.Delay(20, giveUp.Token);
+            }
+            catch (OperationCanceledException) when (giveUp.IsCancellationRequested)
+            {
+                throw new TimeoutException("Timed out waiting for the control channel to accept a connection");
+            }
+        }
     }
 
     [Fact]

@@ -81,19 +81,11 @@ public sealed class ControlServer : IAsyncDisposable
             socket.Listen(8);
             _socket = socket;
         }
-        // The first pipe instance exists when Start returns, so a client that connects at once finds the agent however
-        // late the accept loop gets a thread (a client's connect budget is short; a loaded machine can starve the pool).
-        var first = OperatingSystem.IsWindows() ? NewPipe() : null;
-        _loop = Task.Run(() => AcceptLoopAsync(first, _stop.Token));
+        _loop = Task.Run(() => AcceptLoopAsync(_stop.Token));
     }
 
-    private NamedPipeServerStream NewPipe() => new(ControlChannel.PipeName(_paths), PipeDirection.InOut,
-        NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte,
-        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-
-    private async Task AcceptLoopAsync(NamedPipeServerStream? first, CancellationToken ct)
+    private async Task AcceptLoopAsync(CancellationToken ct)
     {
-        if (ct.IsCancellationRequested && first is not null) await first.DisposeAsync(); // stopped before the loop took it
         while (!ct.IsCancellationRequested)
         {
             try
@@ -101,8 +93,9 @@ public sealed class ControlServer : IAsyncDisposable
                 Stream stream;
                 if (OperatingSystem.IsWindows())
                 {
-                    var pipe = first ?? NewPipe();
-                    first = null;
+                    var pipe = new NamedPipeServerStream(ControlChannel.PipeName(_paths), PipeDirection.InOut,
+                        NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                     try
                     {
                         await pipe.WaitForConnectionAsync(ct);
