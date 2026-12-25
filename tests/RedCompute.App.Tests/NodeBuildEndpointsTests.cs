@@ -64,13 +64,10 @@ public sealed class NodeBuildEndpointsTests : IAsyncLifetime
             }, ct));
         _app = WebApplication.CreateSlimBuilder().Build();
         NodeBuildEndpoints.Map(new EndpointRegistry(_app), _hub);
-        var deadline = DateTime.UtcNow.AddSeconds(5);
-        while (!(_hub.Server.FindSession(_node)?.ControllerKeyId is not null && _registry.Find(_node)?.Status == NodeStatus.Online
-                 && _registry.RuntimesOf(_node).Count > 0))
-        {
-            if (DateTime.UtcNow > deadline) throw new TimeoutException("The node never linked.");
-            await Task.Delay(10);
-        }
+        // The link is a real encrypted handshake: wait for it with the kit's generous deadline, not a fixed 5 s that a busy
+        // parallel run misses (xunit then reports the theory case as a 1 ms failure, which reads like a wrong access answer).
+        await WaitAsync(() => _hub.Server.FindSession(_node)?.ControllerKeyId is not null && _registry.Find(_node)?.Status == NodeStatus.Online
+                              && _registry.RuntimesOf(_node).Count > 0, "the node to link");
     }
 
     public async Task DisposeAsync()
@@ -239,8 +236,7 @@ public sealed class NodeBuildEndpointsTests : IAsyncLifetime
         // The one runtime this node reports is not a build runtime: nothing to send to.
         _handler.Runtimes[0]["kind"] = "comfyui";
         await _piped.Client.Session!.NotifyAsync("runtime.changed", _handler.Runtimes[0]);
-        var deadline = DateTime.UtcNow.AddSeconds(5);
-        while (_registry.RuntimesOf(_node).Any(runtime => runtime.Kind == BuildRuntimeProtocol.Kind) && DateTime.UtcNow < deadline) await Task.Delay(10);
+        await WaitAsync(() => !_registry.RuntimesOf(_node).Any(runtime => runtime.Kind == BuildRuntimeProtocol.Kind), "the build runtime to go");
         var (gone, goneText) = await CallAsync(start, owner);
         Assert.Equal(409, gone);
         Assert.Equal("build_runtime_unavailable", JsonDocument.Parse(goneText).RootElement.GetProperty("error").GetString());
