@@ -13,6 +13,7 @@ using Xunit;
 
 namespace RedCompute.App.Tests;
 
+[Collection("Unified session endpoint mapping")]
 public sealed partial class AntigravityProviderTests
 {
     private const string Model = "gemini-4-neon";

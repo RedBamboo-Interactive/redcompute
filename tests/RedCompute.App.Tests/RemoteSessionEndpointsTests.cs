@@ -22,6 +22,7 @@ using Xunit;
 
 namespace RedCompute.App.Tests;
 
+[Collection("Unified session endpoint mapping")]
 public sealed class RemoteSessionEndpointsTests
 {
     [Fact]
