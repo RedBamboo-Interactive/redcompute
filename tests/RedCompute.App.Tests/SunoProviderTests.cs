@@ -410,6 +410,90 @@ public sealed class SunoProviderTests
         await provider.DisposeAsync();
     }
 
+    [Theory]
+    [InlineData("V6_1")]
+    [InlineData("V6_1_WILD")]
+    [InlineData("V6")]
+    [InlineData("V6_WILD")]
+    [InlineData("V6_MINI")]
+    [InlineData("V5_5")]
+    public async Task GenerateSendsCurrentModelsWithDurationAndWeightsAndNoInstrumentalPrompt(string model)
+    {
+        var body = await SubmittedBody(new()
+        {
+            ["operation"] = "generate", ["model"] = model, ["style"] = "unsettled felt piano", ["title"] = "title",
+            ["duration"] = 90, ["styleWeight"] = 0.8, ["weirdnessConstraint"] = 0.6,
+        });
+        Assert.Equal(model, body["model"]!.GetValue<string>());
+        Assert.Equal(90, body["duration"]!.GetValue<double>());
+        Assert.Equal(0.8, body["styleWeight"]!.GetValue<double>());
+        Assert.Equal(0.6, body["weirdnessConstraint"]!.GetValue<double>());
+        Assert.True(body["instrumental"]!.GetValue<bool>());
+        Assert.False(body.AsObject().ContainsKey("prompt"));
+    }
+
+    [Fact]
+    public async Task InstrumentalExtendIsSubmittedWithoutThePromptSunoRejects()
+    {
+        var body = await SubmittedBody(new()
+        {
+            ["operation"] = "extend", ["model"] = "V6_1", ["audioId"] = "audio-1", ["continueAt"] = 57.7,
+            ["style"] = "unsettled felt piano", ["title"] = "title",
+        });
+        Assert.Equal("V6_1", body["model"]!.GetValue<string>());
+        Assert.True(body["instrumental"]!.GetValue<bool>());
+        Assert.False(body.AsObject().ContainsKey("prompt"));
+    }
+
+    [Fact]
+    public async Task PromptModelAndWeightRulesAreReportedBeforeAnyRequest()
+    {
+        await using var provider = new SunoProvider(Config([]), "music-gen", _ => { });
+        Dictionary<string, object?> Input(string operation, params (string Key, object? Value)[] extra)
+        {
+            var input = new Dictionary<string, object?>
+            {
+                ["operation"] = operation, ["model"] = "V6_1", ["style"] = "style", ["title"] = "title",
+                ["audioId"] = "audio-1", ["continueAt"] = 10,
+            };
+            foreach (var (key, value) in extra) input[key] = value;
+            return input;
+        }
+        Assert.Equal(["prompt"], provider.ValidateParameters(Input("extend", ("prompt", "direction"))).Keys);
+        Assert.Equal(["prompt"], provider.ValidateParameters(Input("extend", ("instrumental", false))).Keys);
+        Assert.Equal(["prompt"], provider.ValidateParameters(Input("generate", ("instrumental", false))).Keys);
+        Assert.Equal(["model"], provider.ValidateParameters(Input("generate", ("model", "V7"))).Keys);
+        Assert.Equal(["weirdnessConstraint"], provider.ValidateParameters(Input("generate", ("weirdnessConstraint", 1.5))).Keys);
+        Assert.Empty(provider.ValidateParameters(Input("generate", ("prompt", "accepted for existing callers"))));
+    }
+
+    private static async Task<JsonNode> SubmittedBody(Dictionary<string, object?> parameters)
+    {
+        JsonNode? body = null;
+        var api = new DelegateHandler(request =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/generate/credit")) return Json("{\"code\":200,\"data\":100}");
+            if (request.Method == HttpMethod.Post)
+            {
+                Assert.Null(body);
+                body = JsonNode.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+                return Json("{\"code\":200,\"data\":{\"taskId\":\"task\"}}");
+            }
+            return Json("""
+                {"code":200,"data":{"status":"SUCCESS","response":{"sunoData":[
+                  {"id":"a","audioUrl":"https://1.1.1.1/a.mp3","duration":90}
+                ]}}}
+                """);
+        });
+        await using var provider = new SunoProvider(Config([]), "music-gen", _ => { }, new HttpClient(api),
+            new HttpClient(new DelegateHandler(_ => Bytes("audio/mpeg", [1, 2, 3]))),
+            new SunoProviderTiming(TimeSpan.FromMilliseconds(1), TimeSpan.FromSeconds(2)));
+        var result = await provider.ExecuteAsync(new JobRequest { CapabilitySlug = "music-gen", Parameters = parameters });
+        Assert.True(result!.Success, result.ErrorMessage);
+        result.OutputStream!.Dispose();
+        return body!;
+    }
+
     [Fact]
     public void Artifact_download_address_filter_rejects_local_and_reserved_networks()
     {

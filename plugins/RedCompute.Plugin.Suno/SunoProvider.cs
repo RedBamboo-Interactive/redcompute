@@ -39,6 +39,10 @@ public sealed class SunoProvider : IPluginProvider
     private readonly Action<string> _log;
     private readonly string _baseUrl;
     private readonly string _model;
+
+    // https://docs.sunoapi.org/suno-api/generate-music, read 2026-12-25. V5_5 and older are deprecated there.
+    private static readonly string[] SupportedModels =
+        ["V6_1", "V6_1_WILD", "V6", "V6_WILD", "V6_MINI", "V5_5", "V5", "V4_5PLUS", "V4_5ALL", "V4_5", "V4"];
     private readonly HttpClient _apiHttp;
     private readonly HttpClient _downloadHttp;
     private readonly bool _ownsApiHttp;
@@ -69,16 +73,16 @@ public sealed class SunoProvider : IPluginProvider
         ["sourceDurationSeconds"] = new() { Type = "number", Required = false, Description = "Known source duration for upload_cover; must be greater than zero and at most 480 seconds. The provider also validates the actual upload." },
         [MusicSourceAudio.Sha256] = new() { Type = "string", Required = false, Description = "Expected SHA256 of rendered source audio, verified before file upload" },
         ["audioWeight"] = new() { Type = "number", Required = false, Description = "upload_cover source-audio adherence, from 0 to 1" },
-        ["styleWeight"] = new() { Type = "number", Required = false, Description = "upload_cover style adherence, from 0 to 1" },
-        ["weirdnessConstraint"] = new() { Type = "number", Required = false, Description = "upload_cover creativity, from 0 to 1" },
+        ["styleWeight"] = new() { Type = "number", Required = false, Description = "generate and upload_cover style adherence, from 0 to 1" },
+        ["weirdnessConstraint"] = new() { Type = "number", Required = false, Description = "generate and upload_cover creativity, from 0 to 1" },
         ["sourceOperation"] = new() { Type = "string", Required = false, Description = "Original operation for a no-charge recovery of an existing provider task" },
-        ["prompt"] = new() { Type = "string", Required = false, Description = "Musical or structural description" },
-        ["style"] = new() { Type = "string", Required = false, Description = "Genre and production tags" },
+        ["prompt"] = new() { Type = "string", Required = false, Description = "Lyrics. Optional for instrumental generate and refused for instrumental extend and upload_cover; describe the music in style" },
+        ["style"] = new() { Type = "string", Required = false, Description = "Genre, production and arrangement direction, at most 1000 characters (200 for V4)" },
         ["title"] = new() { Type = "string", Required = false, Description = "Track title" },
         ["negativeTags"] = new() { Type = "string", Required = false, Description = "Styles and traits to exclude" },
         ["instrumental"] = new() { Type = "boolean", Required = false, Default = true, Description = "Instrumental only" },
-        ["model"] = new() { Type = "string", Required = false, Description = "Suno model override" },
-        ["duration"] = new() { Type = "number", Required = false, Description = "Requested duration in seconds where supported" },
+        ["model"] = new() { Type = "string", Required = false, Description = "Suno model override: V6_1, V6_1_WILD, V6, V6_WILD or V6_MINI. Suno has deprecated V5_5 and older." },
+        ["duration"] = new() { Type = "number", Required = false, Description = "Requested generate duration, a whole number of seconds from 10 to 360, for V5_5 and the V6 series" },
         ["audioId"] = new() { Type = "string", Required = false, Description = "Provider audio id from an earlier result" },
         ["taskId"] = new() { Type = "string", Required = false, Description = "Provider task id from an earlier result" },
         ["continueAt"] = new() { Type = "number", Required = false, Description = "Extension point in seconds" },
@@ -169,8 +173,9 @@ public sealed class SunoProvider : IPluginProvider
         if (operation != "upload_cover" && parameters.Keys.Any(MusicSourceAudio.IsInlineField))
             errors[MusicSourceAudio.LegacyBase64] = "source audio is only supported by upload_cover";
         var requestedModel = ProviderHelpers.GetParam<string>(parameters, "model") ?? _model;
-        if (operation is "generate" or "extend" && requestedModel is not ("V4" or "V4_5" or "V4_5PLUS" or "V4_5ALL" or "V5" or "V5_5"))
-            errors["model"] = "must be V4, V4_5, V4_5PLUS, V4_5ALL, V5, or V5_5";
+        if (operation is "generate" or "extend" && !SupportedModels.Contains(requestedModel))
+            errors["model"] = $"must be one of {string.Join(", ", SupportedModels)}";
+        var instrumental = ProviderHelpers.GetParam<bool?>(parameters, "instrumental") ?? true;
 
         switch (operation)
         {
@@ -181,10 +186,12 @@ public sealed class SunoProvider : IPluginProvider
                     errors[MusicSourceAudio.AssetId] = "direct source upload is supported only for the official SunoAPI endpoint; use uploadUrl with a custom endpoint";
                 break;
             case "generate":
-                Require(parameters, errors, "prompt", "style", "title");
+                Require(parameters, errors, "style", "title");
+                if (!instrumental) Require(parameters, errors, "prompt");
+                ValidateWeights(parameters, errors, "styleWeight", "weirdnessConstraint");
                 var duration = ProviderHelpers.GetParam<double?>(parameters, "duration");
-                if (duration.HasValue && !requestedModel.Equals("V5_5", StringComparison.OrdinalIgnoreCase))
-                    errors["duration"] = "is supported only by the V5_5 model";
+                if (duration.HasValue && requestedModel != "V5_5" && !requestedModel.StartsWith("V6", StringComparison.Ordinal))
+                    errors["duration"] = "is supported only by V5_5 and the V6 series";
                 if (duration.HasValue && (duration.Value is < 10 or > 360 || duration.Value != Math.Truncate(duration.Value)))
                     errors["duration"] = "must be a whole number from 10 through 360";
                 break;
@@ -194,7 +201,11 @@ public sealed class SunoProvider : IPluginProvider
                 if (tempo.HasValue && tempo is < 1 or > 300) errors["soundTempo"] = "must be between 1 and 300";
                 break;
             case "extend":
-                Require(parameters, errors, "audioId", "prompt", "style", "title");
+                Require(parameters, errors, "audioId", "style", "title");
+                // Suno treats an extension prompt as lyrics and rejects it on instrumentals.
+                if (!instrumental) Require(parameters, errors, "prompt");
+                else if (Nonblank(parameters, "prompt") is not null)
+                    errors["prompt"] = "extend prompt is lyrics; for instrumental extensions put arrangement instructions in style";
                 if (ProviderHelpers.GetParam<double?>(parameters, "continueAt") is not > 0)
                     errors["continueAt"] = "must be greater than zero";
                 break;
@@ -919,6 +930,16 @@ public sealed class SunoProvider : IPluginProvider
         };
     }
 
+    private static void ValidateWeights(Dictionary<string, object?> p, Dictionary<string, string> errors, params string[] keys)
+    {
+        foreach (var key in keys)
+        {
+            var value = ProviderHelpers.GetParam<double?>(p, key);
+            if (p.TryGetValue(key, out var raw) && raw is not null
+                && (!value.HasValue || !double.IsFinite(value.Value) || value < 0 || value > 1)) errors[key] = "must be from 0 to 1";
+        }
+    }
+
     private static void ValidateCover(Dictionary<string, object?> p, Dictionary<string, string> errors)
     {
         var upload = ProviderHelpers.GetParam<string>(p, "uploadUrl");
@@ -947,14 +968,9 @@ public sealed class SunoProvider : IPluginProvider
             || (IPAddress.TryParse(uri.Host.Trim('[', ']'), out var address) && IsNonPublicAddress(address))))
             errors["uploadUrl"] = "must be a public HTTPS audio URL without credentials or a fragment";
         var model = ProviderHelpers.GetParam<string>(p, "model") ?? "V6";
-        if (model is not ("V6" or "V6_WILD" or "V6_MINI" or "V5_5" or "V5" or "V4_5PLUS" or "V4_5ALL" or "V4_5" or "V4"))
+        if (!SupportedModels.Contains(model))
             errors["model"] = "must identify a supported Suno cover model (V6 recommended)";
-        foreach (var key in new[] { "audioWeight", "styleWeight", "weirdnessConstraint" })
-        {
-            var value = ProviderHelpers.GetParam<double?>(p, key);
-            if (p.TryGetValue(key, out var raw) && raw is not null
-                && (!value.HasValue || !double.IsFinite(value.Value) || value < 0 || value > 1)) errors[key] = "must be from 0 to 1";
-        }
+        ValidateWeights(p, errors, "audioWeight", "styleWeight", "weirdnessConstraint");
         var duration = ProviderHelpers.GetParam<double?>(p, "sourceDurationSeconds");
         if (p.TryGetValue("sourceDurationSeconds", out var rawDuration) && rawDuration is not null
             && (!duration.HasValue || !double.IsFinite(duration.Value) || duration <= 0 || duration > 480))
@@ -1051,6 +1067,8 @@ public sealed class SunoProvider : IPluginProvider
         ["title"] = ProviderHelpers.GetParam<string>(p, "title"),
         ["duration"] = ProviderHelpers.GetParam<double?>(p, "duration"),
         ["negativeTags"] = ProviderHelpers.GetParam<string>(p, "negativeTags"),
+        ["styleWeight"] = ProviderHelpers.GetParam<double?>(p, "styleWeight"),
+        ["weirdnessConstraint"] = ProviderHelpers.GetParam<double?>(p, "weirdnessConstraint"),
     };
 
     private static Dictionary<string, object?> SoundsPayload(Dictionary<string, object?> p, string callback) => new()
