@@ -79,8 +79,9 @@ public sealed class NodeAssetRangeRouteTests : NodeAssetRouteRig
         for (var i = 0; i < list.Length; i += AssetBlocks.HashBytes) _secrets.Add(Convert.ToHexStringLower(list.AsSpan(i, AssetBlocks.HashBytes)));
     }
 
-    private NodeAssetStoreRoutes RangeRoutes(TimeSpan? budget = null, TimeSpan? perBlock = null, TimeSpan? idle = null, NodeAssetStorage? storage = null)
-        => new(_registry, _hub, storage ?? _storage, Spool, line => _rcLog.Enqueue(line))
+    private NodeAssetStoreRoutes RangeRoutes(TimeSpan? budget = null, TimeSpan? perBlock = null, TimeSpan? idle = null, NodeAssetStorage? storage = null,
+        TimeProvider? time = null)
+        => new(_registry, _hub, storage ?? _storage, Spool, line => _rcLog.Enqueue(line), time)
         {
             RangeBudget = budget ?? NodeAssetStoreRoutes.DefaultRangeBudget,
             RangePerBlock = perBlock ?? NodeAssetStoreRoutes.DefaultRangePerBlock,
@@ -1085,24 +1086,43 @@ public sealed class NodeAssetRangeRouteTests : NodeAssetRouteRig
     public async Task The_range_budget_grows_by_the_per_block_allowance()
     {
         await LinkAsync();
-        // 200 ms + 2 s per block: one block (2.2 s) cannot wait out a node held 2.5 s before its first read; three (6.2 s)
-        // can, with 3.7 s left for the grant, the open and three blocks on a loaded machine.
-        var routes = RangeRoutes(budget: TimeSpan.FromMilliseconds(200), perBlock: TimeSpan.FromSeconds(2), idle: TimeSpan.FromSeconds(20));
+        // 200 ms + 2 s per block on a clock only the test moves, with the node's first read held until the test lets it go:
+        // the budget runs out exactly when the test says, never because a loaded machine fired a timer late (a real-time
+        // hold against a real-time budget left a 300 ms margin, and a late timer let the held block start a 200).
+        var clock = new ManualClock(DateTimeOffset.UtcNow); // the node checks the grants it signs against its own real clock
+        var routes = RangeRoutes(budget: TimeSpan.FromMilliseconds(200), perBlock: TimeSpan.FromSeconds(2), idle: TimeSpan.FromSeconds(20), time: clock);
         var host = await HostAsync(routes);
         await StoreVideoAsync(routes);
         var holdNext = 0;
+        using var held = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
         typeof(AssetStoreHost).GetProperty("BeforeRangeRead", BindingFlags.Instance | BindingFlags.NonPublic)!
             .SetValue(_assets, (Action<long>)(offset =>
             {
-                if (offset % B == 0 && Interlocked.Exchange(ref holdNext, 0) == 1) Thread.Sleep(2500);
+                if (offset % B != 0 || Interlocked.Exchange(ref holdNext, 0) != 1) return;
+                held.Set();
+                release.Wait(TimeSpan.FromSeconds(60));
             }));
 
+        // One block (2.2 s) cannot wait out a node held 2.5 s before its first read: the budget ends it before any byte.
         Volatile.Write(ref holdNext, 1);
-        AssertRefused(await RangeAsync(host, VideoBody(0, 1)), 504, "asset_transfer_budget_exceeded");
+        var one = RangeAsync(host, VideoBody(0, 1));
+        Assert.True(held.Wait(TimeSpan.FromSeconds(60)), "the node never reached its first read");
+        clock.Advance(TimeSpan.FromMilliseconds(2500));
+        var refused = await one;
+        release.Set();
+        AssertRefused(refused, 504, "asset_transfer_budget_exceeded");
         await RangesIdleAsync();
 
+        // Three blocks (6.2 s) can: the same 2.5 s hold leaves 3.7 s of budget, and the clock does not move past it.
+        held.Reset();
+        release.Reset();
         Volatile.Write(ref holdNext, 1);
-        var three = await RangeAsync(host, VideoBody(0, 3));
+        var pending = RangeAsync(host, VideoBody(0, 3));
+        Assert.True(held.Wait(TimeSpan.FromSeconds(60)), "the node never reached its first read");
+        clock.Advance(TimeSpan.FromMilliseconds(2500));
+        release.Set();
+        var three = await pending;
         Assert.True(three.Status == 200, $"{three.Status} {three.Error}");
         Assert.Equal(_video[..(3 * B)], three.Body);
         Assert.Equal(new TimeSpan(0, 0, 0, 8), NodeAssetStoreRoutes.DefaultRangeBudget);
