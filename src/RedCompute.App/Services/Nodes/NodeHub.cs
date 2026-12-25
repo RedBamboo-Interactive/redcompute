@@ -49,6 +49,14 @@ public sealed class NodeHubOptions
 
     public TimeProvider Time { get; init; } = TimeProvider.System;
 
+    /// <summary>First wait before a failed learn step (describe, CLIs, hardware, runtimes) is asked again; it doubles up to <see cref="LearnRetryMax"/>.</summary>
+    public TimeSpan LearnRetryDelay { get; init; } = TimeSpan.FromSeconds(2);
+
+    public TimeSpan LearnRetryMax { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>The longest one attempt of a learn step may take.</summary>
+    public TimeSpan LearnCallTimeout { get; init; } = TimeSpan.FromSeconds(60);
+
     /// <summary>
     /// Asked when a node the registry does not know links (it may have paired since the last sync): reads
     /// the kernel's list from a read that starts after the call; true when the registry holds the kernel's
@@ -679,40 +687,83 @@ public sealed partial class NodeHub : IAsyncDisposable
             AttachToRegistry(nodeId, session);
     }
 
-    /// <summary>What a freshly linked node is: its describe, then its CLIs and one hardware sample.</summary>
+    /// <summary>
+    /// What a freshly linked node is: its describe, its CLIs, one hardware sample and its runtimes. The four steps are
+    /// independent (a slow or failed one never hides the others) and each one that fails is retried with backoff while
+    /// this same link session stays the node's session; nothing more is asked once a step has been read. The first
+    /// failure of a step and its recovery are logged once each.
+    /// </summary>
     private async Task LearnAsync(string nodeId, LinkSession session)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(60));
-        var ct = timeout.Token;
-        try
+        var steps = new List<(string Name, Func<CancellationToken, Task> Run)>();
+        if (session.HasFeature(LinkFeatures.DescribeV1)) steps.Add(("description", ct => LearnDescribeAsync(nodeId, session, ct)));
+        if (session.HasFeature(LinkFeatures.CliV1)) steps.Add(("CLIs", ct => LearnClisAsync(nodeId, session, ct)));
+        if (session.HasFeature(LinkFeatures.HardwareV1)) steps.Add(("hardware", ct => LearnHardwareAsync(nodeId, session, ct)));
+        // The node pushes every change after this (runtime.changed): the server never polls once it has read them.
+        if (session.HasFeature(LinkFeatures.RuntimeV1)) steps.Add(("runtimes", ct => LearnRuntimesAsync(nodeId, session, ct)));
+        if (!session.HasFeature(LinkFeatures.CliV1) && !session.HasFeature(LinkFeatures.HardwareV1))
+            _registry.ApplyReport(nodeId, null, null, session.Rtt?.TotalMilliseconds, session.ClockOffset?.TotalMilliseconds);
+        await Task.WhenAll(steps.Select(step => LearnStepAsync(nodeId, session, step.Name, step.Run)));
+    }
+
+    private bool LearnSessionIsCurrent(string nodeId, LinkSession session)
+        => !_life.IsCancellationRequested && !session.IsReset && ReferenceEquals(Server.FindSession(nodeId), session);
+
+    private async Task LearnStepAsync(string nodeId, LinkSession session, string name, Func<CancellationToken, Task> run)
+    {
+        var delay = _options.LearnRetryDelay;
+        for (var attempt = 1; LearnSessionIsCurrent(nodeId, session); attempt++)
         {
-            if (session.HasFeature(LinkFeatures.DescribeV1))
+            try
             {
-                var describe = await session.CallAsync(DescribeMethod, null, ct);
-                var parsed = ParseDescribe(describe);
-                _registry.ApplyDescribe(nodeId, parsed);
-                if (parsed.AgentVersion is { } version && AgentVersions.Compare(version, _options.AgentPolicy.Recommended) < 0
-                    && _registry.Find(nodeId)?.Link is { } link && link.LinkSessionId == session.LinkSessionId)
-                    _registry.LinkUp(nodeId, link with { UpdateAvailable = true });
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_life.Token);
+                timeout.CancelAfter(_options.LearnCallTimeout);
+                await run(timeout.Token);
+                if (attempt > 1) _log($"[NodeHub] Read {nodeId}'s {name} after {attempt} attempts");
+                return;
             }
-            IReadOnlyList<NodeCliReport>? clis = null;
-            HardwareSnapshot? hardware = null;
-            if (session.HasFeature(LinkFeatures.CliV1))
-                clis = ParseClis((await session.CallAsync(CliMethod, null, ct)).TryGetProperty("clis", out var list) ? list : default);
-            if (session.HasFeature(LinkFeatures.HardwareV1))
-                hardware = ParseHardware(nodeId, await session.CallAsync(HardwareMethod, null, ct));
-            _registry.ApplyReport(nodeId, clis, hardware, session.Rtt?.TotalMilliseconds, session.ClockOffset?.TotalMilliseconds);
-            // The node pushes every change after this (runtime.changed): the server never polls.
-            if (session.HasFeature(LinkFeatures.RuntimeV1))
-                ApplyRuntimes(nodeId, RemoteRuntimeReport.ParseList(await session.CallAsync(RemoteHostRuntimes.ListMethod, null, ct)), whole: true);
-        }
-        catch (Exception error) when (error is LinkRpcException or LinkClosedException or OperationCanceledException
-                                          or InvalidOperationException or ObjectDisposedException or JsonException)
-        {
-            if (!_life.IsCancellationRequested) _log($"[NodeHub] Could not read {nodeId}'s description: {error.Message}");
+            catch (Exception error) when (error is LinkRpcException or LinkClosedException or OperationCanceledException
+                                              or InvalidOperationException or ObjectDisposedException or JsonException)
+            {
+                if (_life.IsCancellationRequested) return;
+                if (attempt == 1) _log($"[NodeHub] Could not read {nodeId}'s {name}: {error.Message} (retrying while the link stays)");
+            }
+            try
+            {
+                await Task.Delay(delay, _options.Time, _life.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            delay = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, _options.LearnRetryMax.Ticks));
         }
     }
+
+    private async Task LearnDescribeAsync(string nodeId, LinkSession session, CancellationToken ct)
+    {
+        var describe = await session.CallAsync(DescribeMethod, null, ct);
+        var parsed = ParseDescribe(describe);
+        _registry.ApplyDescribe(nodeId, parsed);
+        if (parsed.AgentVersion is { } version && AgentVersions.Compare(version, _options.AgentPolicy.Recommended) < 0
+            && _registry.Find(nodeId)?.Link is { } link && link.LinkSessionId == session.LinkSessionId)
+            _registry.LinkUp(nodeId, link with { UpdateAvailable = true });
+    }
+
+    private async Task LearnClisAsync(string nodeId, LinkSession session, CancellationToken ct)
+    {
+        var clis = ParseClis((await session.CallAsync(CliMethod, null, ct)).TryGetProperty("clis", out var list) ? list : default);
+        _registry.ApplyReport(nodeId, clis, null, session.Rtt?.TotalMilliseconds, session.ClockOffset?.TotalMilliseconds);
+    }
+
+    private async Task LearnHardwareAsync(string nodeId, LinkSession session, CancellationToken ct)
+    {
+        var hardware = ParseHardware(nodeId, await session.CallAsync(HardwareMethod, null, ct));
+        _registry.ApplyReport(nodeId, null, hardware, session.Rtt?.TotalMilliseconds, session.ClockOffset?.TotalMilliseconds);
+    }
+
+    private async Task LearnRuntimesAsync(string nodeId, LinkSession session, CancellationToken ct)
+        => ApplyRuntimes(nodeId, RemoteRuntimeReport.ParseList(await session.CallAsync(RemoteHostRuntimes.ListMethod, null, ct)), whole: true);
 
     internal static NodeDescribe ParseDescribe(JsonElement describe)
     {

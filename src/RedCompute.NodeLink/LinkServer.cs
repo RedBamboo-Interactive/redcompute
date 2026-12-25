@@ -63,7 +63,11 @@ public sealed class LinkServer : IAsyncDisposable
     {
         public SemaphoreSlim Gate { get; } = new(1, 1);
         public LinkSession? Session { get; set; }
+        /// <summary>The accept order of the newest connection that attached to this node (0 = none yet).</summary>
+        public long AttachedOrder { get; set; }
     }
+
+    private long _acceptOrder;
 
     public LinkServer(LinkServerOptions options)
     {
@@ -98,6 +102,9 @@ public sealed class LinkServer : IAsyncDisposable
     /// </summary>
     public async Task<LinkDisconnect?> RunAsync(ILinkTransport transport, string boundNodeId, CancellationToken ct)
     {
+        // The order the server accepted this transport in, taken before anything awaits: a hello processed late
+        // must not be taken for a newer dial (the node may have abandoned this connection for a later one).
+        var acceptOrder = Interlocked.Increment(ref _acceptOrder);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _life.Token);
         var token = linked.Token;
         LinkHello hello;
@@ -167,7 +174,12 @@ public sealed class LinkServer : IAsyncDisposable
                 await transport.CloseAsync(LinkCloseCodes.ServiceRestart, "server_stopping", CancellationToken.None);
                 return null;
             }
-            // The newest authenticated connection wins (design 4.7).
+            // The newest authenticated connection wins (design 4.7), newest by the order the transports were
+            // accepted in, not by the order the hellos got here: a connection accepted before one that already
+            // attached is a late hello of a dial the node gave up, and never replaces it.
+            if (entry.AttachedOrder > acceptOrder)
+                return await RefuseAsync(transport, LinkCloseCodes.Superseded, new LinkHandshakeError("superseded_by_newer_dial",
+                    "A newer connection of this node already attached."));
             if (entry.Session is { IsAttached: true } attached) await attached.DetachAsync(LinkCloseCodes.Superseded, "superseded");
             var existing = entry.Session is { IsReset: false } live ? live : null;
             resumed = hello.Resume is { } resume && existing is not null && existing.LinkSessionId == resume.LinkSessionId
@@ -195,6 +207,7 @@ public sealed class LinkServer : IAsyncDisposable
                 await transport.CloseAsync(LinkCloseCodes.GoingAway, "handshake failed", CancellationToken.None);
                 return null;
             }
+            entry.AttachedOrder = acceptOrder;
             pump = session.RunTransportAsync(transport, resumed ? hello.Resume!.Channels : null, token);
         }
         finally
