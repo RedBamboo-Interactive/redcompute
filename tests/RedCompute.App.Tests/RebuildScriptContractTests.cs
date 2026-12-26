@@ -17,6 +17,34 @@ public sealed class RebuildScriptContractTests
             StringComparison.Ordinal);
     }
 
+    // rebuild.ps1 needs Get-FileHash, which Windows PowerShell loses to PowerShell 7's modules. A stand-in script runs here.
+    [WindowsFact("runs rebuild.bat, which starts Windows PowerShell")]
+    public async Task RebuildBatDoesNotInheritTheModulePathOfPowerShell7()
+    {
+        const string inherited = @"C:\inherited-from-powershell-7\Modules";
+        var root = Directory.CreateTempSubdirectory("rebuild-bat-").FullName;
+        try
+        {
+            File.Copy(Path.Combine(AppContext.BaseDirectory, "rebuild.bat"), Path.Combine(root, "rebuild.bat"));
+            File.WriteAllText(Path.Combine(root, "rebuild.ps1"),
+                "$env:PSModulePath; (Get-FileHash -LiteralPath $PSCommandPath).Hash.Length; exit 7");
+            var start = new System.Diagnostics.ProcessStartInfo("cmd.exe")
+            {
+                ArgumentList = { "/d", "/c", Path.Combine(root, "rebuild.bat") },
+                RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true,
+            };
+            start.Environment["PSModulePath"] = inherited + ";" + Environment.GetEnvironmentVariable("PSModulePath");
+            using var process = System.Diagnostics.Process.Start(start)!;
+            var output = await process.StandardOutput.ReadToEndAsync();
+            await process.WaitForExitAsync();
+
+            Assert.DoesNotContain(inherited, output, StringComparison.OrdinalIgnoreCase);
+            Assert.EndsWith("64", output.Trim(), StringComparison.Ordinal);
+            Assert.Equal(7, process.ExitCode);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
     [Fact]
     public void StageAssemblesProviderDllsFromTheCurrentIsolatedBuild()
     {
