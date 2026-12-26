@@ -1086,6 +1086,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             || message.Contains("NoActiveTurn", StringComparison.OrdinalIgnoreCase)
             || message.Contains("activeTurnNotSteerable", StringComparison.OrdinalIgnoreCase)
             || message.Contains("expected turn", StringComparison.OrdinalIgnoreCase)
+            // 0.180.0: "expected active turn id `a` but found `b`", answered before the input is taken.
+            || message.Contains("expected active turn id", StringComparison.OrdinalIgnoreCase)
             || message.Contains("no active turn", StringComparison.OrdinalIgnoreCase);
 
     private static void ClearPendingSteer(ManagedSession session, PendingSteer pending)
@@ -1530,9 +1532,28 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
 
     // ===== Inbound ===========================================================================
 
+    /// <summary>Whether a notification or request names a thread that is not the session's own: a sub-agent's.</summary>
+    private static bool IsOtherThread(ManagedSession session, JsonElement parameters)
+        => Str(parameters, "threadId") is { } threadId && session.Info.ThreadId is { } own && threadId != own;
+
     private void OnNotification(string sessionId, string method, JsonElement @params)
     {
         if (!_sessions.TryGetValue(sessionId, out var session)) return;
+
+        // One connection also carries the threads of the sub-agents this session spawns. Their turns,
+        // usage, name and errors are not this session's. Their items still show as tool activity, and
+        // a resolved request of theirs still closes the question it parked here.
+        var itemMethod = method.Replace('.', '/');
+        var isItem = itemMethod.StartsWith("item/", StringComparison.Ordinal);
+        var otherThread = IsOtherThread(session, @params);
+        if (otherThread && !isItem && method != "serverRequest/resolved")
+        {
+            if (method == "turn/completed")
+                foreach (var approval in session.Approvals)
+                    if (Str(approval.Value.Params, "threadId") == Str(@params, "threadId"))
+                        WithdrawApproval(session, approval);
+            return;
+        }
 
         switch (method)
         {
@@ -1542,6 +1563,11 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
 
             case "serverRequest/resolved":
                 if (@params.TryGetProperty("requestId", out var nativeRequest))
+                {
+                    // One a person answered here is already gone; one Codex withdrew is closed now.
+                    foreach (var approval in session.Approvals)
+                        if (approval.Value.RpcId.GetRawText() == nativeRequest.GetRawText())
+                            WithdrawApproval(session, approval);
                     foreach (var question in session.Questions)
                         if (question.Value.RequestId.GetRawText() == nativeRequest.GetRawText()
                             && session.Questions.TryRemove(question))
@@ -1549,6 +1575,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
                             question.Value.Dispose();
                             FinishQuestion(session, question.Key, "cancelled", persist: false);
                         }
+                }
                 return;
 
             // A model request failed and Codex retries it itself. Visible live state only: the
@@ -1597,19 +1624,17 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
                 return;
         }
 
-        var itemMethod = method.Replace('.', '/');
         // Before any turn filter: a completed compaction happened to the thread whichever turn ran it.
         if (itemMethod == "item/completed" && CountCompaction(session, @params))
             Persist(session.Info);
-        var itemTurnId = itemMethod.StartsWith("item/", StringComparison.Ordinal)
-            ? Str(@params, "turnId") : null;
+        var itemTurnId = isItem ? Str(@params, "turnId") : null;
         if (itemTurnId is not null && session.InterruptedTurnIds.Contains(itemTurnId))
             return;
-        // Text from another native turn must never acquire this turn's shared assistant UID.
-        bool staleText = itemTurnId is not null && (itemTurnId == session.LastCompletedTurnId
+        // Text from another thread or native turn must never acquire this turn's shared assistant UID.
+        bool staleText = otherThread || itemTurnId is not null && (itemTurnId == session.LastCompletedTurnId
             || (session.ActiveTurnId is { } activeTurnId && activeTurnId != itemTurnId));
         // The stream is back: any item of the running turn means the retry happened.
-        if (!staleText && itemMethod.StartsWith("item/", StringComparison.Ordinal))
+        if (!staleText && isItem)
             ClearRetry(session);
 
         if (itemMethod == "item/started"
@@ -1696,7 +1721,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             || !parameters.TryGetProperty("item", out var item) || item.ValueKind != JsonValueKind.Object
             || CodexEventMapper.NormaliseItemType(Str(item, "type")) != "contextCompaction")
             return false;
-        if (Str(parameters, "threadId") is { } threadId && session.Info.ThreadId is { } own && threadId != own)
+        if (IsOtherThread(session, parameters))
             return false;
         if (Str(item, "id") is { } id && !session.CountedCompactions.Add(id))
             return false;
@@ -1805,8 +1830,9 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         session.StreamedItems.Clear();
         session.MessagePhases.Clear();
         // A question belongs to its turn: once the turn ends (an interrupt, or the
-        // app-server abandoning the request) nothing is waiting for the answer.
-        DiscardQuestions(session, "cancelled");
+        // app-server abandoning the request) nothing is waiting for the answer. A sub-agent still
+        // running is waiting for its own.
+        DiscardQuestions(session, "cancelled", keepOtherThreads: true);
         session.Info.ActiveTurnQuestionsDisabled = false;
         session.InputMessageUid = null;
         session.Info.ProviderRetry = null;
@@ -2204,7 +2230,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             RequestId = requestId, ToolName = permission.ToolName, ToolInput = permission.Input.ToString(),
             MessageId = permission.ToolUseId, Permission = permission, MessageUid = session.CurrentTurnUid,
         });
-        session.Info.Status = "Waiting";
+        // A sub-agent waits for its own answer; the session's turn, if one runs, goes on.
+        if (!IsOtherThread(session, permission.Input)) session.Info.Status = "Waiting";
         Persist(session.Info);
         SessionUpdated?.Invoke(session.Info);
     }
@@ -2250,10 +2277,26 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             Type = "question_resolved", RequestId = requestId, Content = outcome, Decision = decision,
             Kind = Core.Sessions.PendingSessionQuestion.PermissionKind, MessageUid = session.CurrentTurnUid,
         });
-        if (session.Info.Status == "Waiting" && session.Approvals.IsEmpty && session.Questions.IsEmpty)
-            session.Info.Status = "Active";
+        ContinueTurn(session);
         Persist(session.Info);
         SessionUpdated?.Invoke(session.Info);
+    }
+
+    /// <summary>Closes an approval Codex no longer waits for. No reply is owed.</summary>
+    private void WithdrawApproval(ManagedSession session, KeyValuePair<string, PendingApproval> approval)
+    {
+        if (!session.Approvals.TryRemove(approval)) return;
+        approval.Value.Dispose();
+        ResolveApproval(session, approval.Key, "cancelled");
+    }
+
+    /// <summary>The session's turn runs again once nothing of its own is parked, unless it ended meanwhile.</summary>
+    private static void ContinueTurn(ManagedSession session)
+    {
+        lock (session.TurnGate)
+            if (session.Info.Status == "Waiting" && session.Questions.IsEmpty
+                && session.Approvals.Values.All(approval => IsOtherThread(session, approval.Params)))
+                session.Info.Status = "Active";
     }
 
     /// <summary>
@@ -2460,10 +2503,11 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
     /// does on every resolution path. Control state, not conversation: raised live only, never
     /// written to the transcript, so history and hydration are unchanged.
     /// </summary>
-    private void DiscardQuestions(ManagedSession session, string outcome)
+    private void DiscardQuestions(ManagedSession session, string outcome, bool keepOtherThreads = false)
     {
-        foreach (var requestId in session.Approvals.Keys)
+        foreach (var (requestId, parked) in session.Approvals)
         {
+            if (keepOtherThreads && IsOtherThread(session, parked.Params)) continue;
             if (!session.Approvals.TryRemove(requestId, out var approval)) continue;
             approval.Dispose();
             StreamEvent?.Invoke(session.Info.Id, new CodexStreamEvent
@@ -2623,8 +2667,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         };
         if (persist) Emit(session, resolved);
         else StreamEvent?.Invoke(session.Info.Id, resolved);
-        if (session.Info.Status == "Waiting" && session.Questions.IsEmpty && session.Approvals.IsEmpty)
-            session.Info.Status = "Active";
+        ContinueTurn(session);
         Persist(session.Info);
         SessionUpdated?.Invoke(session.Info);
     }

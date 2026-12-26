@@ -694,6 +694,7 @@ public sealed partial class SessionInputQueueService
                     sessionId, _leaseOwner, SteeringLease, ct);
                 if (steerBatch.Count == 0) return;
                 await PublishAsync(sessionId, steerBatch.Select(item => item.Id).ToArray(), "delivering", ct);
+                var steerAccepted = false;
                 try
                 {
                     var payload = await BuildDeliveryPayloadAsync(steerBatch, ct);
@@ -725,6 +726,7 @@ public sealed partial class SessionInputQueueService
                     switch (result.Status)
                     {
                         case SessionInputDeliveryStatus.Accepted:
+                            steerAccepted = true;
                             await _store.MarkDeliveredAsync(steerBatch, deliveredMessageUid, CancellationToken.None);
                             await PublishAsync(sessionId, steerBatch.Select(item => item.Id).ToArray(),
                                 "delivered", CancellationToken.None, deliveredMessageUid: deliveredMessageUid);
@@ -758,13 +760,7 @@ public sealed partial class SessionInputQueueService
                         await PublishAsync(sessionId, [steerBatch[0].Id], "cancelled", CancellationToken.None, errorCode: "steer_unavailable");
                         return;
                     }
-                    var retryable = ex is not SessionInputQueueStoreException and not AttachmentStoreException;
-                    var code = ex switch
-                    {
-                        SessionInputQueueStoreException queue => queue.Code,
-                        AttachmentStoreException attachment => attachment.Code,
-                        _ => "delivery_failed",
-                    };
+                    var (code, retryable) = DeliveryFailure(ex, steerAccepted);
                     await _store.FailAsync(steerBatch, code, ex.Message, retryable, CancellationToken.None);
                     await PublishAsync(sessionId, steerBatch.Select(item => item.Id).ToArray(),
                         retryable ? "retry_scheduled" : "failed", CancellationToken.None, errorCode: code);
@@ -991,6 +987,7 @@ public sealed partial class SessionInputQueueService
             await PublishAsync(sessionId, batch.Select(item => item.Id).ToArray(), "delivering", ct);
 
             var draftDelivery = info is null ? null : OwnerDrafts?.Prepare(info, batch);
+            var accepted = false;
             try
             {
                 var payload = await BuildDeliveryPayloadAsync(batch, ct);
@@ -1017,6 +1014,7 @@ public sealed partial class SessionInputQueueService
                 switch (result.Status)
                 {
                     case SessionInputDeliveryStatus.Accepted:
+                        accepted = true;
                         await _store.MarkDeliveredAsync(batch, deliveredMessageUid, CancellationToken.None);
                         draftDelivery?.Settle(true);
                         await PublishAsync(sessionId, batch.Select(item => item.Id).ToArray(), "delivered",
@@ -1030,6 +1028,7 @@ public sealed partial class SessionInputQueueService
                     // fails). The input is in the conversation with any error beside it, and failing
                     // it would leave a blocker behind a message that was already sent.
                     case var _ when !result.Retryable && TranscriptHoldsInput(provider, sessionId, deliveredMessageUid):
+                        accepted = true;
                         await _store.MarkDeliveredAsync(batch, deliveredMessageUid, CancellationToken.None);
                         await PublishAsync(sessionId, batch.Select(item => item.Id).ToArray(), "delivered",
                             CancellationToken.None, deliveredMessageUid: deliveredMessageUid);
@@ -1046,13 +1045,7 @@ public sealed partial class SessionInputQueueService
             }
             catch (Exception ex)
             {
-                var retryable = ex is not SessionInputQueueStoreException and not AttachmentStoreException;
-                var code = ex switch
-                {
-                    SessionInputQueueStoreException queue => queue.Code,
-                    AttachmentStoreException attachment => attachment.Code,
-                    _ => "delivery_failed",
-                };
+                var (code, retryable) = DeliveryFailure(ex, accepted);
                 await _store.FailAsync(batch, code, ex.Message, retryable, CancellationToken.None);
                 await PublishAsync(sessionId, batch.Select(item => item.Id).ToArray(),
                     retryable ? "retry_scheduled" : "failed", CancellationToken.None, errorCode: code);
@@ -1065,6 +1058,18 @@ public sealed partial class SessionInputQueueService
             gate.Release();
         }
     }
+
+    /// <summary>
+    /// How an exception during delivery is recorded. Once the provider has taken the input only its
+    /// receipt failed: it is never sent again, and the transcript settles it on the next idle pass.
+    /// </summary>
+    private static (string Code, bool Retryable) DeliveryFailure(Exception ex, bool accepted) => ex switch
+    {
+        _ when accepted => ("delivery_outcome_unknown", false),
+        SessionInputQueueStoreException queue => (queue.Code, false),
+        AttachmentStoreException attachment => (attachment.Code, false),
+        _ => ("delivery_failed", true),
+    };
 
     private async Task ApplyInferenceChangeAsync(ISessionProvider provider, UnifiedSessionInfo info,
         SessionInputQueueItem item, QueuedInferenceChange change, CancellationToken ct)

@@ -101,6 +101,75 @@ public sealed class SessionSteeringQueueTests
     }
 
     [Fact]
+    public async Task ARefusedSteerWaitsForTheNextTurnWithoutHoldingTheNotesBehindIt()
+    {
+        using var f = new Fixture();
+        var service = f.Service();
+        f.Runtime.SteerResult = SessionInputDeliveryResult.NotSteerable("turn_not_steerable",
+            "expected active turn id `turn-child` but found `turn-parent`");
+        var refused = await service.AdmitAsync(f.Submission("refused", SessionInputDeliveryPolicy.SteerCurrent));
+        f.Runtime.SteerResult = SessionInputDeliveryResult.Accepted();
+        var next = await service.AdmitAsync(f.Submission("next", SessionInputDeliveryPolicy.SteerCurrent));
+
+        Assert.Equal(SessionInputQueueState.Delivered,
+            (await f.Store.GetAsync("session", next.Item.Id, "owner"))!.State);
+        Assert.Equal(SessionInputQueueState.Pending,
+            (await f.Store.GetAsync("session", refused.Item.Id, "owner"))!.State);
+
+        f.Runtime.Info.Status = SessionStatus.Idle;
+        await service.ProcessSessionAsync("session", default);
+        await service.ProcessSessionAsync("session", default);
+
+        Assert.Equal(SessionInputQueueState.Delivered,
+            (await f.Store.GetAsync("session", refused.Item.Id, "owner"))!.State);
+        Assert.Equal(2, f.Runtime.Steers);
+        Assert.Equal(1, f.Runtime.Sends);
+    }
+
+    [Theory]
+    [InlineData(SessionInputDeliveryPolicy.SteerCurrent)]
+    [InlineData(SessionInputDeliveryPolicy.AfterCurrent)]
+    public async Task AnAcceptedInputWhoseReceiptCannotBeWrittenIsNeverSentAgain(SessionInputDeliveryPolicy policy)
+    {
+        using var f = new Fixture();
+        var steers = policy == SessionInputDeliveryPolicy.SteerCurrent;
+        if (!steers) f.Runtime.Info.Status = SessionStatus.Idle;
+        var service = f.Service();
+        async Task Sql(string sql)
+        {
+            await using var connection = new SqliteConnection($"Data Source={f.Attachments.DatabasePath};Pooling=False");
+            await connection.OpenAsync();
+            var command = connection.CreateCommand();
+            command.CommandText = sql;
+            await command.ExecuteNonQueryAsync();
+        }
+        var note = await f.Store.EnqueueAsync(f.Submission("note", policy));
+        await Sql("CREATE TRIGGER no_receipt BEFORE UPDATE ON SessionQueuedInputs WHEN NEW.State='Delivered' "
+            + "BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+
+        await service.ProcessSessionAsync("session", default);
+
+        var unknown = (await f.Store.GetAsync("session", note.Item.Id, "owner"))!;
+        Assert.Equal(SessionInputQueueState.Failed, unknown.State);
+        Assert.False(unknown.ErrorRetryable);
+
+        // Once the session is idle, the transcript that holds the note settles it as delivered.
+        await Sql("DROP TRIGGER no_receipt");
+        f.Runtime.Messages.Add(new UnifiedMessageRecord
+        {
+            SessionId = "session", Role = "user", EventType = "text", Content = "note",
+            MessageUid = note.Item.MessageUid, Timestamp = DateTimeOffset.UtcNow,
+        });
+        f.Runtime.Info.Status = SessionStatus.Idle;
+        await service.ProcessSessionAsync("session", default);
+
+        Assert.Equal(SessionInputQueueState.Delivered,
+            (await f.Store.GetAsync("session", note.Item.Id, "owner"))!.State);
+        Assert.Equal(steers ? 1 : 0, f.Runtime.Steers);
+        Assert.Equal(steers ? 0 : 1, f.Runtime.Sends);
+    }
+
+    [Fact]
     public async Task UnsupportedCapabilityDemotesWithoutCallingProviderSteering()
     {
         using var f = new Fixture();

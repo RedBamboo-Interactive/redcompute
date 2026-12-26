@@ -137,6 +137,20 @@ public sealed class CodexPendingQuestionTests : IDisposable
     }
 
     [Fact]
+    public void A_sub_agents_resolved_request_clears_the_question_it_parked_here()
+    {
+        var h = new Harness(this);
+        h.Info.ThreadId = "thread-1";
+        h.Park("item-1");
+
+        h.Notify("turn/completed", new { threadId = "thread-child", turn = new { id = "turn-1", status = "completed" } });
+        Assert.Single(h.Service.GetPendingQuestions("session-1"));
+
+        h.Notify("serverRequest/resolved", new { threadId = "thread-child", requestId = 7 });
+        Assert.Empty(h.Service.GetPendingQuestions("session-1"));
+    }
+
+    [Fact]
     public void Ended_turn_clears_the_question_without_a_transcript_record()
     {
         var h = new Harness(this);

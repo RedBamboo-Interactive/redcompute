@@ -194,6 +194,8 @@ public sealed class CodexProviderRetryTests
                 .Invoke(_service, ["session-1", method, json.RootElement]);
         }
 
+        public string? SteeringTurn => _service.GetExactSteeringTurn("session-1");
+
         public void Start(string id) => Notify("turn/started", new { turn = new { id } });
 
         public bool SetInference(string? model, string? effort) => _service.TrySetInferenceSettings("session-1", model, effort);

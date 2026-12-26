@@ -731,6 +731,37 @@ public sealed class CodexCliLaunchGateTests : IDisposable
         Assert.DoesNotContain(fixture.Store.Messages, message => message.MessageUid == "steer-mismatch");
     }
 
+    [WindowsFact("the fake codex app-server is a .cmd shim around a PowerShell script")]
+    public async Task Steer_while_a_sub_agent_turn_runs_reaches_the_sessions_own_turn()
+    {
+        await using var fixture = await CreateSteeringFixtureAsync("sub-agent", startTurn: false);
+        var childRunning = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Service.StreamEvent += (_, evt) => { if (evt.MessageId == "exec-child") childRunning.TrySetResult(); };
+        Assert.True(await fixture.Service.SendInputAsync(fixture.Session.Id,
+            [SessionInputPart.TextPart("initial")], messageUid: "initial-uid"));
+        await childRunning.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var result = await fixture.Service.TrySteerInputAsync(fixture.Session.Id,
+            [SessionInputPart.TextPart("note")], messageUid: "steer-note").WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(SessionInputDeliveryStatus.Accepted, result.Status);
+        await WaitUntilAsync(() => fixture.Store.Messages.Any(message => message.MessageUid == "steer-note"));
+        Assert.Single(fixture.Store.Messages, message => message.MessageUid == "steer-note");
+    }
+
+    [WindowsFact("the fake codex app-server is a .cmd shim around a PowerShell script")]
+    public async Task Steer_refused_because_another_turn_is_active_was_not_delivered_and_may_wait()
+    {
+        await using var fixture = await CreateSteeringFixtureAsync("turn-replaced");
+
+        var result = await fixture.Service.TrySteerInputAsync(fixture.Session.Id,
+            [SessionInputPart.TextPart("note")], messageUid: "steer-note").WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(SessionInputDeliveryStatus.NotSteerable, result.Status);
+        Assert.Contains("expected active turn id `turn-1` but found `turn-2`", result.ErrorMessage);
+        Assert.DoesNotContain(fixture.Store.Messages, message => message.MessageUid == "steer-note");
+    }
+
     [WindowsFact("uses a local stand-in app-server, no inference")]
     public async Task Explicit_turn_start_rejection_settles_the_persisted_input_once()
     {
@@ -869,6 +900,15 @@ public sealed class CodexCliLaunchGateTests : IDisposable
                 $result = @{ turn = @{ id = 'turn-1' } }
               } elseif ($request.method -eq 'turn/steer') {
                 if ($behavior -eq 'timeout') { continue }
+                $actual = if ($behavior -eq 'turn-replaced') { 'turn-2' } else { 'turn-1' }
+                if ($behavior -in 'sub-agent', 'turn-replaced' -and $request.params.expectedTurnId -ne $actual) {
+                  $response = @{ jsonrpc = '2.0'; id = $request.id; error = @{
+                      code = -32600; message = "expected active turn id ``$($request.params.expectedTurnId)`` but found ``$actual``"
+                  } } | ConvertTo-Json -Compress -Depth 8
+                  [Console]::Out.WriteLine($response)
+                  [Console]::Out.Flush()
+                  continue
+                }
                 $result = @{ turnId = $(if ($behavior -eq 'mismatch') { 'turn-2' } else { 'turn-1' }) }
               } else {
                 $result = @{}
@@ -881,6 +921,15 @@ public sealed class CodexCliLaunchGateTests : IDisposable
                 $notification = @{ jsonrpc = '2.0'; method = 'turn/started'; params = @{ threadId = 'thread-1'; turn = @{ id = 'turn-1' } } } |
                   ConvertTo-Json -Compress -Depth 8
                 [Console]::Out.WriteLine($notification)
+                if ($behavior -eq 'sub-agent') {
+                  $notification = @{ jsonrpc = '2.0'; method = 'turn/started'; params = @{ threadId = 'thread-child'; turn = @{ id = 'turn-child' } } } |
+                    ConvertTo-Json -Compress -Depth 8
+                  [Console]::Out.WriteLine($notification)
+                  $notification = @{ jsonrpc = '2.0'; method = 'item/started'; params = @{ threadId = 'thread-child'; turnId = 'turn-child'
+                      item = @{ type = 'commandExecution'; id = 'exec-child'; command = 'git status' } } } |
+                    ConvertTo-Json -Compress -Depth 8
+                  [Console]::Out.WriteLine($notification)
+                }
                 [Console]::Out.Flush()
               } elseif ($request.method -eq 'turn/steer') {
                 if ($behavior -eq 'mismatch') { continue }

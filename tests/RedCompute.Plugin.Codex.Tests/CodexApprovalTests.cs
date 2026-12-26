@@ -155,6 +155,96 @@ public sealed class CodexApprovalTests : IDisposable
         Assert.Contains(h.Events, e => e is { Type: "question_resolved", RequestId: "approval-10", Content: "timeout", Decision: "deny" });
     }
 
+    private static readonly object ChildCommand = new
+    {
+        threadId = "thread-child", turnId = "turn-child", itemId = "item-child", command = "npm test", cwd = "C:\\repo",
+    };
+
+    private static object Ended(string threadId, string turnId) => new
+    {
+        threadId, turn = new
+        {
+            id = turnId, status = "completed",
+            items = new[] { new { type = "agentMessage", text = "Done.", phase = "final_answer" } },
+        },
+    };
+
+    [Fact]
+    public async Task A_sub_agents_approval_outlives_the_sessions_turn_and_can_still_be_answered()
+    {
+        var h = new Harness(this, SessionAccessLevels.Ask);
+        await h.RequestAsync(20, "item/commandExecution/requestApproval", ChildCommand);
+        await h.RequestAsync(21, "item/commandExecution/requestApproval", Command);
+
+        h.Notify("turn/completed", Ended("thread-1", "turn-1"));
+
+        Assert.Equal("Idle", h.Info.Status);
+        Assert.Equal("approval-20", Assert.Single(h.Service.GetPendingQuestions("session-1")).RequestId);
+        Assert.Equal(QuestionAnswerResult.Allowed,
+            h.Service.SubmitApprovalDecision("session-1", "approval-20", SessionPermissionDecisions.AllowOnce));
+        Assert.Equal(20, Assert.Single(await h.ResponsesAsync())["id"]!.GetValue<int>());
+        Assert.Equal("Idle", h.Info.Status);
+    }
+
+    [Fact]
+    public async Task A_sub_agents_approval_after_the_sessions_turn_ended_never_reopens_it()
+    {
+        var h = new Harness(this, SessionAccessLevels.Ask);
+        h.Notify("turn/completed", Ended("thread-1", "turn-1"));
+
+        await h.RequestAsync(22, "item/commandExecution/requestApproval", ChildCommand);
+        Assert.Single(h.Service.GetPendingQuestions("session-1"));
+        Assert.Equal("Idle", h.Info.Status);
+
+        h.Service.SubmitApprovalDecision("session-1", "approval-22", SessionPermissionDecisions.Deny);
+        Assert.Equal("Idle", h.Info.Status);
+    }
+
+    [Fact]
+    public async Task Only_the_sessions_own_approval_makes_it_wait()
+    {
+        var h = new Harness(this, SessionAccessLevels.Ask);
+        await h.RequestAsync(24, "item/commandExecution/requestApproval", ChildCommand);
+        Assert.Equal("Active", h.Info.Status);
+
+        await h.RequestAsync(25, "item/commandExecution/requestApproval", Command);
+        Assert.Equal("Waiting", h.Info.Status);
+
+        h.Service.SubmitApprovalDecision("session-1", "approval-25", SessionPermissionDecisions.AllowOnce);
+        Assert.Equal("Active", h.Info.Status);
+        Assert.Equal("approval-24", Assert.Single(h.Service.GetPendingQuestions("session-1")).RequestId);
+    }
+
+    [Fact]
+    public async Task A_sub_agents_ended_turn_closes_only_its_own_approval()
+    {
+        var h = new Harness(this, SessionAccessLevels.Ask);
+        await h.RequestAsync(26, "item/commandExecution/requestApproval", ChildCommand);
+        await h.RequestAsync(27, "item/commandExecution/requestApproval", Command);
+
+        h.Notify("turn/completed", Ended("thread-child", "turn-child"));
+
+        Assert.Equal("approval-27", Assert.Single(h.Service.GetPendingQuestions("session-1")).RequestId);
+        Assert.Equal("Waiting", h.Info.Status);
+    }
+
+    [Theory]
+    [InlineData("thread-1")]
+    [InlineData("thread-child")]
+    public async Task An_approval_codex_withdraws_leaves_no_card_and_the_turn_goes_on(string threadId)
+    {
+        var h = new Harness(this, SessionAccessLevels.Ask);
+        await h.RequestAsync(23, "item/commandExecution/requestApproval", threadId == "thread-1" ? Command : ChildCommand);
+
+        h.Notify("serverRequest/resolved", new { threadId, requestId = 99 });
+        Assert.Single(h.Service.GetPendingQuestions("session-1"));
+
+        h.Notify("serverRequest/resolved", new { threadId, requestId = 23 });
+        Assert.Empty(h.Service.GetPendingQuestions("session-1"));
+        Assert.Contains(h.Events, e => e is { Type: "question_resolved", RequestId: "approval-23", Content: "cancelled" });
+        Assert.Equal("Active", h.Info.Status);
+    }
+
     [Fact]
     public async Task Approval_answers_are_routed_only_to_approvals()
     {
@@ -250,6 +340,10 @@ public sealed class CodexApprovalTests : IDisposable
             var sessions = typeof(CodexInteractiveService).GetField("_sessions", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(Service)!;
             sessions.GetType().GetMethod("TryAdd")!.Invoke(sessions, ["session-1", session]);
         }
+
+        public void Notify(string method, object @params)
+            => typeof(CodexInteractiveService).GetMethod("OnNotification", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .Invoke(Service, ["session-1", method, JsonSerializer.SerializeToElement(@params)]);
 
         public Task RequestAsync(int id, string method, object @params)
         {
