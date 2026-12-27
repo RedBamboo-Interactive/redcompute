@@ -8,6 +8,10 @@ public interface ICodexSessionStore
     List<CodexSessionRecord> GetSessionsWithStopReason(string status, string stopReason);
     List<CodexSessionRecord> GetSessionsWithoutJobs();
     List<CodexSessionRecord> GetRecentSessions(HashSet<string> excludeIds, int limit = 20, bool includeDismissed = false);
+    /// <summary>Sessions not dismissed whose last activity is not older than <paramref name="since"/>.</summary>
+    List<CodexSessionRecord> GetSessionsActiveSince(DateTimeOffset since) => [];
+    /// <summary>Turns a person or an app gave the session: its user messages, a steer into a running turn not counted.</summary>
+    int CountUserTurns(string sessionId) => 0;
     void SaveSession(CodexSessionRecord record);
     void DismissSession(string sessionId);
     void AddMessage(CodexMessageRecord message);

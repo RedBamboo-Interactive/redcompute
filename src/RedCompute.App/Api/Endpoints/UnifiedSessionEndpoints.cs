@@ -11,6 +11,7 @@ using RedCompute.App.Services;
 using RedCompute.App.Services.Nodes;
 using RedCompute.App.Services.Placement;
 using RedCompute.App.Services.SessionArtifacts;
+using RedCompute.App.Services.CacheKeepWarm;
 using RedCompute.App.Services.SessionTitles;
 using RedCompute.Core.Configuration;
 using RedCompute.Core.Discovery;
@@ -91,6 +92,7 @@ public static partial class UnifiedSessionEndpoints
     private static MaintenanceDeploymentCoordinator? _maintenance;
     private static SessionAccessService? _access;
     private static SessionTitleStore? _titles;
+    private static CacheKeepWarmCoordinator? _cacheKeepWarm;
     private static Action<UnifiedSessionInfo>? _titleChanged;
     private static INodeRegistry? _nodes;
     private static PlacementShadow? _shadow;
@@ -118,7 +120,8 @@ public static partial class UnifiedSessionEndpoints
         SessionTitleStore? titles = null, Action<UnifiedSessionInfo>? titleChanged = null,
         INodeRegistry? nodes = null, PlacementShadow? placementShadow = null,
         PlacementAuthority? placementAuthority = null, RemoteSessions? remote = null,
-        Func<UnifiedSessionInfo, CancellationToken, Task>? settleMirror = null, VoiceAnswerDrafts? voiceDrafts = null)
+        Func<UnifiedSessionInfo, CancellationToken, Task>? settleMirror = null, VoiceAnswerDrafts? voiceDrafts = null,
+        CacheKeepWarmCoordinator? cacheKeepWarm = null)
     {
         // Without a policy source (tests, hosts with no RedLeaf) the contract's no-record defaults
         // apply: auto (ask where the provider has no auto), Full disabled.
@@ -135,6 +138,7 @@ public static partial class UnifiedSessionEndpoints
         _inputQueue = inputQueue ?? throw new ArgumentNullException(nameof(inputQueue));
         _maintenance = maintenance;
         _titles = titles;
+        _cacheKeepWarm = cacheKeepWarm;
         _titleChanged = titleChanged;
         _nodes = nodes;
         _host = nodes?.HostFor(null) ?? LocalExecutionHost.Shared;
@@ -235,6 +239,7 @@ public static partial class UnifiedSessionEndpoints
             SessionAccessService.Overlay(session, provider);
             // A Claude session never reads below its token estimate (read-time only, never stored).
             ClaudeCostFloor.Apply(session, _quality);
+            _cacheKeepWarm?.Apply(session);
             return WithNode(session, _nodes);
         }
 
@@ -416,7 +421,7 @@ public static partial class UnifiedSessionEndpoints
         }
 
         endpoints.MapGet("/ai-session/providers/{provider}/usage",
-            "Read subscription windows and resetCreditsAvailable. Optional resetCreditExpirations are earliest first (null means no expiry, details may be partial). An interactive admin may receive resetOffer for the first credit.",
+            "Read subscription windows and resetCreditsAvailable. Optional resetCreditExpirations are earliest first (null means no expiry, details may be partial). An interactive admin may receive resetOffer for the first credit. keepWarm: what RedCompute's prompt cache refreshes cost and saved over its last days (USD at list prices, null when unknown), null for a provider without them.",
             async (HttpContext ctx, string provider) =>
         {
             if (ResolveUserId(ctx) is null)
@@ -430,10 +435,11 @@ public static partial class UnifiedSessionEndpoints
             try
             {
                 var snapshot = await source.GetProviderUsageAsync(forceRefresh, ctx.RequestAborted);
-                return snapshot is null
-                    ? Error(503, "usage_unavailable", $"Provider '{provider}' did not return account usage")
-                    : Results.Json(source is IProviderUsageReset && CanResetUsage(ctx)
-                        ? snapshot : snapshot with { ResetOffer = null });
+                if (snapshot is null)
+                    return Error(503, "usage_unavailable", $"Provider '{provider}' did not return account usage");
+                snapshot = snapshot with { KeepWarm = _cacheKeepWarm?.Usage(source.ProviderId) };
+                return Results.Json(source is IProviderUsageReset && CanResetUsage(ctx)
+                    ? snapshot : snapshot with { ResetOffer = null });
             }
             catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
             {
@@ -2570,6 +2576,7 @@ public static partial class UnifiedSessionEndpoints
             // answer cannot still say Stopped.
             if (settleMirror is not null)
                 await settleMirror(session, ctx.RequestAborted);
+            _cacheKeepWarm?.Apply(session);
 
             return Results.Json(WithNode(ClaudeCostFloor.Apply(SessionAccessService.Overlay(session, provider), _quality), _nodes));
         });
@@ -4645,7 +4652,10 @@ public static partial class UnifiedSessionEndpoints
                     promptCache = new
                     {
                         type = new[] { "object", "null" },
-                        description = "Measured provider input and cached-read counts. Partial indicates incomplete session coverage. LatestRequest is one provider call, which can be part of a user turn.",
+                        description = "Measured provider input and cached-read counts. Partial indicates incomplete session coverage. LatestRequest is one provider call, which can be part of a user turn. "
+                            + "lastRequestAt is the last real request; its cache lives ttlSeconds (reported) or at least guaranteedSeconds (documented minimum, when no lifetime is reported). "
+                            + "keepWarm (null when nothing was recorded or planned) is what RedCompute's own cache refreshes did: { lastRefreshedAt, warmUntil, nextRefreshAt, refreshes, refreshCostUsd, rewritesAvoided, tokensSaved, grossSavedUsd, netSavedUsd }; "
+                            + "nextRefreshAt is null when none is planned, money is USD at list prices and null when unknown. The cache is warm until the later of lastRequestAt + lifetime and keepWarm.warmUntil.",
                     },
                     nodeId = new { type = "string", description = "The node (computer) the session runs on; see GET /nodes. Sessions older than node ids report the local node." },
                     accessLevel = new { type = new[] { "string", "null" }, @enum = SessionAccessLevels.All.Cast<object?>().Append(null).ToArray(),

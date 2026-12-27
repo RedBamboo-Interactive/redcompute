@@ -4,6 +4,7 @@ using Microsoft.Data.Sqlite;
 using RedBamboo.AppHost.Auth;
 using RedBamboo.AppHost.WebSockets;
 using RedCompute.App.Services;
+using RedCompute.App.Services.CacheKeepWarm;
 using RedCompute.App.Services.Jobs;
 using RedCompute.App.Data;
 using Microsoft.EntityFrameworkCore;
@@ -69,6 +70,38 @@ public sealed class SessionRecoveryTests
         Assert.Equal(error, (await service.GetSummaryAsync("session", "owner")).ErrorCode);
         Assert.True(pending.NextAttemptAt > DateTimeOffset.UtcNow);
         Assert.Equal(0, f.Runtime.Resumes); Assert.Equal(0, f.Runtime.Deliveries);
+    }
+
+    [Fact]
+    public async Task A_cache_refresh_runs_with_the_authority_of_the_input_the_session_last_ran_for()
+    {
+        using var f = new Fixture("idle_timeout");
+        var service = f.Service();
+        ICacheKeepWarmSessions sessions = service;
+        Assert.Null(await sessions.ReadAuthorityAsync("session", default)); // It never ran for anybody.
+
+        var item = (await f.Store.EnqueueAsync(f.Submission())).Item;
+        Assert.True(await sessions.IsClaimedAsync("session", default));
+        Assert.Null(await sessions.ReadAuthorityAsync("session", default));
+        await service.ProcessSessionAsync("session", default);
+        Assert.False(await sessions.IsClaimedAsync("session", default));
+
+        var asked = new List<string>();
+        var fresh = f.Fresh(); // Every call mints another token.
+        f.Authority = (_, queued, _) => { asked.Add(queued.Id); return Task.FromResult(fresh); };
+        var authority = await sessions.ReadAuthorityAsync("session", default);
+        Assert.Equal([item.Id], asked);
+        Assert.Equal(fresh.AccessToken, authority!.Token);
+        Assert.Contains(authority.Provenance.Context, reference => reference.Kind == "accepted-input" && reference.Id == item.Id);
+
+        // Refused today, whatever it was then: no refresh.
+        f.Authority = (_, _, _) => Task.FromResult(new SessionRecoveryAuthority(null, "recovery_permission_revoked", false));
+        Assert.Null(await sessions.ReadAuthorityAsync("session", default));
+
+        f.Paused = true;
+        Assert.True(sessions.IsDeliveryPaused);
+        await service.StopSessionAsync("session", () => Task.CompletedTask, default);
+        Assert.True(await sessions.IsClaimedAsync("session", default));
     }
 
     [Fact]

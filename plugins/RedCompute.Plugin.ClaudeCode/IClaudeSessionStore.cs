@@ -28,6 +28,10 @@ public interface IClaudeSessionStore
     /// <summary>Marks this user message and everything after it. They leave every read and stay on disk.</summary>
     void MarkMessagesRolledBack(string sessionId, string messageUid) { }
     List<ClaudeSessionRecord> GetRecentSessions(HashSet<string> excludeIds, int limit = 20, bool includeDismissed = false);
+    /// <summary>Sessions not dismissed whose last activity is not older than <paramref name="since"/>.</summary>
+    List<ClaudeSessionRecord> GetSessionsActiveSince(DateTimeOffset since) => [];
+    /// <summary>Turns a person or an app gave the session: its user messages, a steer into a running turn not counted.</summary>
+    int CountUserTurns(string sessionId) => 0;
     void SaveSession(ClaudeSessionRecord record);
     void DismissSession(string sessionId);
     void AddMessage(ClaudeMessageRecord message);

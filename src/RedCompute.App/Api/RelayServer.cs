@@ -28,6 +28,7 @@ using RedCompute.App.Services.Hardware;
 using RedCompute.App.Services.Jobs;
 using RedCompute.App.Services.Nodes;
 using RedCompute.App.Services.Placement;
+using RedCompute.App.Services.CacheKeepWarm;
 using RedCompute.App.Services.SessionTitles;
 using RedCompute.App.Services.SessionBindings;
 using RedCompute.Core.Configuration;
@@ -80,6 +81,7 @@ public class RelayServer
     private Task? _jobAuditTask;
     private readonly ConcurrentDictionary<string, bool> _confidentialSessions = new(StringComparer.OrdinalIgnoreCase);
     private SessionTitleStore? _titles;
+    private CacheKeepWarmCoordinator? _cacheKeepWarm;
     private NodeHub? _nodeHub;
     private KernelWorkspaceProjectionClient? _workspaceProjection;
     private NodeHistoryRecorder? _nodeHistory;
@@ -513,6 +515,16 @@ public class RelayServer
             remoteSessions = new(controller, redLeafReader, _streamClient, _jobTracker, inputQueue);
         }
         maintenance.AttachInputQueue(inputQueue);
+        // Node zero's sessions only: a paired node's session worker has neither the switch nor these records.
+        if (_config.RemoteSessionRuntime is null)
+            _cacheKeepWarm = new CacheKeepWarmCoordinator(_registry.FindProviders<IPromptCacheKeepWarmProvider>(), inputQueue,
+                new CacheKeepWarmStore(), _jobTracker, ((IProviderQualityModeResolver)_qualityModes).GetModelPricing,
+                (providerId, sessionId) =>
+                {
+                    var provider = _registry.FindProviders<ISessionProvider>().FirstOrDefault(p => p.ProviderId == providerId);
+                    if (provider?.GetSessionInfo(sessionId) is { } session)
+                        BroadcastProviderEvent(broadcaster, inputQueue, provider, "session.updated", session);
+                }, _log);
         var access = new SessionAccessService(
             new RedLeafSessionAccessPolicyClient(_config.RedLeafUrl, redLeafJwt, _log),
             () => _registry.FindProviders<ISessionProvider>(), id => _jobTracker.GetJob(id), _log);
@@ -559,7 +571,7 @@ public class RelayServer
                     broadcaster.Broadcast("session.updated", session);
             },
             _nodes, placementShadow, placementAuthority, remoteSessions, SettleSessionMirrorAsync,
-            transcriptPipeline.VoiceDrafts);
+            transcriptPipeline.VoiceDrafts, _cacheKeepWarm);
         SessionAccessEndpoints.Map(registry, _registry, _jobTracker, access, bindingCommands.Find);
         SessionRollbackEndpoints.Map(registry, _registry, _jobTracker, rollbacks, bindingCommands.Find);
         CliVersionEndpoints.Map(registry, _registry);
@@ -625,6 +637,7 @@ public class RelayServer
         // Background work silent for the stall window: armed delegations hear it once per stretch.
         idleParking.BackgroundStalled += (_, sessionId, quietSince) => _callbacks.OnBackgroundStalled(sessionId, quietSince);
         _ = idleParking.RunAsync(ct);
+        _ = _cacheKeepWarm?.RunAsync(ct);
 
         // Tunnel and autostart endpoints are skipped: the Leaf kernel owns the one tunnel
         // and the one autostart entry. The dormant tunnel service only satisfies the
@@ -800,62 +813,7 @@ public class RelayServer
         foreach (var source in _registry.FindProviders<IPluginEventSource>())
         {
             var sessionProvider = source as ISessionProvider;
-            source.PluginEvent += (type, data) =>
-            {
-                // Session stream payloads are persisted and broadcast exactly once by
-                // SessionTranscriptPipeline, which can suppress confidential content.
-                if (type == SessionTranscriptPipeline.StreamEventType) return;
-
-                var rawEndedId = type == "session.ended" ? TryReadEventId(data) : null;
-                var projected = bindingCommands.ProjectEvent(sessionProvider, type, data);
-                if (projected is null) return;
-                data = projected;
-
-                if (data is UnifiedSessionInfo session)
-                {
-                    _titles?.Apply(session);
-                    SessionEventProjection.ApplyNode(session, _nodes);
-                    SessionEventProjection.ApplyWorkState(session, bindingCommands.Find(session.Id).Provider ?? sessionProvider, _log);
-                    // As every session read reports it: a Claude session never below its token estimate.
-                    ClaudeCostFloor.Apply(session, _qualityModes);
-                    // How the last turn ended, interrupt included, so clients stop calling an
-                    // interrupted turn completed. The queue's own handler has already closed it.
-                    session.LastTurn = inputQueue.LastTurn(session.Id);
-                    var confidential = session.JobId is { } jobId
-                        && _jobTracker.GetJob(jobId)?.Confidential == true;
-                    session.Confidential = confidential;
-                    _confidentialSessions[SessionConfidentialityKey(session.TranscriptProvider ?? session.Provider, session.Id)] = confidential;
-                    if (confidential)
-                    {
-                        broadcaster.Broadcast("ai-session.changed", new
-                        {
-                            provider = session.Provider,
-                            sessionId = session.Id,
-                            confidential = true,
-                            timestamp = DateTimeOffset.UtcNow.ToString("O"),
-                        });
-                        return;
-                    }
-                }
-
-                if (rawEndedId is not null && sessionProvider is not null
-                    && bindingCommands.RouteEvent(sessionProvider.ProviderId, rawEndedId) is { } ended
-                    && _confidentialSessions.TryGetValue(
-                        SessionConfidentialityKey(ended.StorageProvider, ended.SessionId), out var endedConfidential)
-                    && endedConfidential)
-                {
-                    broadcaster.Broadcast("ai-session.changed", new
-                    {
-                        provider = sessionProvider.ProviderId,
-                        sessionId = ended.SessionId,
-                        confidential = true,
-                        timestamp = DateTimeOffset.UtcNow.ToString("O"),
-                    });
-                    return;
-                }
-
-                broadcaster.Broadcast(type, data);
-            };
+            source.PluginEvent += (type, data) => BroadcastProviderEvent(broadcaster, inputQueue, sessionProvider, type, data);
             source.PluginEvent += (type, data) =>
             {
                 if (bindingCommands.ProjectEvent(sessionProvider, type, data) is { } projected)
@@ -879,6 +837,67 @@ public class RelayServer
         _hardwareMonitor.SnapshotUpdated += snapshot => broadcaster.Broadcast("hardware.snapshot", snapshot);
 
         _ = DetachedWork.Start(() => PollCapabilityStatus(broadcaster));
+    }
+
+    /// <summary>Broadcasts a provider's event as clients know the session, with everything a session read lays over it.</summary>
+    private void BroadcastProviderEvent(WebSocketBroadcaster broadcaster, SessionInputQueueService inputQueue,
+        ISessionProvider? sessionProvider, string type, object data)
+    {
+        var bindingCommands = inputQueue.BindingCommands!;
+        // Session stream payloads are persisted and broadcast exactly once by
+        // SessionTranscriptPipeline, which can suppress confidential content.
+        if (type == SessionTranscriptPipeline.StreamEventType) return;
+
+        var rawEndedId = type == "session.ended" ? TryReadEventId(data) : null;
+        var projected = bindingCommands.ProjectEvent(sessionProvider, type, data);
+        if (projected is null) return;
+        data = projected;
+
+        if (data is UnifiedSessionInfo session)
+        {
+            _titles?.Apply(session);
+            SessionEventProjection.ApplyNode(session, _nodes);
+            SessionEventProjection.ApplyWorkState(session, bindingCommands.Find(session.Id).Provider ?? sessionProvider, _log);
+            // As every session read reports it: a Claude session never below its token estimate.
+            ClaudeCostFloor.Apply(session, _qualityModes);
+            _cacheKeepWarm?.Apply(session, announced: true);
+            // How the last turn ended, interrupt included, so clients stop calling an
+            // interrupted turn completed. The queue's own handler has already closed it.
+            session.LastTurn = inputQueue.LastTurn(session.Id);
+            var confidential = session.JobId is { } jobId
+                && _jobTracker.GetJob(jobId)?.Confidential == true;
+            session.Confidential = confidential;
+            _confidentialSessions[SessionConfidentialityKey(session.TranscriptProvider ?? session.Provider, session.Id)] = confidential;
+            if (confidential)
+            {
+                broadcaster.Broadcast("ai-session.changed", new
+                {
+                    provider = session.Provider,
+                    sessionId = session.Id,
+                    confidential = true,
+                    timestamp = DateTimeOffset.UtcNow.ToString("O"),
+                });
+                return;
+            }
+        }
+
+        if (rawEndedId is not null && sessionProvider is not null
+            && bindingCommands.RouteEvent(sessionProvider.ProviderId, rawEndedId) is { } ended
+            && _confidentialSessions.TryGetValue(
+                SessionConfidentialityKey(ended.StorageProvider, ended.SessionId), out var endedConfidential)
+            && endedConfidential)
+        {
+            broadcaster.Broadcast("ai-session.changed", new
+            {
+                provider = sessionProvider.ProviderId,
+                sessionId = ended.SessionId,
+                confidential = true,
+                timestamp = DateTimeOffset.UtcNow.ToString("O"),
+            });
+            return;
+        }
+
+        broadcaster.Broadcast(type, data);
     }
 
     /// <summary>

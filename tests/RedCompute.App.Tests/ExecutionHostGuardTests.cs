@@ -128,6 +128,7 @@ public sealed class ExecutionHostGuardTests
             "RedCompute.App.Api.Endpoints.GenericCapabilityEndpoints",
             "RedCompute.App.Api.Endpoints.JobApiResponse",
             "RedCompute.App.Data.RedComputeDbContext",
+            "RedCompute.App.Services.CacheKeepWarm.CacheKeepWarmStore",
             "RedCompute.App.Services.CapabilityManifestLoader",
             "RedCompute.App.Services.ConfigManager",
             "RedCompute.App.Services.DeploymentVerification",

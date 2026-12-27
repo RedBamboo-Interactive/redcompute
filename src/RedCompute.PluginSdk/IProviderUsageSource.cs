@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace RedCompute.PluginSdk;
 
 /// <summary>
@@ -23,6 +25,9 @@ public sealed record ProviderUsageSnapshot(
     // Details can be capped. The count is authoritative. Null in a supplied list means no expiry.
     public IReadOnlyList<DateTimeOffset?>? ResetCreditExpirations { get; init; }
     public Guid? ResetOffer { get; init; }
+    /// <summary>What keeping conversations warm did lately, filled in by RedCompute; null when the provider has no keep-warm.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public ProviderKeepWarmUsage? KeepWarm { get; init; }
 }
 
 /// <summary>Optional account action. The offer binds confirmation to the first displayed credit.</summary>

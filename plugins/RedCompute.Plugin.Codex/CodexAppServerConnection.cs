@@ -79,7 +79,7 @@ public sealed class CodexAppServerConnection : IAsyncDisposable
         CancellationToken ct = default,
         Func<HostSpawnSpec, IHostProcess?>? launchProcess = null,
         Action? spawned = null,
-        IExecutionHost? host = null, bool enableOwnerDraftTool = false)
+        IExecutionHost? host = null, bool experimentalApi = false)
     {
         host ??= LocalExecutionHost.Shared;
         var exe = CliLocators.Codex(host, configuredCliPath)
@@ -128,7 +128,7 @@ public sealed class CodexAppServerConnection : IAsyncDisposable
         try
         {
             var clientInfo = new { name = "redcompute", title = "RedCompute", version = "0.2.0" };
-            object initialize = enableOwnerDraftTool
+            object initialize = experimentalApi
                 ? new { clientInfo, capabilities = new { experimentalApi = true } }
                 : new { clientInfo };
             conn.InitializeResult = await conn.SendRequestAsync("initialize", initialize, timeoutSeconds: 30, ct);
@@ -282,6 +282,12 @@ public sealed class CodexAppServerConnection : IAsyncDisposable
     }
 
     private static string Truncate(string s, int max) => s.Length > max ? s[..max] + "..." : s;
+
+    /// <summary>Ends the process and everything it started now, without the clean shutdown of <see cref="DisposeAsync"/>.</summary>
+    internal void Kill()
+    {
+        try { _process.Kill(entireProcessTree: true); } catch { }
+    }
 
     public async ValueTask DisposeAsync()
     {

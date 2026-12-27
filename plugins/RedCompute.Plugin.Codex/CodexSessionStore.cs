@@ -120,6 +120,23 @@ public class CodexSessionStore : ICodexSessionStore
             .ToList();
     }
 
+    public List<CodexSessionRecord> GetSessionsActiveSince(DateTimeOffset since)
+    {
+        using var db = new CodexDbContext();
+        return db.Sessions.AsNoTracking().Where(s => !s.Dismissed && s.LastActivity >= since).ToList();
+    }
+
+    public int CountUserTurns(string sessionId)
+    {
+        using var db = new CodexDbContext();
+        var messages = db.Messages.Where(m => m.SessionId == sessionId && !m.RolledBack);
+        var given = messages.Count(m => m.Role == "user" && m.EventType == "text");
+        // Everything one turn says shares a uid, so a message steered into it does not make a second turn.
+        return given < 2 ? given : Math.Min(given, messages
+            .Where(m => m.Role == "assistant" && m.ParentToolUseId == null && m.MessageUid != null)
+            .Select(m => m.MessageUid).Distinct().Count());
+    }
+
     public void SaveSession(CodexSessionRecord record)
     {
         using var db = new CodexDbContext();

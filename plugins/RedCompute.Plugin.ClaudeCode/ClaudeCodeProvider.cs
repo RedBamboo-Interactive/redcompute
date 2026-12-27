@@ -13,7 +13,8 @@ namespace RedCompute.Plugin.ClaudeCode;
 
 public class ClaudeCodeProvider : IPluginProvider, IPluginEventSource, IJobExtendedProvider, ISessionProvider,
     IIdleSessionParkingProvider, IIdleNativeMcpProvider,
-    IProviderUsageSource, ICliVersionManagedProvider, ISessionInferenceSettings, ICarriedSessionProvider
+    IProviderUsageSource, ICliVersionManagedProvider, ISessionInferenceSettings, ICarriedSessionProvider,
+    IPromptCacheKeepWarmProvider
 {
     private readonly string _capabilitySlug;
     private readonly IExecutionHost _host = LocalExecutionHost.Shared;
@@ -23,6 +24,7 @@ public class ClaudeCodeProvider : IPluginProvider, IPluginEventSource, IJobExten
     private readonly IJobTracker _jobTracker;
     private readonly NpmCliVersionManager _cliVersionManager;
     private readonly Action<string, Guid?> _log;
+    private readonly ProviderConfig? _config;
 
     public event Action<string, object>? PluginEvent;
     public event Action<string, UnifiedStreamEvent>? SessionStreamEvent;
@@ -51,6 +53,20 @@ public class ClaudeCodeProvider : IPluginProvider, IPluginEventSource, IJobExten
         SessionCapabilities.SupportsRollback | SessionCapabilities.StructuredQuestions;
     public SessionCapabilities Capabilities => DeclaredCapabilities;
 
+    // IPromptCacheKeepWarmProvider
+    public bool KeepConversationsWarm => _config is null || PromptCacheKeepWarmSettings.IsEnabled(_config);
+    public PromptCacheKeepWarmPolicy KeepWarmPolicy => ClaudeSessionService.KeepWarmPolicy;
+    public IReadOnlyList<PromptCacheKeepWarmCandidate> GetKeepWarmCandidates(DateTimeOffset since)
+        => _claude.GetKeepWarmCandidates(since);
+    public PromptCacheKeepWarmCandidate? GetKeepWarmCandidate(string sessionId) => _claude.GetKeepWarmCandidate(sessionId);
+    public Task<PromptCacheRefresh> RefreshPromptCacheAsync(PromptCacheRefreshRequest request, CancellationToken ct)
+        => _claude.RefreshPromptCacheAsync(request, ct);
+    public event Action<PromptCacheRequestObservation>? PromptCacheRequestObserved
+    {
+        add => _claude.PromptCacheRequestObserved += value;
+        remove => _claude.PromptCacheRequestObserved -= value;
+    }
+
     public string? LastStartError => _claude.LastStartError;
     public string? LastStartErrorCode => _claude.LastStartErrorCode;
 
@@ -60,6 +76,7 @@ public class ClaudeCodeProvider : IPluginProvider, IPluginEventSource, IJobExten
         ISessionScratchAllocator? scratchAllocator = null)
     {
         _capabilitySlug = capabilitySlug;
+        _config = config;
         _log = log;
         _jobTracker = jobTracker;
         _host = host ?? LocalExecutionHost.Shared;

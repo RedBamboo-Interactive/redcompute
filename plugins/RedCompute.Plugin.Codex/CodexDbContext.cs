@@ -72,6 +72,10 @@ public class CodexDbContext : DbContext
                 catch { }
             }
 
+            // The cache keep-warm sweep reads the sessions used in the last hour.
+            cmd.CommandText = "CREATE INDEX IF NOT EXISTS IX_Sessions_LastActivity ON Sessions(LastActivity)";
+            cmd.ExecuteNonQuery();
+
             // Nullable, no default, CHECK or index: SQLite rewrites only the schema text, never a row,
             // whatever the table holds. Existing rows read NULL, which is the legacy node.
             cmd.CommandText = "ALTER TABLE Sessions ADD COLUMN NodeId TEXT";

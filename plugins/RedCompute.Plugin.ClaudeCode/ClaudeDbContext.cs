@@ -182,6 +182,11 @@ public class ClaudeDbContext : DbContext
             alter.ExecuteNonQuery();
         }
 
+        // The cache keep-warm sweep reads the sessions used in the last hours.
+        using var recentIndex = conn.CreateCommand();
+        recentIndex.CommandText = "CREATE INDEX IF NOT EXISTS IX_Sessions_LastActivity ON Sessions(LastActivity)";
+        recentIndex.ExecuteNonQuery();
+
         using var backfill = conn.CreateCommand();
         backfill.CommandText = "UPDATE Sessions SET Source = 'Nova' WHERE ProjectName = 'nova-workspace' AND Source IS NULL";
         backfill.ExecuteNonQuery();

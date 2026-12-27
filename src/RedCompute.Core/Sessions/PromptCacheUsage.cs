@@ -27,7 +27,17 @@ public sealed record PromptCacheCounts(long InputTokens, long CachedInputTokens)
 /// An observed event since <paramref name="LastRequestAt"/> that guarantees the next request misses the
 /// cache (<see cref="PromptCacheInvalidations"/>); cleared when the next request is observed.
 /// </param>
-// The three later members are written even when null: the session contract is `value | null`,
+/// <param name="GuaranteedSeconds">
+/// The shortest time the provider documents the cache to survive its last use, when it reports no exact
+/// lifetime; null otherwise. After it the cache may still be warm: it is a minimum, never an expiry.
+/// </param>
+/// <param name="KeepWarm">
+/// What RedCompute's own cache refreshes did for this session, laid over on reads and events and never
+/// stored by a provider; null when nothing was ever recorded and no refresh is planned. A refresh is not a request of the
+/// conversation, so <paramref name="LastRequestAt"/> never moves with it: a cache is warm until the later
+/// of LastRequestAt + TtlSeconds (or GuaranteedSeconds) and <see cref="PromptCacheKeepWarm.WarmUntil"/>.
+/// </param>
+// The later members are written even when null: the session contract is `value | null`,
 // and the HTTP API otherwise omits nulls.
 public sealed record PromptCacheUsage(
     PromptCacheCounts? Session,
@@ -35,7 +45,9 @@ public sealed record PromptCacheUsage(
     PromptCacheCounts? LatestRequest = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] DateTimeOffset? LastRequestAt = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] int? TtlSeconds = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? InvalidatedBy = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? InvalidatedBy = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] int? GuaranteedSeconds = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] PromptCacheKeepWarm? KeepWarm = null)
 {
     /// <summary>
     /// This usage after an observed main-loop request: the time it started when it read or wrote the

@@ -265,6 +265,16 @@ public sealed partial class SessionInputQueueStore
         return (await ReadItemsAsync(command, ct)).FirstOrDefault();
     }
 
+    /// <summary>The input the session last ran for.</summary>
+    internal async Task<SessionInputQueueItem?> FindLastDeliveredAsync(string sessionId, CancellationToken ct = default)
+    {
+        await using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT * FROM SessionQueuedInputs WHERE SessionId=$session AND State='Delivered' AND InferenceChangeJson IS NULL AND BindingChangeJson IS NULL ORDER BY COALESCE(DeliveryOrdinal,Sequence) DESC LIMIT 1";
+        Add(command, "$session", sessionId);
+        return (await ReadItemsAsync(command, ct)).FirstOrDefault();
+    }
+
     /// <summary>The input delivered next (see <see cref="SelectDeliveryHead"/>).</summary>
     internal async Task<SessionInputQueueItem?> GetHeadAsync(string sessionId, CancellationToken ct = default)
     {

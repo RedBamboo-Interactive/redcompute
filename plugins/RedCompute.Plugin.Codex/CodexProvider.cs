@@ -13,7 +13,8 @@ namespace RedCompute.Plugin.Codex;
 
 public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEventSource, IJobExtendedProvider,
     ISessionProvider, IIdleSessionParkingProvider, IImageAttachmentSupportProvider, IProviderUsageReset,
-    ICliVersionManagedProvider, ISessionInferenceSettings, IReusableToolFreeCompletionProvider, ICarriedSessionProvider
+    ICliVersionManagedProvider, ISessionInferenceSettings, IReusableToolFreeCompletionProvider, ICarriedSessionProvider,
+    IPromptCacheKeepWarmProvider
 {
     private readonly string _capabilitySlug;
     private readonly IExecutionHost _host = LocalExecutionHost.Shared;
@@ -27,6 +28,7 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
     private readonly NpmCliVersionManager _cliVersionManager;
     private readonly IJobTracker _jobTracker;
     private readonly Action<string, Guid?> _log;
+    private readonly ProviderConfig? _config;
     private string? _lastStartError;
 
     public event Action<string, object>? PluginEvent;
@@ -94,6 +96,20 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
     public Task<bool> TrySetInferenceSettingsAsync(string sessionId, string? model, string? effort, CancellationToken ct)
         => Task.FromResult(_interactive.TrySetInferenceSettings(sessionId, model, effort));
 
+    // IPromptCacheKeepWarmProvider
+    public bool KeepConversationsWarm => _config is null || PromptCacheKeepWarmSettings.IsEnabled(_config);
+    public PromptCacheKeepWarmPolicy KeepWarmPolicy => CodexPromptCache.KeepWarmPolicy;
+    public IReadOnlyList<PromptCacheKeepWarmCandidate> GetKeepWarmCandidates(DateTimeOffset since)
+        => _interactive.GetKeepWarmCandidates(since);
+    public PromptCacheKeepWarmCandidate? GetKeepWarmCandidate(string sessionId) => _interactive.GetKeepWarmCandidate(sessionId);
+    public Task<PromptCacheRefresh> RefreshPromptCacheAsync(PromptCacheRefreshRequest request, CancellationToken ct)
+        => _interactive.RefreshPromptCacheAsync(request, ct);
+    public event Action<PromptCacheRequestObservation>? PromptCacheRequestObserved
+    {
+        add => _interactive.PromptCacheRequestObserved += value;
+        remove => _interactive.PromptCacheRequestObserved -= value;
+    }
+
     public string? LastStartError => Volatile.Read(ref _lastStartError) ?? _interactive.LastStartError;
     public string? LastStartErrorCode => Volatile.Read(ref _lastStartError) is null ? _interactive.LastStartErrorCode : null;
 
@@ -103,6 +119,7 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
         ISessionScratchWriteResolver? scratchWriteResolver = null, ISessionScratchAllocator? scratchAllocator = null)
     {
         _capabilitySlug = capabilitySlug;
+        _config = config;
         _log = log;
         _jobTracker = jobTracker;
         _host = host ?? LocalExecutionHost.Shared;

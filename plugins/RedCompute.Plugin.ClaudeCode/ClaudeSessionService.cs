@@ -1365,19 +1365,9 @@ public partial class ClaudeSessionService
             PermissionMode = PermissionModeFor(sessionRecord.AccessLevel),
         };
 
-        var arguments = new List<string>();
-        var confidential = sessionRecord.JobId is not { } jobId || _jobTracker.GetJob(jobId)?.Confidential != false;
-        var environment = PrepareLaunchEnvironment(scratch.Launch, sessionRecord.Id, sessionRecord.DeliveredAsOneMessage, confidential);
-        var storedNativeId = string.IsNullOrEmpty(sessionRecord.ClaudeSessionId) ? null : sessionRecord.ClaudeSessionId;
-        var emptyPreparedThread = storedNativeId is not null && handoffFile is not null && sessionRecord.MessageCount == 0
-            && ClaudeTranscriptPaths.FindTranscript(_host, sessionRecord.ProjectPath, storedNativeId) is null;
-        PopulateSessionArgs(arguments, info.PermissionMode, emptyPreparedThread ? null : storedNativeId,
-            sessionRecord.Model, sessionRecord.Effort, handoffFile is null ? developerInstructions : null,
-            LeafMcpGateway.UrlFor(environment), handoffFile, newNativeId: emptyPreparedThread ? storedNativeId : null);
-        AddForkArgs(arguments, forkTarget);
-        if (saveHook is not null) environment = saveHook.Apply(arguments, environment);
         provenance ??= sessionRecord.JobId is { } resumeJobId ? _jobTracker.GetJob(resumeJobId)?.CreationProvenance : null;
-        var nativeMcp = await ClaudeNativeMcp.ApplyAsync(_host, claudePath, sessionId, provenance, environment, arguments, ct);
+        var (arguments, environment, nativeMcp) = await BuildResumeLaunchAsync(sessionRecord, claudePath, developerInstructions,
+            handoffFile, scratch.Launch, forkTarget, saveHook, provenance, ct);
         if (sessionRecord.StopReason == SessionStopReasons.NativeMcpPolicyChanged && !nativeMcp.PlanVerified)
         {
             LastStartError = "The current signed native MCP plan could not be verified.";
@@ -1443,6 +1433,31 @@ public partial class ClaudeSessionService
         SessionCreated?.Invoke(info);
 
         return info;
+    }
+
+    /// <summary>
+    /// The arguments and environment that continue a stored session. A resume and a cache refresh
+    /// (<see cref="RefreshPromptCacheAsync"/>) both launch from here: model, effort, system prompt, MCP servers
+    /// and tools make the cached prefix, so the two must not be able to drift apart.
+    /// </summary>
+    private async Task<(List<string> Arguments, IReadOnlyDictionary<string, string>? Environment, ClaudeNativeMcp.Configuration NativeMcp)>
+        BuildResumeLaunchAsync(ClaudeSessionRecord record, string claudePath, string? developerInstructions, string? handoffFile,
+            string? scratchDirectory, ClaudeForkTarget? forkTarget, ClaudeWorkspaceSaveHook? saveHook,
+            JobProvenance? provenance, CancellationToken ct)
+    {
+        var arguments = new List<string>();
+        var confidential = record.JobId is not { } jobId || _jobTracker.GetJob(jobId)?.Confidential != false;
+        var environment = PrepareLaunchEnvironment(scratchDirectory, record.Id, record.DeliveredAsOneMessage, confidential);
+        var storedNativeId = string.IsNullOrEmpty(record.ClaudeSessionId) ? null : record.ClaudeSessionId;
+        var emptyPreparedThread = storedNativeId is not null && handoffFile is not null && record.MessageCount == 0
+            && ClaudeTranscriptPaths.FindTranscript(_host, record.ProjectPath, storedNativeId) is null;
+        PopulateSessionArgs(arguments, PermissionModeFor(record.AccessLevel), emptyPreparedThread ? null : storedNativeId,
+            record.Model, record.Effort, handoffFile is null ? developerInstructions : null,
+            LeafMcpGateway.UrlFor(environment), handoffFile, newNativeId: emptyPreparedThread ? storedNativeId : null);
+        AddForkArgs(arguments, forkTarget);
+        if (saveHook is not null) environment = saveHook.Apply(arguments, environment);
+        var nativeMcp = await ClaudeNativeMcp.ApplyAsync(_host, claudePath, record.Id, provenance, environment, arguments, ct);
+        return (arguments, environment, nativeMcp);
     }
 
     public async Task<bool> SendInput(string sessionId, IReadOnlyList<SessionInputPart> input,
@@ -4748,7 +4763,9 @@ public partial class ClaudeSessionService
         if (!evt.TryGetProperty("message", out var msg)) return;
         msg.TryGetProperty("usage", out var usage);
         session.LatestPromptCacheRequest = ReadPromptCacheCounts(usage);
+        var previousRequestAt = session.Info.PromptCache?.LastRequestAt;
         session.Info.PromptCache = ObservePromptCacheRequest(session.Info.PromptCache, usage, DateTimeOffset.UtcNow);
+        ReportPromptCacheRequest(session, previousRequestAt);
         if (usage.ValueKind != JsonValueKind.Object) return;
 
         var input = usage.TryGetProperty("input_tokens", out var it) ? it.GetInt32() : 0;

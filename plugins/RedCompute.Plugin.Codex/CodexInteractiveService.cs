@@ -48,6 +48,11 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         public bool TurnSettled { get; set; }
         public object TurnGate { get; } = new();
         public string? TurnModel { get; set; }
+        /// <summary>
+        /// The earliest the next model request can have started: the turn's start, the end of the request before it, or
+        /// the end of the last tool. Codex reports a request only when it is over.
+        /// </summary>
+        public DateTimeOffset? NextRequestFrom { get; set; }
         public string? InputMessageUid { get; set; }
         // A sent message whose provider turn is not known yet. Rollback needs it to find the turn.
         public string? PendingTurnUid { get; set; }
@@ -664,17 +669,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
     private async Task<CodexAppServerConnection> ConnectAsync(string sessionId, string projectPath,
         string? scratchDirectory, bool suiteAccess, bool confidential, Action spawned)
     {
-        var environment = SessionScratch.Environment(scratchDirectory, suiteAccess, sessionId);
-        var launchEnvironment = _prepareToolEnvironment is null
-            ? environment
-            : await _prepareToolEnvironment(_host, environment, confidential, _lifetimeCts.Token);
-        var conn = await CodexAppServerConnection.StartAsync(
-            _config.CodexPath, projectPath, _log,
-            launchEnvironment,
-            launchProcess: LaunchAppServerProcess,
-            spawned: spawned,
-            host: _host, enableOwnerDraftTool: suiteAccess && EnableOwnerDraftTool);
-        conn.LeafMcpUrl = LeafMcpGateway.UrlFor(environment);
+        var conn = await OpenAppServerAsync(sessionId, projectPath, scratchDirectory, suiteAccess, confidential, spawned,
+            experimentalApi: suiteAccess && EnableOwnerDraftTool, _lifetimeCts.Token);
         conn.Notification += (method, p) =>
         {
             if (!EnableOwnerDraftTool || IsCurrentConnection(sessionId, conn)) OnNotification(sessionId, method, p);
@@ -684,6 +680,27 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         {
             if (!EnableOwnerDraftTool || IsCurrentConnection(sessionId, conn)) OnExited(sessionId, code);
         };
+        return conn;
+    }
+
+    /// <summary>
+    /// An app-server launched as the session's own are, with nothing listening to it yet. A cache refresh
+    /// (<see cref="RefreshPromptCacheAsync"/>) opens its own here, so the two launches cannot drift apart.
+    /// </summary>
+    private async Task<CodexAppServerConnection> OpenAppServerAsync(string sessionId, string projectPath,
+        string? scratchDirectory, bool suiteAccess, bool confidential, Action spawned, bool experimentalApi, CancellationToken ct)
+    {
+        var environment = SessionScratch.Environment(scratchDirectory, suiteAccess, sessionId);
+        var launchEnvironment = _prepareToolEnvironment is null
+            ? environment
+            : await _prepareToolEnvironment(_host, environment, confidential, ct);
+        var conn = await CodexAppServerConnection.StartAsync(
+            _config.CodexPath, projectPath, _log,
+            launchEnvironment,
+            launchProcess: LaunchAppServerProcess,
+            spawned: spawned,
+            host: _host, experimentalApi: experimentalApi);
+        conn.LeafMcpUrl = LeafMcpGateway.UrlFor(environment);
         return conn;
     }
 
@@ -1593,6 +1610,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
                         session.HasCompletedFinalAnswer = false;
                         session.TurnSettled = false;
                         session.ActiveTurnId = startedId;
+                        session.NextRequestFrom = DateTimeOffset.UtcNow;
                         RecordTurnId(session, startedId);
                         session.Info.Status = "Active";
                         session.Info.LastActivity = DateTimeOffset.UtcNow;
@@ -1627,6 +1645,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         // Before any turn filter: a completed compaction happened to the thread whichever turn ran it.
         if (itemMethod == "item/completed" && CountCompaction(session, @params))
             Persist(session.Info);
+        if (itemMethod == "item/completed" && !otherThread && IsToolItem(@params))
+            session.NextRequestFrom = DateTimeOffset.UtcNow;
         var itemTurnId = isItem ? Str(@params, "turnId") : null;
         if (itemTurnId is not null && session.InterruptedTurnIds.Contains(itemTurnId))
             return;
@@ -1998,17 +2018,27 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
     /// <c>total</c> is cumulative across the thread. <c>last</c> is one provider response,
     /// including for turns that call the model multiple times.
     /// </summary>
-    private static void ApplyUsage(ManagedSession session, JsonElement p)
+    private void ApplyUsage(ManagedSession session, JsonElement p)
     {
         var info = session.Info;
+        var previousRequestAt = info.PromptCache?.LastRequestAt;
         lock (info.PersistenceGate)
-            ApplyUsage(info, p, updateContext: session.TurnModel == info.Model);
+            ApplyUsage(info, p, updateContext: session.TurnModel == info.Model,
+                session.NextRequestFrom, session.TurnModel ?? info.Model);
+        if (info.PromptCache?.LastRequestAt is not { } requestAt || requestAt == previousRequestAt) return;
+        session.NextRequestFrom = DateTimeOffset.UtcNow;
+        ReportPromptCacheRequest(info, previousRequestAt, requestAt, session.TurnModel ?? info.Model);
     }
 
-    internal static void ApplyUsage(CodexSessionInfo info, JsonElement p, bool updateContext = true)
+    /// <param name="requestAt">When the request this usage ends started; null keeps what is known.</param>
+    /// <param name="requestModel">The model that ran it, which decides how long its cache is documented to last.</param>
+    internal static void ApplyUsage(CodexSessionInfo info, JsonElement p, bool updateContext = true,
+        DateTimeOffset? requestAt = null, string? requestModel = null)
     {
         if (!p.TryGetProperty("tokenUsage", out var usage)) return;
 
+        // Opening a thread repeats the usage it already had; only a grown total is a new request.
+        var previousTotal = info.PromptCache?.Session?.InputTokens;
         if (usage.TryGetProperty("total", out var total))
         {
             if (Int(total, "inputTokens") is { } i) info.InputTokens = i;
@@ -2019,7 +2049,12 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         usage.TryGetProperty("last", out var lastUsage);
         var sessionCache = ReadCacheCounts(total);
         var latestCache = ReadCacheCounts(lastUsage);
-        info.PromptCache = new(sessionCache, LatestRequest: latestCache);
+        var observed = latestCache is not null && requestAt is not null && sessionCache?.InputTokens != previousTotal;
+        info.PromptCache = new(sessionCache, LatestRequest: latestCache,
+            LastRequestAt: observed ? requestAt!.Value.ToUniversalTime() : info.PromptCache?.LastRequestAt,
+            // Codex reports no lifetime, so TtlSeconds stays null: this is only the documented minimum.
+            GuaranteedSeconds: observed ? CodexPromptCache.GuaranteedSecondsFor(requestModel) : info.PromptCache?.GuaranteedSeconds,
+            InvalidatedBy: observed || requestAt is null ? null : info.PromptCache?.InvalidatedBy);
 
         // `total` is cumulative billing usage across the thread. `last.totalTokens` is the
         // active model invocation's actual working set, which is what the context-fill meter needs.
