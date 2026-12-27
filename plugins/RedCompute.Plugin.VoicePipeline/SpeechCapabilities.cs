@@ -166,9 +166,40 @@ internal sealed class SpeechCapabilities
         finally { _recognizer.Release(); }
     }
 
+    /// <summary>
+    /// The listening language is a preference, not an order: a recognizer forced to one language translates speech in
+    /// another. The speech decides, and the preference settles a detection that is too unsure to trust.
+    /// </summary>
     private async Task<SttOutcome> InvokeTranscriptionAsync(short[] pcm16k, int timeoutMs, CancellationToken ct, string? language)
     {
-        var wav = Wav.Encode(pcm16k, TurnDetector.SampleRate);
+        var preferred = language ?? _settings.SttLanguage;
+        var audio = Convert.ToBase64String(Wav.Encode(pcm16k, TurnDetector.SampleRate));
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(timeoutMs);
+        var detected = await InvokeRecognizerAsync(audio, "auto", timeout.Token, ct).ConfigureAwait(false);
+        if (!detected.Unsure(preferred)) return detected.Outcome;
+        var settled = await InvokeRecognizerAsync(audio, preferred, timeout.Token, ct).ConfigureAwait(false);
+        return settled.Outcome.Ok ? settled.Outcome : detected.Outcome;
+    }
+
+    private sealed record Recognition(SttOutcome Outcome, string? Language = null, double Probability = 1)
+    {
+        /// <summary>
+        /// Measured on faster-whisper large-v3: speech of 0.8 s or more is detected at 0.80 or above, and the wrong
+        /// guesses on shorter scraps stay below 0.6.
+        /// </summary>
+        private const double TrustedProbability = 0.75;
+
+        public bool Unsure(string preferred)
+            => !string.Equals(preferred, "auto", StringComparison.OrdinalIgnoreCase)
+                && Language is not null
+                && !string.Equals(Language, preferred, StringComparison.OrdinalIgnoreCase)
+                && (Probability < TrustedProbability || !VoiceSessionLanguages.CanListen(Language))
+                && HasSpeech(Outcome);
+    }
+
+    private async Task<Recognition> InvokeRecognizerAsync(string audio, string language, CancellationToken budget, CancellationToken ct)
+    {
         var invocation = new EphemeralInvocation
         {
             CapabilitySlug = "stt",
@@ -176,22 +207,17 @@ internal sealed class SpeechCapabilities
             Authorization = _authorization,
             Parameters = new Dictionary<string, object?>
             {
-                ["audio_base64"] = Convert.ToBase64String(wav),
-                ["language"] = language ?? _settings.SttLanguage,
+                ["audio_base64"] = audio,
+                ["language"] = language,
                 ["vad_filter"] = true,
             },
         };
         EphemeralResult result;
-        try
-        {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(timeoutMs);
-            result = await _calls.InvokeEphemeralAsync(invocation, timeout.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return new(null, "stt_timeout"); }
+        try { result = await _calls.InvokeEphemeralAsync(invocation, budget).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return new(new(null, "stt_timeout")); }
         catch (OperationCanceledException) { throw; }
-        catch (Exception) { return new(null, EphemeralErrorCodes.InternalError); }
-        if (!result.Success) return new(null, result.ErrorCode);
+        catch (Exception) { return new(new(null, EphemeralErrorCodes.InternalError)); }
+        if (!result.Success) return new(new(null, result.ErrorCode));
         try
         {
             using var doc = JsonDocument.Parse(result.Data);
@@ -202,9 +228,13 @@ internal sealed class SpeechCapabilities
                         s.TryGetProperty("no_speech_prob", out var p) && p.ValueKind == JsonValueKind.Number ? p.GetDouble() : 0));
             else if (doc.RootElement.TryGetProperty("text", out var whole) && whole.ValueKind == JsonValueKind.String)
                 segments.Add((whole.GetString(), 0));
-            return new(segments, null);
+            var heard = doc.RootElement.TryGetProperty("language", out var code) && code.ValueKind == JsonValueKind.String
+                ? code.GetString() : null;
+            var probability = doc.RootElement.TryGetProperty("language_probability", out var sure) && sure.ValueKind == JsonValueKind.Number
+                ? sure.GetDouble() : 1;
+            return new(new(segments, null), heard, probability);
         }
-        catch (JsonException) { return new(null, "stt_bad_response"); }
+        catch (JsonException) { return new(new(null, "stt_bad_response")); }
     }
 
     /// <summary>Opens the streamed synthesis of one sentence. The caller reads and disposes the stream (disposing cuts the call).</summary>

@@ -58,6 +58,7 @@ internal sealed record VoicePipelineSettings
     public int SttTimeoutMs { get; init; } = 30_000;
     public int FatalFailureStreak { get; init; } = 3;
 
+    /// <summary>The language to expect. Speech in another one is still transcribed as spoken. <c>auto</c> expects none.</summary>
     public string SttLanguage => ListeningLanguage ?? Language;
     public string TtsLanguage => VoiceSessionLanguages.ReplyName(ReplyLanguage ?? Language)
         ?? throw new InvalidOperationException($"language '{ReplyLanguage ?? Language}' is not supported by the local TTS");

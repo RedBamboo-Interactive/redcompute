@@ -32,6 +32,42 @@ public sealed class VoicePipelineProviderTests
         Assert.Equal("happy", invocation.Parameters["emotion"]);
     }
 
+    [Theory]
+    [InlineData("en", "fr", 0.80, "auto")]        // clear French on an English call stays French
+    [InlineData("en", "en", 0.36, "auto")]        // the expected language needs no second look
+    [InlineData("en", "es", 0.36, "auto,en")]     // too unsure: the expected language settles it
+    [InlineData("en", "cy", 0.90, "auto,en")]     // a language no call supports
+    [InlineData("auto", "ja", 0.36, "auto")]      // nothing was expected
+    public async Task Speech_decides_its_language_and_the_call_language_settles_a_doubt(string expected, string detected,
+        double probability, string asked)
+    {
+        var calls = new FakeCalls
+        {
+            SttDetects = (detected, probability),
+            SttText = call => $"heard as {call.Parameters["language"]}",
+        };
+        var speech = new SpeechCapabilities(calls, new FakeAuthorization(), new VoicePipelineSettings(), "tts-test", "voice");
+
+        var outcome = await speech.TranscribeAsync(new short[3200], null, default, language: expected);
+
+        Assert.Equal(asked.Split(','), calls.SttCalls.Select(call => call.Parameters["language"]));
+        Assert.Equal($"heard as {asked.Split(',')[^1]}", Assert.Single(outcome.Segments!).Text);
+    }
+
+    [Fact]
+    public async Task A_failed_second_look_keeps_what_was_first_heard()
+    {
+        var calls = new FakeCalls { SttDetects = ("es", 0.36) };
+        calls.BeforeStt = (call, _) => Equals(call.Parameters["language"], "en")
+            ? throw new InvalidOperationException("recognizer gone") : Task.CompletedTask;
+        var speech = new SpeechCapabilities(calls, new FakeAuthorization(), new VoicePipelineSettings(), "tts-test", "voice");
+
+        var outcome = await speech.TranscribeAsync(new short[3200], null, default, language: "en");
+
+        Assert.True(outcome.Ok);
+        Assert.Equal("Bonjour Nova", Assert.Single(outcome.Segments!).Text);
+    }
+
     // ---- events ----
     [Fact(Timeout = 30_000)]
     public async Task Interleaved_participants_keep_their_own_audio_and_caption_identity()
@@ -131,7 +167,7 @@ public sealed class VoicePipelineProviderTests
             await provider.SendDelegationUpdateAsync(created.ProviderSessionId, delegation.DelegationId!,
                 Update("english", "commentary", "I heard you."), default);
             await log.WaitForType("session.output_transcript.delta");
-            Assert.Equal(listening, Assert.Single(calls.SttCalls).Parameters["language"]);
+            Assert.Equal("auto", Assert.Single(calls.SttCalls).Parameters["language"]);
             Assert.Equal(language, calls.TtsCalls.Single(call => Equals(call.Parameters["text"], "I heard you.")).Parameters["language"]);
         }
         finally { await provider.CloseVoiceSessionAsync(created.ProviderSessionId, default); }
@@ -158,7 +194,7 @@ public sealed class VoicePipelineProviderTests
             await provider.SendDelegationUpdateAsync(id, second, Update("second", "commentary", "I hear you."), default);
             await log.WaitAsync(evt => evt.Type == "session.output_transcript.delta" && evt.Delta == "I hear you. ");
 
-            Assert.Equal(["fr", "auto"], calls.SttCalls.Select(call => call.Parameters["language"]));
+            Assert.Equal(["auto", "auto"], calls.SttCalls.Select(call => call.Parameters["language"]));
             Assert.Equal(["French", "English"], calls.TtsCalls.Select(call => call.Parameters["language"]));
             Assert.Equal(["Serena", "Dylan"], calls.TtsCalls.Select(call => call.Parameters["voice"]));
             Assert.Single(log.Of("session.started"));
@@ -194,7 +230,7 @@ public sealed class VoicePipelineProviderTests
         var stt = Assert.Single(calls.SttCalls);
         Assert.Equal("stt-test", stt.ProviderName);
         Assert.Equal("stt", stt.CapabilitySlug);
-        Assert.Equal("fr", stt.Parameters["language"]);
+        Assert.Equal("auto", stt.Parameters["language"]);
         Assert.StartsWith("UklGR", (string)stt.Parameters["audio_base64"]!); // "RIFF" in base64
         await provider.CloseVoiceSessionAsync(id, default);
     }

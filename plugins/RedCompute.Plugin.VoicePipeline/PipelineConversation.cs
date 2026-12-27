@@ -219,7 +219,9 @@ internal sealed class PipelineConversation : IAsyncDisposable
             {_persona}
             {_mood}
 
-            Speak in {settings.TtsLanguage} and preserve original-language quotations. Use plain spoken words and punctuation.
+            Reply in the language the person is speaking to you now, or the one they last asked for.
+            {settings.TtsLanguage} is the starting language, for when that is unclear. A few foreign words in a sentence do not change it.
+            Preserve original-language quotations. Use plain spoken words and punctuation.
             Default to neutral for ordinary conversation, including friendly sign-offs, minor good news,
             acknowledgments, and updates. Let the words carry everyday warmth. Save strong emotional
             delivery for when the person asks for it or the moment clearly warrants it.

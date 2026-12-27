@@ -103,6 +103,8 @@ internal sealed class FakeCalls : IVoiceCapabilityCalls
     public Func<EphemeralInvocation, string>? SttText { get; set; }
     public Func<EphemeralInvocation, CancellationToken, Task>? BeforeStt { get; set; }
     public string SttDefaultText { get; set; } = "Bonjour Nova";
+    /// <summary>What the recognizer detects when it is left to choose. Forced, it reports the language it was given.</summary>
+    public (string Language, double Probability) SttDetects { get; set; } = ("fr", 0.99);
     public string? SttError { get; set; }
     public string? TtsError { get; set; }
     public bool SttThrows { get; set; }
@@ -145,9 +147,13 @@ internal sealed class FakeCalls : IVoiceCapabilityCalls
         if (SttThrows) throw new InvalidOperationException("simulated STT crash");
         if (SttError != null) return new EphemeralResult { ErrorCode = SttError };
         var text = SttText?.Invoke(invocation) ?? SttDefaultText;
+        var asked = invocation.Parameters["language"] as string;
+        bool forced = asked != "auto";
         var json = JsonSerializer.SerializeToUtf8Bytes(new
         {
             text,
+            language = forced ? asked : SttDetects.Language,
+            language_probability = forced ? 1 : SttDetects.Probability,
             segments = new[] { new { text, no_speech_prob = 0.05 } },
         });
         return new EphemeralResult { ContentType = "application/json", Data = json };
