@@ -28,13 +28,13 @@ internal static class KeepWarmFakes
 
     /// <summary>A provider whose fork is a function. The lifetimes and policies are the real providers' own.</summary>
     internal sealed class Provider(string id, string model, TimeSpan lifetime, PromptCacheKeepWarmPolicy policy,
-        double? reportedCost, Func<DateTimeOffset> clock) : IPromptCacheKeepWarmProvider
+        Func<DateTimeOffset> clock) : IPromptCacheKeepWarmProvider
     {
         public static Provider Claude(Func<DateTimeOffset> clock) => new("claude-code", "claude-opus-5-6",
-            TimeSpan.FromSeconds(ClaudeSessionService.KeepWarmTtlSeconds), ClaudeSessionService.KeepWarmPolicy, 0.053, clock);
+            TimeSpan.FromSeconds(ClaudeSessionService.KeepWarmTtlSeconds), ClaudeSessionService.KeepWarmPolicy, clock);
 
         public static Provider Codex(Func<DateTimeOffset> clock) => new("codex", "gpt-6.2-sol",
-            TimeSpan.FromSeconds(CodexPromptCache.GuaranteedSeconds), CodexPromptCache.KeepWarmPolicy, null, clock);
+            TimeSpan.FromSeconds(CodexPromptCache.GuaranteedSeconds), CodexPromptCache.KeepWarmPolicy, clock);
 
         private readonly object _gate = new();
         private readonly Dictionary<string, PromptCacheKeepWarmCandidate> _sessions = [];
@@ -54,7 +54,7 @@ internal static class KeepWarmFakes
 
         /// <summary>100,000 tokens sent, all but 600 from cache, 20,000 of them the start every session shares.</summary>
         public PromptCacheRefresh Warm() => new(PromptCacheRefreshOutcome.Completed, model, 100_000, 99_400, 600, 4,
-            reportedCost, StartupTokens: 20_000);
+            StartupTokens: 20_000);
 
         /// <summary>The coordinator of an earlier start no longer listens.</summary>
         public void Forget() => PromptCacheRequestObserved = null;

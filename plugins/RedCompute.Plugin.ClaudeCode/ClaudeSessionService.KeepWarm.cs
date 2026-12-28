@@ -205,13 +205,16 @@ public partial class ClaudeSessionService
         catch (JsonException) { return null; }
     }
 
-    /// <summary>What a refresh's stream-json output says: its usage, its cost, and whether it must end now.</summary>
+    /// <summary>
+    /// What a refresh's stream-json output says: its usage, and whether it must end now. Never its cost: the CLI
+    /// resumes with the total the session's last process left in the transcript, so <c>total_cost_usd</c> can be
+    /// dollars of earlier work on top of a refresh of cents. The tokens price it instead.
+    /// </summary>
     internal sealed class ClaudeKeepWarmReading
     {
         private PromptCacheCounts? _counts;
         private long? _output;
         private bool _shorterLifetime;
-        private double? _cost;
         private string? _model;
         private DateTimeOffset? _limitResetsAt;
         private bool _answered;
@@ -293,9 +296,6 @@ public partial class ClaudeSessionService
                 if (_counts is null) ReadUsage(usage);
                 _output = Count(usage, "output_tokens") is > 0 and var output ? output : _output;
             }
-            if (root.TryGetProperty("total_cost_usd", out var cost) && cost.ValueKind == JsonValueKind.Number
-                && cost.TryGetDouble(out var usd) && usd >= 0)
-                _cost = usd;
             _error = ReadTerminalResultError(root);
             _answered = _error is null;
         }
@@ -317,7 +317,7 @@ public partial class ClaudeSessionService
                 : IsUsageLimitError(error) || _limitResetsAt is not null
                     ? PromptCacheRefreshOutcome.UsageLimited : PromptCacheRefreshOutcome.Failed;
             return new(outcome, _model, _counts?.InputTokens, _counts?.CachedInputTokens,
-                _counts is { } counts ? counts.InputTokens - counts.CachedInputTokens : null, _output, _cost,
+                _counts is { } counts ? counts.InputTokens - counts.CachedInputTokens : null, _output, CostUsd: null,
                 error ?? (_counts is null ? "The CLI reported no usage" : null), _limitResetsAt);
         }
 

@@ -177,6 +177,41 @@ internal sealed class CacheKeepWarmStore
         }
     }
 
+    /// <summary>
+    /// Books the provider's refreshes that started before <paramref name="before"/> at <paramref name="price"/>, where
+    /// it gives one. Returns how many costs changed.
+    /// </summary>
+    public int Reprice(string provider, DateTimeOffset before, Func<CacheRefreshRecord, double?> price)
+    {
+        lock (_gate)
+        {
+            using var connection = Open();
+            var changes = ReadRefreshes(connection, "Provider = $provider AND CostUsd IS NOT NULL", provider)
+                .Where(refresh => refresh.StartedAt < before)
+                .Select(refresh => (refresh.Id, Old: refresh.CostUsd!.Value, New: price(refresh)))
+                .Where(change => change.New is { } cost && Math.Abs(cost - change.Old) > 0.0001)
+                .ToArray();
+            if (changes.Length == 0) return 0;
+            using (var transaction = connection.BeginTransaction())
+            {
+                foreach (var (id, _, cost) in changes)
+                {
+                    using var command = connection.CreateCommand();
+                    command.Transaction = transaction;
+                    command.CommandText = "UPDATE PromptCacheRefreshes SET CostUsd = $cost WHERE Id = $id";
+                    Add(command, "$id", id);
+                    Add(command, "$cost", cost);
+                    command.ExecuteNonQuery();
+                }
+                transaction.Commit();
+            }
+            _totals.Clear();
+            _current.Clear();
+            Read(connection);
+            return changes.Length;
+        }
+    }
+
     /// <summary>Forgets a refresh that never ran, or that RedCompute's own shutdown ended.</summary>
     public void Discard(CacheRefreshRecord refresh)
     {
@@ -257,6 +292,11 @@ internal sealed class CacheKeepWarmStore
                 """;
             command.ExecuteNonQuery();
         }
+        Read(connection);
+    }
+
+    private void Read(SqliteConnection connection)
+    {
         foreach (var refresh in ReadRefreshes(connection, "1 = 1"))
         {
             Session(refresh.SessionId).Add(refresh);

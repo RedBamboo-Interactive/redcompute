@@ -54,7 +54,7 @@ public sealed class KeepWarmEndpointTests : IDisposable
         Assert.Equal(_now, warm.GetProperty("lastRefreshedAt").GetDateTimeOffset());
         Assert.Equal(_now.AddHours(1), warm.GetProperty("warmUntil").GetDateTimeOffset());
         Assert.Equal(_requestAt.AddMinutes(114), warm.GetProperty("nextRefreshAt").GetDateTimeOffset());
-        Assert.Equal(0.053, warm.GetProperty("refreshCostUsd").GetDouble(), precision: 6);
+        Assert.Equal((99_400 * 0.4 + 600 * 4 * 2 + 4 * 20) / 1e6, warm.GetProperty("refreshCostUsd").GetDouble(), precision: 6);
     }
 
     [Fact]

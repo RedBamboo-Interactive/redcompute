@@ -62,6 +62,11 @@ internal sealed class CacheKeepWarmCoordinator
     internal const int MissesBeforePause = 3;
     /// <summary>The share of the conversation a refresh must read from cache to count as one.</summary>
     internal const double WarmShare = 0.8;
+    /// <summary>
+    /// Until this version ran, a Claude refresh was booked at the CLI's total, which can include what the session
+    /// spent before. Those from before this moment are priced again from their tokens.
+    /// </summary>
+    internal static readonly DateTimeOffset CarriedCostsBefore = new(2026, 12, 29, 0, 0, 0, TimeSpan.Zero);
 
     private readonly IReadOnlyList<IPromptCacheKeepWarmProvider> _providers;
     private readonly ICacheKeepWarmSessions _sessions;
@@ -75,6 +80,8 @@ internal sealed class CacheKeepWarmCoordinator
     private readonly ConcurrentDictionary<(string Provider, string SessionId), DateTimeOffset> _notBefore = new();
     private readonly ConcurrentDictionary<string, DateTimeOffset> _pausedUntil = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, int> _misses = new(StringComparer.Ordinal);
+    /// <summary>Sweeps that still look for carried costs: model prices can load minutes after a start.</summary>
+    private int _correctionSweeps = 20;
     /// <summary>Whether clients last heard that a refresh is planned.</summary>
     private readonly ConcurrentDictionary<(string Provider, string SessionId), bool> _announced = new();
 
@@ -155,6 +162,7 @@ internal sealed class CacheKeepWarmCoordinator
     internal void Sweep(CancellationToken ct = default)
     {
         if (_sessions.IsDeliveryPaused) return;
+        CorrectCarriedCosts();
         var now = _utcNow();
         var due = new List<(DateTimeOffset Expiry, IPromptCacheKeepWarmProvider Provider, PromptCacheKeepWarmCandidate Session)>();
         var seen = new HashSet<(string, string)>();
@@ -348,11 +356,24 @@ internal sealed class CacheKeepWarmCoordinator
 
     /// <summary>What the provider reported, otherwise its tokens at list prices; null when either is unknown.</summary>
     internal static double? Cost(PromptCacheRefresh result, ModelTokenPricing? price, double writeMultiplier)
-        => result.CostUsd ?? (price is not null
-            && result is { CachedTokens: { } cached, WrittenTokens: { } written, OutputTokens: { } output }
-                ? (cached * price.CachedInputUsdPerMillion + written * price.InputUsdPerMillion * writeMultiplier
-                    + output * price.OutputUsdPerMillion) / 1_000_000
-                : null);
+        => result.CostUsd ?? TokenCost(result.CachedTokens, result.WrittenTokens, result.OutputTokens, price, writeMultiplier);
+
+    private static double? TokenCost(long? cachedTokens, long? writtenTokens, long? outputTokens, ModelTokenPricing? price,
+        double writeMultiplier)
+        => price is not null && cachedTokens is { } cached && writtenTokens is { } written && outputTokens is { } output
+            ? (cached * price.CachedInputUsdPerMillion + written * price.InputUsdPerMillion * writeMultiplier
+                + output * price.OutputUsdPerMillion) / 1_000_000
+            : null;
+
+    /// <summary>Prices the refreshes from before <see cref="CarriedCostsBefore"/> again. Repeating it changes nothing.</summary>
+    private void CorrectCarriedCosts()
+    {
+        if (_correctionSweeps == 0 || Find("claude-code") is not { } claude) return;
+        _correctionSweeps--;
+        var corrected = _store.Reprice(claude.ProviderId, CarriedCostsBefore, refresh => TokenCost(refresh.CachedTokens,
+            refresh.WrittenTokens, refresh.OutputTokens, Price(refresh.Model), claude.KeepWarmPolicy.WriteMultiplier));
+        if (corrected > 0) _log($"[KeepWarm] Corrected the cost of {corrected} earlier refresh(es)", null);
+    }
 
     private ModelTokenPricing? Price(string? model) => model is null ? null : _pricing(model);
 

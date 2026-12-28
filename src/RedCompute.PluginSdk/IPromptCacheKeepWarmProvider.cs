@@ -80,7 +80,7 @@ public enum PromptCacheRefreshOutcome
 /// <summary>What a refresh did.</summary>
 /// <param name="InputTokens">Everything the request sent, cached or not.</param>
 /// <param name="WrittenTokens">The part of the input that was not read from cache.</param>
-/// <param name="CostUsd">What the provider reported it cost; null when it reports none.</param>
+/// <param name="CostUsd">What the provider reported this request alone cost; null when it reports none, or a total with more in it.</param>
 /// <param name="RetryAfter">When a usage limit resets, if the provider said.</param>
 /// <param name="StartupTokens">
 /// What the conversation's very first request already read from cache: the start other sessions share and

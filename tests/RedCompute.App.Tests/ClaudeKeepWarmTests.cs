@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using RedCompute.App.Services.CacheKeepWarm;
 using RedCompute.Core.Jobs;
 using RedCompute.Core.Sessions;
 using RedCompute.Plugin.ClaudeCode;
@@ -87,7 +88,7 @@ public sealed class ClaudeKeepWarmTests : IDisposable
         var refresh = await service.RefreshPromptCacheAsync(Request("s"), CancellationToken.None);
 
         Assert.Equal(PromptCacheRefreshOutcome.Completed, refresh.Outcome);
-        Assert.Equal((99_603L, 99_000L, 0.05), (refresh.InputTokens, refresh.CachedTokens, refresh.CostUsd));
+        Assert.Equal((99_603L, 99_000L), (refresh.InputTokens, refresh.CachedTokens));
         Assert.Equal(before, JsonSerializer.Serialize(_store.FindSession("s")));
         Assert.Empty(_store.Messages);
         Assert.Equal(0, events);
@@ -111,6 +112,16 @@ public sealed class ClaudeKeepWarmTests : IDisposable
     }
 
     // --- its output ---
+
+    [Fact]
+    public void The_sessions_earlier_spend_in_the_CLIs_total_is_not_the_refreshs_cost()
+    {
+        // As it happened: the resumed session had spent $2.4367, and the CLI's total starts from there.
+        var refresh = Read(MessageStart(153_301, 118, fiveMinutes: 0), Result(2.4683722)).Result();
+        Assert.Null(refresh.CostUsd);
+        Assert.Equal(0.0317, CacheKeepWarmCoordinator.Cost(refresh, new ModelTokenPricing(4, 0.2, 20),
+            ClaudeSessionService.KeepWarmPolicy.WriteMultiplier)!.Value, 4);
+    }
 
     [Fact]
     public void A_five_minute_write_is_told_apart()

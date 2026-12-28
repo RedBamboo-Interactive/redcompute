@@ -26,6 +26,8 @@ public sealed class CacheKeepWarmTests : IDisposable
         ["claude-opus-5-6"] = new(4, 0.2, 20),
         ["gpt-6.2-sol"] = new(2, 0.1, 10),
     };
+    /// <summary>What <see cref="KeepWarmFakes.Provider.Warm"/> costs on Claude: 99,400 read, 600 written at twice the input price, 4 out.</summary>
+    private const double ClaudeRefreshUsd = (99_400 * 0.2 + 600 * 4 * 2 + 4 * 20) / 1e6;
     private readonly KeepWarmFakes.Provider _claude;
     private readonly KeepWarmFakes.Provider _codex;
     private DateTimeOffset _now = Start;
@@ -336,7 +338,7 @@ public sealed class CacheKeepWarmTests : IDisposable
     {
         _claude.Add(Start);
         _claude.Answer = () => cached is null ? new(outcome, Error: "no")
-            : new(outcome, "claude-opus-5-6", 100_000, cached, 100_000 - cached, 4, 0.8, StartupTokens: 0);
+            : new(outcome, "claude-opus-5-6", 100_000, cached, 100_000 - cached, 4, StartupTokens: 0);
         await RunUntil(4 * 60);
         Assert.Single(_claude.Refreshes);
         Assert.Equal(recorded, Assert.Single(_store.Since("claude-code", "s1", Start)).Outcome);
@@ -406,9 +408,9 @@ public sealed class CacheKeepWarmTests : IDisposable
         Assert.Equal("Claude Code", submission.ProviderName);
         Assert.Equal(JobCauses.App, submission.Provenance.Cause);
         Assert.False(submission.Confidential);
-        Assert.Equal(0.053, _jobs.Costs[id]);
+        Assert.Equal(ClaudeRefreshUsd, _jobs.Costs[id]!.Value, 9);
         Assert.False(_jobs.Costs.ContainsKey(parent.Id));
-        Assert.Contains("session s1: refreshed, cached tokens read 99400, tokens written 600, cost $0.0530", Assert.Single(_log));
+        Assert.Contains("session s1: refreshed, cached tokens read 99400, tokens written 600, cost $0.0248", Assert.Single(_log));
         Assert.Equal(["claude-code/s1"], _changed);
     }
 
@@ -424,8 +426,8 @@ public sealed class CacheKeepWarmTests : IDisposable
         Assert.Equal(79_400, keepWarm.TokensSaved);
         Assert.Equal(1, keepWarm.RewritesAvoided);
         Assert.Equal(79_400 * (4 * 2 - 0.2) / 1e6, keepWarm.GrossSavedUsd!.Value, 9);
-        Assert.Equal(0.053, keepWarm.RefreshCostUsd);
-        Assert.Equal(keepWarm.GrossSavedUsd - 0.053, keepWarm.NetSavedUsd);
+        Assert.Equal(ClaudeRefreshUsd, keepWarm.RefreshCostUsd!.Value, 9);
+        Assert.Equal(keepWarm.GrossSavedUsd - keepWarm.RefreshCostUsd, keepWarm.NetSavedUsd);
         Assert.Equal(Start.AddMinutes(57), keepWarm.LastRefreshedAt);
         Assert.Equal(Start.AddMinutes(117), keepWarm.WarmUntil);
 
@@ -449,7 +451,7 @@ public sealed class CacheKeepWarmTests : IDisposable
         Assert.Equal(chance == 0 ? 0 : 1, keepWarm.RewritesAvoided);
         Assert.Equal(chance == 0 ? 0 : 79_000, keepWarm.TokensSaved);
         Assert.Equal(79_000 * (2 * 1.25 - 0.1) / 1e6 * chance, keepWarm.GrossSavedUsd!.Value, 9);
-        // Codex reports no cost: 99,400 read, 600 written at 1.25 times the input price, 4 out.
+        // 99,400 read, 600 written at 1.25 times the input price, 4 out.
         Assert.Equal((99_400 * 0.1 + 600 * 2 * 1.25 + 4 * 10) / 1e6, keepWarm.RefreshCostUsd!.Value, 9);
     }
 
@@ -484,13 +486,55 @@ public sealed class CacheKeepWarmTests : IDisposable
     }
 
     [Fact]
+    public async Task A_cost_booked_with_the_sessions_earlier_spend_is_corrected_once_prices_are_known()
+    {
+        _claude.Add(Start);
+        // 153,301 read, 121 written, 4 out: three cents, booked as the CLI's $2.47.
+        _claude.Answer = () => new(PromptCacheRefreshOutcome.Completed, "claude-opus-5-6", 153_422, 153_301, 121, 4, 2.4683722, StartupTokens: 0);
+        _codex.Add(Start, "c1");
+        _codex.Answer = () => _codex.Warm() with { CostUsd = 0.5 };
+        var prices = _prices.ToArray();
+        void PricesLoad() { foreach (var (model, price) in prices) _prices[model] = price; }
+        _prices.Clear();
+        await SweepAt(25);
+        await SweepAt(57);
+        Assert.Equal(2.4683722, _store.ForSession("s1")!.RefreshCostUsd);
+        var codex = _store.ForSession("c1");
+        Assert.Equal(0.5, codex!.RefreshCostUsd);
+        PricesLoad();
+        _claude.Request("s1", Start.AddMinutes(100), cached: 153_000);
+
+        _prices.Clear();
+        Boot();
+        await SweepAt(101);
+        Assert.Equal(2.4683722, _store.ForSession("s1")!.RefreshCostUsd);
+
+        PricesLoad();
+        await SweepAt(101.25);
+        var corrected = _store.ForSession("s1")!;
+        Assert.Equal(0.0317, corrected.RefreshCostUsd!.Value, 4);
+        Assert.Equal(corrected.GrossSavedUsd - corrected.RefreshCostUsd, corrected.NetSavedUsd);
+        Assert.Equal((1, 1), (corrected.Refreshes, corrected.RewritesAvoided));
+        Assert.Equal(0.0317, _coordinator.Usage("claude-code")!.RefreshCostUsd!.Value, 4);
+        Assert.Equal(codex, _store.ForSession("c1"));
+        Assert.Equal(1, _log.Count(line => line.Contains("Corrected the cost of 1 earlier refresh")));
+
+        await SweepAt(101.5);
+        Boot();
+        Assert.Equal(corrected, _store.ForSession("s1"));
+        Assert.Equal(1, _log.Count(line => line.Contains("Corrected")));
+    }
+
+    [Fact]
     public async Task Cold_refreshes_count_in_the_cost()
     {
         _claude.Add(Start);
-        _claude.Answer = () => new(PromptCacheRefreshOutcome.Completed, "claude-opus-5-6", 100_000, 0, 100_000, 4, 0.8, StartupTokens: 0);
+        _claude.Answer = () => new(PromptCacheRefreshOutcome.Completed, "claude-opus-5-6", 100_000, 0, 100_000, 4, StartupTokens: 0);
         await SweepAt(57);
         var keepWarm = _store.ForSession("s1")!;
-        Assert.Equal((0, 0.8, -0.8), (keepWarm.Refreshes, keepWarm.RefreshCostUsd, keepWarm.NetSavedUsd));
+        Assert.Equal(0, keepWarm.Refreshes);
+        Assert.Equal((100_000 * 4 * 2 + 4 * 20) / 1e6, keepWarm.RefreshCostUsd!.Value, 9);
+        Assert.Equal(-keepWarm.RefreshCostUsd, keepWarm.NetSavedUsd);
     }
 
     [Fact]
@@ -502,7 +546,8 @@ public sealed class CacheKeepWarmTests : IDisposable
         await SweepAt(6 * 24 * 60 + 25);
 
         var usage = _coordinator.Usage("claude-code")!;
-        Assert.Equal((true, 7, 1, 0.053), (usage.Enabled, usage.Days, usage.Refreshes, usage.RefreshCostUsd));
+        Assert.Equal((true, 7, 1), (usage.Enabled, usage.Days, usage.Refreshes));
+        Assert.Equal(ClaudeRefreshUsd, usage.RefreshCostUsd!.Value, 9);
         Assert.Equal(1, _coordinator.Usage("codex")!.Refreshes);
         Assert.Null(_coordinator.Usage("antigravity"));
 
@@ -561,7 +606,7 @@ public sealed class CacheKeepWarmTests : IDisposable
         Assert.Null(Read());
 
         _claude.Add(_now, "cold");
-        _claude.Answer = () => new(PromptCacheRefreshOutcome.Completed, "claude-opus-5-6", 100_000, 0, 100_000, 4, 0.8, StartupTokens: 0);
+        _claude.Answer = () => new(PromptCacheRefreshOutcome.Completed, "claude-opus-5-6", 100_000, 0, 100_000, 4, StartupTokens: 0);
         await SweepAt(59.75 + 57);
         Assert.Null(Read("cold")!.NextRefreshAt);
     }
