@@ -73,7 +73,7 @@ internal sealed class SpeechCapabilities
         int start = prefix?.EndSample ?? 0;
         if (end <= start || Volatile.Read(ref _finalsRunning) != 0 || !_recognizer.Wait(0)) return null;
         var pcm = detector.CopySpeechSlice(start, end);
-        var recognition = Task.Run(() => TranscribeAcquiredAsync(pcm, Math.Min(2000, _settings.SttTimeoutMs), ct, language));
+        var recognition = Task.Run(() => TranscribeAcquiredAsync(pcm, Math.Min(2000, _settings.SttTimeoutMs), ct, language, preview: true));
         return new(end, prefix, recognition);
     }
 
@@ -160,9 +160,10 @@ internal sealed class SpeechCapabilities
         }
     }
 
-    private async Task<SttOutcome> TranscribeAcquiredAsync(short[] pcm16k, int timeoutMs, CancellationToken ct, string? language)
+    private async Task<SttOutcome> TranscribeAcquiredAsync(short[] pcm16k, int timeoutMs, CancellationToken ct, string? language,
+        bool preview = false)
     {
-        try { return await InvokeTranscriptionAsync(pcm16k, timeoutMs, ct, language).ConfigureAwait(false); }
+        try { return await InvokeTranscriptionAsync(pcm16k, timeoutMs, ct, language, preview).ConfigureAwait(false); }
         finally { _recognizer.Release(); }
     }
 
@@ -170,25 +171,26 @@ internal sealed class SpeechCapabilities
     /// The listening language is a preference, not an order: a recognizer forced to one language translates speech in
     /// another. The speech decides, and the preference settles a detection that is too unsure to trust.
     /// </summary>
-    private async Task<SttOutcome> InvokeTranscriptionAsync(short[] pcm16k, int timeoutMs, CancellationToken ct, string? language)
+    private async Task<SttOutcome> InvokeTranscriptionAsync(short[] pcm16k, int timeoutMs, CancellationToken ct, string? language,
+        bool preview = false)
     {
         var preferred = language ?? _settings.SttLanguage;
         var audio = Convert.ToBase64String(Wav.Encode(pcm16k, TurnDetector.SampleRate));
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(timeoutMs);
-        var detected = await InvokeRecognizerAsync(audio, "auto", timeout.Token, ct).ConfigureAwait(false);
+        var detected = await InvokeRecognizerAsync(audio, "auto", preview, timeout.Token, ct).ConfigureAwait(false);
         if (!detected.Unsure(preferred)) return detected.Outcome;
-        var settled = await InvokeRecognizerAsync(audio, preferred, timeout.Token, ct).ConfigureAwait(false);
+        var settled = await InvokeRecognizerAsync(audio, preferred, preview, timeout.Token, ct).ConfigureAwait(false);
         return settled.Outcome.Ok ? settled.Outcome : detected.Outcome;
     }
 
     private sealed record Recognition(SttOutcome Outcome, string? Language = null, double Probability = 1)
     {
         /// <summary>
-        /// Measured on faster-whisper large-v3: speech of 0.8 s or more is detected at 0.80 or above, and the wrong
-        /// guesses on shorter scraps stay below 0.6.
+        /// Measured on faster-whisper large-v3-turbo with English and French clips: every wrong guess was on a scrap
+        /// under 0.8 s and stayed at 0.76 or below. Longer speech was always right, nearly always at 0.84 or above.
         /// </summary>
-        private const double TrustedProbability = 0.75;
+        private const double TrustedProbability = 0.8;
 
         public bool Unsure(string preferred)
             => !string.Equals(preferred, "auto", StringComparison.OrdinalIgnoreCase)
@@ -198,19 +200,21 @@ internal sealed class SpeechCapabilities
                 && HasSpeech(Outcome);
     }
 
-    private async Task<Recognition> InvokeRecognizerAsync(string audio, string language, CancellationToken budget, CancellationToken ct)
+    private async Task<Recognition> InvokeRecognizerAsync(string audio, string language, bool preview, CancellationToken budget, CancellationToken ct)
     {
+        var parameters = new Dictionary<string, object?>
+        {
+            ["audio_base64"] = audio,
+            ["language"] = language,
+            ["vad_filter"] = true,
+        };
+        if (preview) parameters["preview"] = true;
         var invocation = new EphemeralInvocation
         {
             CapabilitySlug = "stt",
             ProviderName = _settings.SttProvider,
             Authorization = _authorization,
-            Parameters = new Dictionary<string, object?>
-            {
-                ["audio_base64"] = audio,
-                ["language"] = language,
-                ["vad_filter"] = true,
-            },
+            Parameters = parameters,
         };
         EphemeralResult result;
         try { result = await _calls.InvokeEphemeralAsync(invocation, budget).ConfigureAwait(false); }

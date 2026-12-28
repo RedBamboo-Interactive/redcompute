@@ -689,6 +689,9 @@ public sealed class VoicePipelineProviderTests
         Assert.Equal("First phrase Second phrase", SpeechCapabilities.PreviewText(preview.Prefix, outcome.Segments));
         var wav = Convert.FromBase64String((string)calls.SttCalls[1].Parameters["audio_base64"]!);
         Assert.Equal((preview.EndSample - prefix.EndSample) * sizeof(short) + 44, wav.Length);
+        // Only the provisional text takes the recognizer's fast pass: the prefix is part of the final transcript.
+        Assert.False(calls.SttCalls[0].Parameters.ContainsKey("preview"));
+        Assert.Equal(true, calls.SttCalls[1].Parameters["preview"]);
     }
 
     [Fact(Timeout = 10_000)]

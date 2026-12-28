@@ -114,6 +114,13 @@ public class SttLocalProvider : IPluginProvider, ICustomEndpointProvider, IServi
             Default = true,
             Description = "Enable voice activity detection filter"
         },
+        ["preview"] = new ParameterSchema
+        {
+            Type = "boolean",
+            Required = false,
+            Default = false,
+            Description = "Fast provisional pass over unfinished speech. Runs beside a full transcription without delaying it"
+        },
         ["diarize"] = new ParameterSchema
         {
             Type = "boolean",

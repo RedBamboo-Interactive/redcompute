@@ -34,17 +34,19 @@ def bootstrap():
 bootstrap()
 
 import argparse
+import asyncio
 import base64
 import io
 import json
 import logging
+import threading
 import time
 from contextlib import asynccontextmanager
 
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
 logger = logging.getLogger("stt-server")
 
@@ -53,6 +55,14 @@ model_name = None
 device = None
 compute_type = None
 DIARIZATION_URL = os.environ.get("DIARIZATION_URL", "http://127.0.0.1:8768").rstrip("/")
+
+# Two transcriptions can run at once: one preview of an unfinished sentence, and one that somebody waits for.
+# A preview therefore never delays the transcript it announces.
+WORKERS = 2
+preview_lane = asyncio.Semaphore(1)
+final_lane = asyncio.Semaphore(1)
+DISCONNECT_POLL_SECONDS = 0.05
+CLIENT_CLOSED_REQUEST = 499
 
 AVAILABLE_MODELS = [
     {"name": "tiny", "parameters": "39M", "vram_gb": 1.0, "relative_speed": 32},
@@ -103,7 +113,7 @@ def load_model(name: str, dev: str = "cuda", comp: str = "float16"):
     global model, model_name, device, compute_type
     from faster_whisper import WhisperModel
     logger.info("Loading model '%s' on %s (%s)", name, dev, comp)
-    model = WhisperModel(name, device=dev, compute_type=comp)
+    model = WhisperModel(name, device=dev, compute_type=comp, num_workers=WORKERS)
     model_name = name
     device = dev
     compute_type = comp
@@ -203,6 +213,7 @@ async def parse_request(request: Request) -> tuple[bytes, dict]:
         "word_timestamps": bool_value(source.get("word_timestamps")) or diarize,
         "initial_prompt": source.get("initial_prompt"),
         "vad_filter": bool_value(source.get("vad_filter"), True),
+        "preview": bool_value(source.get("preview")),
         "diarize": diarize,
         "diarization_mode": source.get("diarization_mode", "offline"),
         "diarization_session_id": source.get("diarization_session_id"),
@@ -212,6 +223,10 @@ async def parse_request(request: Request) -> tuple[bytes, dict]:
         "diarization_max_speakers": int(source.get("diarization_max_speakers", 8)),
     }
     return audio_bytes, params
+
+
+# A preview is replaced within a second or two: one greedy pass, never the retries at higher temperatures.
+PREVIEW_DECODING = {"beam_size": 1, "temperature": 0.0, "condition_on_previous_text": False}
 
 
 def run_transcription(audio_bytes: bytes, params: dict):
@@ -225,6 +240,7 @@ def run_transcription(audio_bytes: bytes, params: dict):
         word_timestamps=params["word_timestamps"],
         initial_prompt=params.get("initial_prompt"),
         vad_filter=params["vad_filter"],
+        **(PREVIEW_DECODING if params["preview"] else {}),
     )
 
 
@@ -292,23 +308,18 @@ def enrich_words(segments: list[dict], diarization: dict, mode: str):
             segment["speakerIds"] = sorted(segment_speakers)
 
 
-@app.post("/transcribe")
-async def transcribe(request: Request):
-    audio_bytes, params = await parse_request(request)
+def transcribe_all(audio_bytes: bytes, params: dict, abandoned: threading.Event) -> dict | None:
+    """The whole transcription, or None when its caller left. Segments decode lazily, so it can stop between two."""
     started = time.monotonic()
     segments, info = run_transcription(audio_bytes, params)
     result_segments = []
     full_text = []
     for segment in segments:
+        if abandoned.is_set():
+            return None
         result_segments.append(format_segment(segment, params["word_timestamps"]))
         full_text.append(segment.text.strip())
-
-    diarization = None
-    if params["diarize"]:
-        diarization = await run_diarization(audio_bytes, params)
-        enrich_words(result_segments, diarization, params["diarization_mode"])
-
-    result = {
+    return {
         "text": " ".join(full_text),
         "language": info.language,
         "language_probability": round(info.language_probability, 4),
@@ -316,7 +327,33 @@ async def transcribe(request: Request):
         "processing_seconds": round(time.monotonic() - started, 3),
         "segments": result_segments,
     }
-    if diarization is not None:
+
+
+@app.post("/transcribe")
+async def transcribe(request: Request):
+    audio_bytes, params = await parse_request(request)
+    started = time.monotonic()
+
+    async with preview_lane if params["preview"] else final_lane:
+        # The caller may have given up while this waited for its turn.
+        if await request.is_disconnected():
+            return Response(status_code=CLIENT_CLOSED_REQUEST)
+        abandoned = threading.Event()
+        work = asyncio.create_task(asyncio.to_thread(transcribe_all, audio_bytes, params, abandoned))
+        try:
+            while not (await asyncio.wait({work}, timeout=DISCONNECT_POLL_SECONDS))[0]:
+                if await request.is_disconnected():
+                    abandoned.set()
+        finally:
+            abandoned.set()
+        result = await work
+    if result is None:
+        return Response(status_code=CLIENT_CLOSED_REQUEST)
+
+    if params["diarize"]:
+        diarization = await run_diarization(audio_bytes, params)
+        enrich_words(result["segments"], diarization, params["diarization_mode"])
+        result["processing_seconds"] = round(time.monotonic() - started, 3)
         result["diarization"] = diarization
     return result
 
@@ -327,9 +364,10 @@ async def transcribe_stream(request: Request):
     if params["diarize"]:
         raise HTTPException(422, "Use /transcribe for diarized output; provider streaming is session-based")
     started = time.monotonic()
-    segments, info = run_transcription(audio_bytes, params)
+    segments, info = await asyncio.to_thread(run_transcription, audio_bytes, params)
 
-    async def generate():
+    # A plain generator: Starlette iterates it on a worker thread, so decoding never blocks the server.
+    def generate():
         full_text = []
         for segment in segments:
             item = format_segment(segment, params["word_timestamps"])

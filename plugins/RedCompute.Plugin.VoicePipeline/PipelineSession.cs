@@ -534,7 +534,7 @@ internal sealed class PipelineSession
 
     private void CaptureFrame(InputTrack track, short[] frame)
     {
-        const int previewIntervalMs = 1_200;
+        const int previewIntervalMs = 800;
         var detector = track.Detector;
         bool speaking = IsSpeaking();
         var turn = detector.Feed(frame);
