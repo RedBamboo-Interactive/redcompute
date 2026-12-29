@@ -299,6 +299,55 @@ public sealed partial class TranscriptPagingTests(ITestOutputHelper output)
         Assert.True(empty.Json.GetProperty("page").GetProperty("hasLater").GetBoolean());
     }
 
+    [Theory]
+    [InlineData(CompactHistory)]
+    [InlineData(History)]
+    public async Task AroundStartsAtTheMessageAndItsCursorsReadOnBothWays(string route)
+    {
+        var rows = Enumerable.Range(1, 9)
+            .Select(id => new TestRecord(id, $"turn-{(id + 1) / 2}", $"text {id}", Role: id % 2 == 1 ? "user" : "assistant", Epoch: Epoch))
+            .ToList();
+        using var handler = new PagingHandler(rows);
+        using var recovery = new SessionRecoveryTests.Fixture("maintenance_restart");
+        await using var app = MapTranscriptApp(CreateReader(handler), recovery);
+        static long[] Ids(Reply reply) => reply.Json.GetProperty("messages").EnumerateArray()
+            .Select(message => message.GetProperty("id").GetInt64()).ToArray();
+
+        var opened = await InvokeAsync(app, route, "?limit=2&around=turn-3");
+        Assert.Equal(200, opened.Status);
+        Assert.Equal([5, 6], Ids(opened));
+        var page = opened.Json.GetProperty("page");
+        Assert.Equal("around", page.GetProperty("direction").GetString());
+        Assert.True(page.GetProperty("hasEarlier").GetBoolean());
+        Assert.True(page.GetProperty("hasLater").GetBoolean());
+
+        var later = await InvokeAsync(app, route, $"?limit=2&after={page.GetProperty("newestCursor").GetString()}");
+        Assert.Equal([7, 8], Ids(later));
+        var earlier = await InvokeAsync(app, route, $"?limit=2&before={page.GetProperty("oldestCursor").GetString()}");
+        Assert.Equal([3, 4], Ids(earlier));
+
+        var first = await InvokeAsync(app, route, "?limit=2&around=turn-1");
+        Assert.Equal([1, 2], Ids(first));
+        Assert.False(first.Json.GetProperty("page").GetProperty("hasEarlier").GetBoolean());
+
+        var unknown = await InvokeAsync(app, route, "?around=elsewhere");
+        Assert.Equal(404, unknown.Status);
+        Assert.Equal("message_not_found", unknown.Json.GetProperty("error").GetString());
+        var both = await InvokeAsync(app, route, $"?around=turn-1&after={page.GetProperty("newestCursor").GetString()}");
+        Assert.Equal(400, both.Status);
+    }
+
+    [Fact]
+    public async Task AroundIsDeniedBeforeTheMessageIsLookedUp()
+    {
+        using var handler = new PagingHandler([Record(1, "turn")]) { Confidential = true };
+        using var recovery = new SessionRecoveryTests.Fixture("maintenance_restart");
+        await using var app = MapTranscriptApp(CreateReader(handler), recovery);
+        var denied = await InvokeAsync(app, CompactHistory, "?around=elsewhere", subject: "stranger");
+        Assert.Equal("not_found", denied.Json.GetProperty("error").GetString());
+        Assert.Equal(0, handler.RawRequests);
+    }
+
     [Fact]
     public async Task CompactDetailServesExactSlicesAndDownloadAndKeepsMediaAndSettledQuestionPayloads()
     {

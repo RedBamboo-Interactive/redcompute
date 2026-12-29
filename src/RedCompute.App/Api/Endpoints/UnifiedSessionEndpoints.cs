@@ -1013,8 +1013,9 @@ public static partial class UnifiedSessionEndpoints
 
             var before = ctx.Request.Query["before"].FirstOrDefault();
             var after = ctx.Request.Query["after"].FirstOrDefault();
-            if (!string.IsNullOrWhiteSpace(before) && !string.IsNullOrWhiteSpace(after))
-                return Error(400, "invalid_pagination", "before and after are mutually exclusive");
+            var around = ctx.Request.Query["around"].FirstOrDefault();
+            if (new[] { before, after, around }.Count(value => !string.IsNullOrWhiteSpace(value)) > 1)
+                return Error(400, "invalid_pagination", "before, after and around are mutually exclusive");
 
             var limit = RedLeafSessionReader.MaxTranscriptPageLimit;
             var requestedLimit = ctx.Request.Query["limit"].FirstOrDefault();
@@ -1039,6 +1040,10 @@ public static partial class UnifiedSessionEndpoints
                     cursor = TranscriptPageCursorCodec.Decode(
                         after, info.Id, epoch, TranscriptPageCursorEdge.Newest, compact);
                 }
+                else if (!string.IsNullOrWhiteSpace(around))
+                {
+                    direction = "around";
+                }
             }
             catch (TranscriptPageCursorException ex)
             {
@@ -1054,6 +1059,19 @@ public static partial class UnifiedSessionEndpoints
             {
                 var beforeId = direction == "before" ? cursor?.RecordId : null;
                 var afterId = direction == "after" ? cursor?.RecordId : null;
+                if (direction == "around")
+                {
+                    var first = await _artifactIndex.FirstRecordIdAsync(
+                        info.Id, _redLeafReader.CurrentEpoch(info.Provider, info.Id),
+                        (afterRecordId, token) => _redLeafReader.GetTranscriptPageAsync(
+                            entityId, info.Id, RedLeafSessionReader.MaxTranscriptPageLimit,
+                            beforeRecordId: null, afterRecordId: afterRecordId, token),
+                        around!, ct, info.ProjectPath);
+                    if (first is not { } firstRecordId)
+                        return Error(404, "message_not_found", "The transcript doesn't hold this message");
+                    // Reading strictly after the record before it starts the page at the message itself.
+                    afterId = firstRecordId - 1;
+                }
                 if (compact)
                 {
                     session = WithLiveCapabilities(info);
@@ -1095,6 +1113,9 @@ public static partial class UnifiedSessionEndpoints
             }
 
             var visible = compact ? page.Messages : _redLeafReader.ProjectEpoch(info.Provider, info.Id, page.Messages);
+            // A rolled back message can still be indexed: its page would start at what follows it.
+            if (direction == "around" && !visible.Any(message => message.MessageUid == around))
+                return Error(404, "message_not_found", "The transcript doesn't hold this message");
             // The range describes these records and nothing else: the shared pager verifies it.
             var (fromSequence, throughSequence) = TranscriptPageSequenceRange(visible, epoch);
             var response = new TranscriptPageResponse
@@ -1127,6 +1148,7 @@ public static partial class UnifiedSessionEndpoints
             .WithParam("limit", "integer", description: "Soft mapped-message target, clamped to 1..500; a complete boundary UID may expand the response", defaultValue: 500, location: ParamLocation.Query)
             .WithParam("before", "string", description: "Opaque oldest-edge cursor returned by a previous page", location: ParamLocation.Query)
             .WithParam("after", "string", description: "Opaque newest-edge cursor returned by a previous page", location: ParamLocation.Query)
+            .WithParam("around", "string", description: "A messageUid: the page starts at that message, with both cursors to read on from there. 404 message_not_found when the current transcript doesn't hold it", location: ParamLocation.Query)
             .WithResponse(TranscriptPageResponseSchema);
 
         MapSessionRead(endpoints, "/ai-session/sessions/{id}/artifacts",
@@ -4643,7 +4665,7 @@ public static partial class UnifiedSessionEndpoints
                 {
                     epoch = new { type = "string" },
                     projection = new { type = "string", @enum = new[] { "compact-v1" }, description = "Present on the compact transcript route" },
-                    direction = new { type = "string", @enum = new[] { "newest", "before", "after" } },
+                    direction = new { type = "string", @enum = new[] { "newest", "before", "after", "around" } },
                     oldestCursor = new { type = new[] { "string", "null" } },
                     newestCursor = new { type = new[] { "string", "null" } },
                     hasEarlier = new { type = "boolean" },

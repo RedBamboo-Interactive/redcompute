@@ -141,6 +141,8 @@ internal sealed class SessionArtifactIndex
         public string? ProjectPath { get; set; }
         public SessionArtifactAccumulator Accumulator { get; set; } = new();
         public SessionOutlineAccumulator Outline { get; set; } = new();
+        /// <summary>The first record of each message, so a page can open at one.</summary>
+        public Dictionary<string, long> FirstRecordIds { get; } = new(StringComparer.Ordinal);
         public long WatermarkRecordId { get; set; }
         public long LastSequence { get; set; } = long.MinValue;
         public long ThroughSequence { get; set; }
@@ -177,6 +179,16 @@ internal sealed class SessionArtifactIndex
         => ReadAsync(sessionId, epoch, read,
             state => new SessionOutlineSnapshot(state.ThroughSequence, state.Outline.Items()), ct, projectPath);
 
+    /// <summary>
+    /// Bring the session's index up to date with the canonical records, then find the first record of a
+    /// message; null when this epoch doesn't hold it.
+    /// </summary>
+    public Task<long?> FirstRecordIdAsync(
+        string sessionId, string epoch, ArtifactRecordReader read, string messageUid, CancellationToken ct,
+        string? projectPath = null)
+        => ReadAsync(sessionId, epoch, read,
+            state => state.FirstRecordIds.TryGetValue(messageUid, out var id) ? id : (long?)null, ct, projectPath);
+
     private async Task<T> ReadAsync<T>(
         string sessionId, string epoch, ArtifactRecordReader read, Func<State, T> answer, CancellationToken ct,
         string? projectPath)
@@ -207,6 +219,7 @@ internal sealed class SessionArtifactIndex
         state.Epoch = epoch;
         state.Accumulator = new SessionArtifactAccumulator();
         state.Outline = new SessionOutlineAccumulator();
+        state.FirstRecordIds.Clear();
         state.WatermarkRecordId = 0;
         state.LastSequence = long.MinValue;
         state.ThroughSequence = 0;
@@ -238,6 +251,8 @@ internal sealed class SessionArtifactIndex
                 var candidates = SessionArtifactExtractor.Extract(message, state.ProjectPath);
                 state.Accumulator.Add(message, candidates);
                 state.Outline.Add(message, candidates);
+                if (!string.IsNullOrWhiteSpace(message.MessageUid))
+                    state.FirstRecordIds.TryAdd(message.MessageUid, message.Id);
                 if (message.Sequence is { } sequence)
                 {
                     state.LastSequence = Math.Max(state.LastSequence, sequence);
