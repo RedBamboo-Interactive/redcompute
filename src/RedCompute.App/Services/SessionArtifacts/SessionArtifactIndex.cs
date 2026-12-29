@@ -127,7 +127,7 @@ internal sealed record SessionArtifactSnapshot(long ThroughSequence, IReadOnlyLi
 internal delegate Task<TranscriptPageReadResult> ArtifactRecordReader(long afterRecordId, CancellationToken ct);
 
 /// <summary>
-/// In-process artifact index per (sessionId, epoch). Nothing is persisted: a cold scan walks the
+/// In-process artifact index and outline per (sessionId, epoch), fed by one scan. Nothing is persisted: a cold scan walks the
 /// canonical records once, later requests extend it from a record watermark. Bounded by LRU.
 /// </summary>
 internal sealed class SessionArtifactIndex
@@ -140,6 +140,7 @@ internal sealed class SessionArtifactIndex
         public string Epoch { get; set; } = epoch;
         public string? ProjectPath { get; set; }
         public SessionArtifactAccumulator Accumulator { get; set; } = new();
+        public SessionOutlineAccumulator Outline { get; set; } = new();
         public long WatermarkRecordId { get; set; }
         public long LastSequence { get; set; } = long.MinValue;
         public long ThroughSequence { get; set; }
@@ -163,9 +164,22 @@ internal sealed class SessionArtifactIndex
     }
 
     /// <summary>Bring the session's index up to date with the canonical records, then answer the filter.</summary>
-    public async Task<SessionArtifactSnapshot> QueryAsync(
+    public Task<SessionArtifactSnapshot> QueryAsync(
         string sessionId, string epoch, ArtifactRecordReader read, SessionArtifactFilter filter, CancellationToken ct,
         string? projectPath = null)
+        => ReadAsync(sessionId, epoch, read, state => new SessionArtifactSnapshot(
+            state.ThroughSequence,
+            state.Accumulator.Query(filter.Kinds, filter.Origins, filter.SinceSequence)), ct, projectPath);
+
+    /// <summary>Bring the session's index up to date with the canonical records, then list what the person wrote.</summary>
+    public Task<SessionOutlineSnapshot> OutlineAsync(
+        string sessionId, string epoch, ArtifactRecordReader read, CancellationToken ct, string? projectPath = null)
+        => ReadAsync(sessionId, epoch, read,
+            state => new SessionOutlineSnapshot(state.ThroughSequence, state.Outline.Items()), ct, projectPath);
+
+    private async Task<T> ReadAsync<T>(
+        string sessionId, string epoch, ArtifactRecordReader read, Func<State, T> answer, CancellationToken ct,
+        string? projectPath)
     {
         var state = Acquire(sessionId, epoch);
         await state.Gate.WaitAsync(ct);
@@ -180,9 +194,7 @@ internal sealed class SessionArtifactIndex
             }
 
             await ExtendAsync(state, epoch, read, ct);
-            return new SessionArtifactSnapshot(
-                state.ThroughSequence,
-                state.Accumulator.Query(filter.Kinds, filter.Origins, filter.SinceSequence));
+            return answer(state);
         }
         finally
         {
@@ -194,6 +206,7 @@ internal sealed class SessionArtifactIndex
     {
         state.Epoch = epoch;
         state.Accumulator = new SessionArtifactAccumulator();
+        state.Outline = new SessionOutlineAccumulator();
         state.WatermarkRecordId = 0;
         state.LastSequence = long.MinValue;
         state.ThroughSequence = 0;
@@ -222,7 +235,9 @@ internal sealed class SessionArtifactIndex
 
             foreach (var message in page.Messages)
             {
-                state.Accumulator.Add(message, SessionArtifactExtractor.Extract(message, state.ProjectPath));
+                var candidates = SessionArtifactExtractor.Extract(message, state.ProjectPath);
+                state.Accumulator.Add(message, candidates);
+                state.Outline.Add(message, candidates);
                 if (message.Sequence is { } sequence)
                 {
                     state.LastSequence = Math.Max(state.LastSequence, sequence);

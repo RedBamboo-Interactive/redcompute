@@ -90,14 +90,19 @@ public static class SessionArtifactExtractor
 
     // ── text ────────────────────────────────────────────────────────────────
 
-    private static void ExtractText(UnifiedMessageRecord record, List<ArtifactCandidate> found)
+    /// <summary>What the chat shows of a text record: its content without the machine-facing envelopes.</summary>
+    internal static string VisibleText(UnifiedMessageRecord record)
     {
         var content = record.Content;
-        if (string.IsNullOrWhiteSpace(content)) return;
-
+        if (string.IsNullOrWhiteSpace(content)) return "";
         if (record.Role == "user")
             content = NovaPrior.Replace(NovaContext.Replace(content, ""), "");
-        content = TaskNotification.Replace(NovaEvent.Replace(content, ""), "");
+        return TaskNotification.Replace(NovaEvent.Replace(content, ""), "");
+    }
+
+    private static void ExtractText(UnifiedMessageRecord record, List<ArtifactCandidate> found)
+    {
+        var content = VisibleText(record);
         if (string.IsNullOrWhiteSpace(content)) return;
 
         var origin = record.Role == "user" ? ArtifactOrigins.UserText : ArtifactOrigins.AssistantText;

@@ -1230,6 +1230,58 @@ public static partial class UnifiedSessionEndpoints
             .WithParam("cursor", "string", description: "Opaque cursor returned in page.nextCursor", location: ParamLocation.Query)
             .WithResponse(ArtifactsResponseSchema);
 
+        MapSessionRead(endpoints, "/ai-session/sessions/{id}/outline",
+            "The messages a person wrote in the session, oldest first, each with a short preview, its images, and how many steps of work and words of text followed it. " +
+            "Agent notes, host events and task notifications are left out",
+            async (HttpContext ctx, string id) =>
+        {
+            UnifiedSessionInfo? info;
+            string? entityId;
+            try
+            {
+                (info, entityId) = await _redLeafReader!.GetSessionInfoAsync(id);
+            }
+            catch (Exception ex) when (!ctx.RequestAborted.IsCancellationRequested)
+            {
+                return Error(503, "redleaf_unavailable", $"RedLeaf is required for session reads: {ex.Message}");
+            }
+
+            if (info == null || entityId == null)
+                return Error(404, "not_found", $"Session '{id}' not found");
+            if (!CanReadSession(ctx, info))
+                return ComputeResourceAccess.SessionDenied(info);
+
+            var epoch = _redLeafReader!.CurrentEpoch(info.Provider, info.Id);
+            try
+            {
+                var snapshot = await _artifactIndex.OutlineAsync(
+                    info.Id, epoch,
+                    (afterRecordId, ct) => _redLeafReader.GetTranscriptPageAsync(
+                        entityId, info.Id, RedLeafSessionReader.MaxTranscriptPageLimit,
+                        beforeRecordId: null, afterRecordId: afterRecordId, ct),
+                    ctx.RequestAborted,
+                    info.ProjectPath);
+                return Results.Json(new SessionOutlinePage
+                {
+                    SessionId = info.Id, Epoch = epoch, ThroughSequence = snapshot.ThroughSequence, Items = snapshot.Items,
+                });
+            }
+            catch (TranscriptPageTooLargeException ex)
+            {
+                log(
+                    $"Outline scan rejected for {info.Provider}/{info.Id}: " +
+                    $"boundaryRecords={ex.RecordCount}, boundaryInlineBytes={ex.InlineBytes}",
+                    null);
+                return Error(413, "transcript_message_too_large", ex.Message);
+            }
+            catch (Exception ex) when (!ctx.RequestAborted.IsCancellationRequested)
+            {
+                return Error(503, "redleaf_unavailable", $"RedLeaf is required for session reads: {ex.Message}");
+            }
+        })
+            .WithParam("id", "string", required: true, location: ParamLocation.Path, description: "Session id")
+            .WithResponse(OutlineResponseSchema);
+
         MapSessionRead(endpoints, "/ai-session/sessions/search",
             "Search sessions by title and by user and assistant transcript text (never thinking, tool calls or tool output), newest first. " +
             "Served from RedLeaf's search indexes in two bounded queries (at most 100 title and 100 transcript candidates), filtered by the caller's read access. " +
@@ -4499,6 +4551,38 @@ public static partial class UnifiedSessionEndpoints
                 },
             },
             page = new { type = "object", properties = new { nextCursor = new { type = "string", nullable = true } } },
+        },
+    };
+
+    private static readonly object OutlineResponseSchema = new
+    {
+        type = "object",
+        required = new[] { "sessionId", "epoch", "throughSequence", "items" },
+        properties = new
+        {
+            sessionId = new { type = "string" },
+            epoch = new { type = "string" },
+            throughSequence = new { type = "integer" },
+            items = new
+            {
+                type = "array",
+                items = new
+                {
+                    type = "object",
+                    required = new[] { "sequence", "timestamp", "preview", "images", "imageCount", "steps", "words" },
+                    properties = new
+                    {
+                        messageUid = new { type = "string", nullable = true },
+                        sequence = new { type = "integer" },
+                        timestamp = new { type = "string", format = "date-time" },
+                        preview = new { type = "string", description = "Start of the message on one line, at most 200 characters; empty when it holds only attachments" },
+                        images = new { type = "array", items = new { type = "string" }, description = "Targets of its first images, at most 3" },
+                        imageCount = new { type = "integer", description = "All the images it holds" },
+                        steps = new { type = "integer", description = "Tool calls made before the person's next message" },
+                        words = new { type = "integer", description = "Words of assistant text written before the person's next message" },
+                    },
+                },
+            },
         },
     };
 

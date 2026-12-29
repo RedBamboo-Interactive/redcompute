@@ -29,6 +29,7 @@ public sealed class SessionArtifactEndpointTests
         private readonly SessionRecoveryTests.Fixture _fixture = new("maintenance_restart");
         private readonly WebApplication _app;
         private readonly RouteEndpoint _endpoint;
+        private readonly RouteEndpoint _outline;
         public List<Row> Rows { get; } = [];
         public bool Exists { get; set; } = true;
         public bool Confidential { get; set; }
@@ -41,25 +42,32 @@ public sealed class SessionArtifactEndpointTests
             UnifiedSessionEndpoints.Map(new EndpointRegistry(_app), new CapabilityRegistry(), new NullJobs(),
                 (_, _) => { }, _fixture.Config, redLeafReader: Reader(), attachmentStore: _fixture.Attachments,
                 inputQueue: _fixture.Service());
-            _endpoint = ((IEndpointRouteBuilder)_app).DataSources.SelectMany(source => source.Endpoints)
+            RouteEndpoint Get(string route) => ((IEndpointRouteBuilder)_app).DataSources.SelectMany(source => source.Endpoints)
                 .OfType<RouteEndpoint>()
-                .Single(item => item.RoutePattern.RawText == "/ai-session/sessions/{id}/artifacts"
+                .Single(item => item.RoutePattern.RawText == route
                     && item.Metadata.GetMetadata<HttpMethodMetadata>()!.HttpMethods.Contains("GET"));
+            _endpoint = Get("/ai-session/sessions/{id}/artifacts");
+            _outline = Get("/ai-session/sessions/{id}/outline");
         }
 
-        public async Task<(int Status, JsonElement Body)> GetAsync(string user, string query = "", string id = SessionId)
+        public Task<(int Status, JsonElement Body)> GetAsync(string user, string query = "", string id = SessionId)
+            => SendAsync(_endpoint, user, query, id);
+
+        public Task<(int Status, JsonElement Body)> GetOutlineAsync(string user) => SendAsync(_outline, user, "", SessionId);
+
+        private async Task<(int Status, JsonElement Body)> SendAsync(RouteEndpoint endpoint, string user, string query, string id)
         {
             var context = new DefaultHttpContext
             {
                 RequestServices = _app.Services,
                 User = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", user)], "signed")),
             };
-            context.SetEndpoint(_endpoint);
+            context.SetEndpoint(endpoint);
             context.Request.Method = "GET";
             context.Request.QueryString = new QueryString(query);
             context.Request.RouteValues["id"] = id;
             context.Response.Body = new MemoryStream();
-            await _endpoint.RequestDelegate!(context);
+            await endpoint.RequestDelegate!(context);
             context.Response.Body.Position = 0;
             var text = await new StreamReader(context.Response.Body).ReadToEndAsync();
             return (context.Response.StatusCode, text.Length == 0 ? default : JsonSerializer.Deserialize<JsonElement>(text));
@@ -152,6 +160,27 @@ public sealed class SessionArtifactEndpointTests
             new Row(3, "assistant", "text", "Done: ![chart](/api/assets/chart1.png) and [spec](https://spec.example.com/)"),
         ]);
         return harness;
+    }
+
+    [Fact]
+    public async Task Outline_has_the_transcripts_access_rules_and_lists_what_the_person_wrote()
+    {
+        await using var harness = WithTranscript();
+        Assert.Equal(403, (await harness.GetOutlineAsync("intruder")).Status);
+        harness.Confidential = true;
+        Assert.Equal(404, (await harness.GetOutlineAsync("intruder")).Status);
+        Assert.Equal(0, harness.StreamRequests);
+
+        var (status, body) = await harness.GetOutlineAsync("owner");
+        Assert.Equal(200, status);
+        Assert.Equal(3, body.GetProperty("throughSequence").GetInt64());
+        var item = Assert.Single(body.GetProperty("items").EnumerateArray());
+        Assert.Equal("uid-1", item.GetProperty("messageUid").GetString());
+        Assert.Equal("/ai-session/input-attachments/a1", item.GetProperty("images")[0].GetString());
+        Assert.Equal(4, item.GetProperty("words").GetInt32());
+
+        harness.Exists = false;
+        Assert.Equal(404, (await harness.GetOutlineAsync("owner")).Status);
     }
 
     [Fact]
