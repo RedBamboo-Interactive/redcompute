@@ -64,6 +64,20 @@ public sealed class SessionOutlineTests
     }
 
     [Fact]
+    public async Task A_continuation_or_retry_RedCompute_wrote_is_not_a_message_but_its_work_still_counts()
+    {
+        Add("user", "Run it overnight", attachmentsJson: """{"metadata":{"source":"user-message"}}""");
+        Add("user", "<restart-continuation>Carry on</restart-continuation>", attachmentsJson: """{"metadata":{"source":"restart-continuation"}}""");
+        Add("assistant", null, "tool_use");
+        Add("user", "<transient-retry>Again</transient-retry>", attachmentsJson: """{"metadata":{"source":"transient-retry"}}""");
+        Add("assistant", null, "tool_use");
+        Add("user", "What does <restart-continuation> mean?", attachmentsJson: "not json");
+
+        Assert.Equal([("Run it overnight", 2), ("What does <restart-continuation> mean?", 0)],
+            (await OutlineAsync()).Select(item => (item.Preview, item.Steps)));
+    }
+
+    [Fact]
     public async Task Lists_the_first_images_counts_them_all_and_bounds_the_preview()
     {
         var attachments = string.Join(",", Enumerable.Range(1, 3).Select(i =>

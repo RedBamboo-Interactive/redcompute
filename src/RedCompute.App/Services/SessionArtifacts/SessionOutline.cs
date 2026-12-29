@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using RedCompute.Core.Sessions;
 
@@ -29,8 +30,9 @@ public sealed class SessionOutlinePage
 internal sealed record SessionOutlineSnapshot(long ThroughSequence, IReadOnlyList<SessionOutlineItem> Items);
 
 /// <summary>
-/// Folds canonical records into the outline. Notes from other agents, host events and task notifications
-/// arrive as user records too, but no person wrote them: they neither open an item nor count as text.
+/// Folds canonical records into the outline. Notes from other agents, host events, task notifications and
+/// RedCompute's own continuations and retries arrive as user records too, but no person wrote them: they
+/// neither open an item nor count as text.
 /// </summary>
 internal sealed partial class SessionOutlineAccumulator
 {
@@ -54,6 +56,7 @@ internal sealed partial class SessionOutlineAccumulator
         switch (record.EventType)
         {
             case "text" when record.Role == "user" && record.ParentToolUseId is null:
+                if (IsServiceInput(record)) return;
                 var text = Preview(SessionArtifactExtractor.VisibleText(record));
                 var images = candidates.Where(candidate => candidate.Kind == ArtifactKinds.Image)
                     .Select(candidate => candidate.Target).ToList();
@@ -84,6 +87,21 @@ internal sealed partial class SessionOutlineAccumulator
         Steps = entry.Steps,
         Words = entry.Words,
     }).ToList();
+
+    /// <summary>An input RedCompute wrote into the session itself, by the source it stamped on it.</summary>
+    private static bool IsServiceInput(UnifiedMessageRecord record)
+    {
+        if (string.IsNullOrWhiteSpace(record.AttachmentsJson)) return false;
+        try
+        {
+            using var json = JsonDocument.Parse(record.AttachmentsJson);
+            return json.RootElement.ValueKind == JsonValueKind.Object
+                && json.RootElement.TryGetProperty("metadata", out var metadata) && metadata.ValueKind == JsonValueKind.Object
+                && metadata.TryGetProperty("source", out var source) && source.ValueKind == JsonValueKind.String
+                && source.GetString() is RestartContinuations.Trigger or TransientTurnRetries.Trigger;
+        }
+        catch (JsonException) { return false; }
+    }
 
     private static string Preview(string text)
     {
