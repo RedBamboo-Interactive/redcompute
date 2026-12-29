@@ -196,7 +196,12 @@ public sealed class CodexProviderRetryTests
 
         public string? SteeringTurn => _service.GetExactSteeringTurn("session-1");
 
-        public void Start(string id) => Notify("turn/started", new { turn = new { id } });
+        public void Start(string id)
+        {
+            // Sending the message that starts a turn records the model it runs on.
+            _sessionType.GetProperty("TurnModel")!.SetValue(_session, Info.Model);
+            Notify("turn/started", new { turn = new { id } });
+        }
 
         public bool SetInference(string? model, string? effort) => _service.TrySetInferenceSettings("session-1", model, effort);
 

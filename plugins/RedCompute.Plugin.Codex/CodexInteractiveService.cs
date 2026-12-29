@@ -1753,6 +1753,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
                 info.CompactionCount = count + 1;
             // The next request misses; ApplyUsage replaces the usage, and with it this mark, when it is observed.
             info.PromptCache = PromptCacheInvalidations.Mark(info.PromptCache, PromptCacheInvalidations.Compacted);
+            // The last request's size is gone, and the next one's is unknown until its usage arrives.
+            info.ContextTokens = null;
         }
         return true;
     }

@@ -3346,6 +3346,9 @@ public partial class ClaudeSessionService
         if (info.CompactionCount is { } count)
             info.CompactionCount = count + 1;
         info.PromptCache = PromptCacheInvalidations.Mark(info.PromptCache, PromptCacheInvalidations.Compacted);
+        // The last request's size is gone and the next one's is unknown: the boundary's post_tokens
+        // leaves out the system prompt, the tools and the files the CLI attaches again.
+        info.ContextTokens = null;
         PersistSessionRecord(info);
     }
 
@@ -4764,8 +4767,19 @@ public partial class ClaudeSessionService
         msg.TryGetProperty("usage", out var usage);
         session.LatestPromptCacheRequest = ReadPromptCacheCounts(usage);
         var previousRequestAt = session.Info.PromptCache?.LastRequestAt;
+        var endsInvalidation = session.Info.PromptCache?.InvalidatedBy is not null;
         session.Info.PromptCache = ObservePromptCacheRequest(session.Info.PromptCache, usage, DateTimeOffset.UtcNow);
         ReportPromptCacheRequest(session, previousRequestAt);
+        UpdateContextTokens(usage, session);
+        // The invalidation was stored and shown when it happened, and the rest of the turn can take
+        // an hour: its end, and the new context size, cannot wait for the turn's result.
+        if (!endsInvalidation) return;
+        PersistSessionRecord(session.Info);
+        SessionUpdated?.Invoke(session.Info);
+    }
+
+    private void UpdateContextTokens(JsonElement usage, ManagedSession session)
+    {
         if (usage.ValueKind != JsonValueKind.Object) return;
 
         var input = usage.TryGetProperty("input_tokens", out var it) ? it.GetInt32() : 0;

@@ -192,6 +192,41 @@ public sealed class ClaudeCompactionTests : IDisposable
         Assert.True(next.LastRequestAt >= warm.LastRequestAt);
     }
 
+    // 2026-12-29 (91d050e21bc3): the badge said the next message would rewrite 412k tokens, the size
+    // before the compaction, and still said it half an hour and dozens of requests later.
+    [Fact]
+    public async Task A_compaction_drops_the_old_context_size_and_the_next_request_stores_and_publishes_the_new_one()
+    {
+        var (service, store, live, id) = await StartTurn();
+        Feed(service, id, MessageStart(read: 408_000, written: 3_621, oneHour: 3_621));
+        Assert.Equal(411_624, service.GetSessionInfo(id)!.ContextTokens);
+
+        Feed(service, id, Status("compacting"), Status(null, compactResult: "success"), Boundary("auto", 419_241, 31_558));
+        Assert.Null(service.GetSessionInfo(id)!.ContextTokens);
+        Assert.Null(store.FindSession(id)!.ContextTokens);
+        Assert.Equal(PromptCacheInvalidations.Compacted, store.FindSession(id)!.PromptCache!.InvalidatedBy);
+
+        var published = new List<(int? ContextTokens, string? InvalidatedBy)>();
+        service.SessionUpdated += info => published.Add((info.ContextTokens, info.PromptCache?.InvalidatedBy));
+        var events = live.Count;
+
+        // A subagent's request says nothing of this context.
+        Feed(service, id, MessageStart(read: 100, written: 0, parentToolUseId: "toolu_agent"));
+        Assert.Empty(published);
+        Assert.Null(store.FindSession(id)!.ContextTokens);
+
+        Feed(service, id, MessageStart(read: 21_180, written: 57_917, oneHour: 57_917));
+        Assert.Equal((79_100, null), Assert.Single(published));
+        Assert.Equal(79_100, store.FindSession(id)!.ContextTokens);
+        Assert.Null(store.FindSession(id)!.PromptCache!.InvalidatedBy);
+
+        // Later requests of the turn wait for its result, as before.
+        Feed(service, id, MessageStart(read: 79_097, written: 5_779, oneHour: 5_779));
+        Assert.Single(published);
+        // Metadata only: no transcript event.
+        Assert.Equal(events, live.Count);
+    }
+
     [Fact]
     public void A_transcript_counts_its_main_chain_boundaries_only()
     {

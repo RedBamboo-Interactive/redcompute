@@ -98,6 +98,12 @@ public class UnifiedSessionInfo
     /// </summary>
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.Never)]
     public int? CompactionCount { get; set; }
+    /// <summary>
+    /// What the latest main-loop request sent, cached or not. Null until one is observed, and again
+    /// after a compaction or a model change until the next request. Written even when null, so a live
+    /// client drops the old size: the contract is <c>number | null</c>.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.Never)]
     public int? ContextTokens { get; set; }
     public int? ContextWindow { get; set; }
     public string? Effort { get; set; }

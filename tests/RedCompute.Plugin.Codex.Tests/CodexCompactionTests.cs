@@ -23,11 +23,13 @@ public sealed class CodexCompactionTests
         harness.Info.ThreadId = "thread-1";
         harness.Info.CompactionCount = 0;
         harness.Info.PromptCache = new PromptCacheUsage(new(1000, 900), LatestRequest: new(500, 450));
+        harness.Info.ContextTokens = 240_000;
         harness.Start("turn-1");
 
         harness.Notify("item/started", Item("item/started", "c-1"));
         Assert.Equal(0, harness.Info.CompactionCount);
         Assert.Null(harness.Info.PromptCache!.InvalidatedBy);
+        Assert.Equal(240_000, harness.Info.ContextTokens);
 
         harness.Notify("item/completed", Item("item/completed", "c-1"));
         Assert.Equal(1, harness.Info.CompactionCount);
@@ -36,6 +38,9 @@ public sealed class CodexCompactionTests
         Assert.Equal(1, harness.Store.FindSession("session-1")!.CompactionCount);
         Assert.Equal(1, harness.Read().CompactionCount);
         Assert.Equal(PromptCacheInvalidations.Compacted, harness.Read().PromptCache!.InvalidatedBy);
+        // The size before the compaction is not what the next request sends.
+        Assert.Null(harness.Info.ContextTokens);
+        Assert.Null(harness.Store.FindSession("session-1")!.ContextTokens);
 
         // Delivered again, it is the same compaction; another thread's (a sub-agent's) is not this session's.
         harness.Notify("item/completed", Item("item/completed", "c-1"));
@@ -60,6 +65,7 @@ public sealed class CodexCompactionTests
             },
         });
         Assert.Null(harness.Info.PromptCache!.InvalidatedBy);
+        Assert.Equal(1010, harness.Info.ContextTokens);
         Assert.Equal(2, harness.Info.CompactionCount);
     }
 
