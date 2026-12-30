@@ -6,7 +6,9 @@ namespace RedCompute.App.Services;
 /// <summary>
 /// Serializes incompatible accelerator work and performs just-in-time release of
 /// idle, explicitly registered residents when the requested residency class changes.
-/// A completed lease leaves its residency warm for the next same-class job.
+/// A completed lease leaves its residency warm for the next same-class job, until the
+/// accelerator has had no lease for <see cref="IdleReleaseAfter"/>: then its residents are
+/// released once, under the same gate, and nothing more happens until the next lease ends.
 /// <para>
 /// Gates are keyed by node-qualified ids (<c>&lt;node&gt;/cuda:0</c>): an accelerator belongs to one
 /// machine. A configured id without a node is this node's, so ComfyUI's and OpenCode's
@@ -21,15 +23,23 @@ public sealed class AcceleratorAdmissionCoordinator : IAcceleratorAdmissionCoord
         public object Sync { get; } = new();
         public Dictionary<Guid, AcceleratorResidentRegistration> Registrations { get; } = [];
         public string? ResidencyClass { get; set; }
+        public ITimer? IdleTimer { get; set; }
+        /// <summary>Which idle wait is current; a timer callback from an earlier one does nothing.</summary>
+        public long IdleWait { get; set; }
+        public bool IdleRefusalLogged { get; set; }
     }
+
+    internal static readonly TimeSpan IdleReleaseAfter = TimeSpan.FromMinutes(10);
 
     private readonly ConcurrentDictionary<string, AcceleratorState> _accelerators =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly Action<string> _log;
     private readonly string _nodeId;
+    private readonly TimeProvider _clock;
 
-    public AcceleratorAdmissionCoordinator(Action<string>? log = null, string? nodeId = null)
+    public AcceleratorAdmissionCoordinator(Action<string>? log = null, string? nodeId = null, TimeProvider? clock = null)
     {
+        _clock = clock ?? TimeProvider.System;
         _log = log ?? (_ => { });
         _nodeId = string.IsNullOrWhiteSpace(nodeId) ? INodeRegistry.LocalAlias : nodeId;
     }
@@ -53,6 +63,8 @@ public sealed class AcceleratorAdmissionCoordinator : IAcceleratorAdmissionCoord
         var token = Guid.NewGuid();
         lock (state.Sync)
             state.Registrations[token] = registration;
+        // A backend can outlive RedCompute with its models still loaded, so the first wait starts here.
+        StartIdleWait(state);
         return new Registration(() =>
         {
             lock (state.Sync)
@@ -77,14 +89,9 @@ public sealed class AcceleratorAdmissionCoordinator : IAcceleratorAdmissionCoord
                 AcceleratorResidentRegistration[] releases;
                 lock (state.Sync)
                 {
-                    // Several capabilities can share one backend (for example image and
-                    // music through one ComfyUI process). Release each participant once.
-                    releases = state.Registrations.Values
+                    releases = OnePerParticipant(state.Registrations.Values
                         .Where(r => !string.Equals(r.ResidencyClass, workload.ResidencyClass,
-                            StringComparison.OrdinalIgnoreCase))
-                        .GroupBy(r => r.ParticipantId, StringComparer.OrdinalIgnoreCase)
-                        .Select(group => group.Last())
-                        .ToArray();
+                            StringComparison.OrdinalIgnoreCase)));
                 }
 
                 foreach (var resident in releases)
@@ -104,25 +111,103 @@ public sealed class AcceleratorAdmissionCoordinator : IAcceleratorAdmissionCoord
                 state.ResidencyClass = workload.ResidencyClass;
             }
 
-            return new Lease(state.Gate);
+            return new Lease(() => EndUse(state));
         }
         catch
         {
-            state.Gate.Release();
+            EndUse(state);
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Several capabilities can share one backend (for example image and music through one
+    /// ComfyUI process). Release each participant once.
+    /// </summary>
+    private static AcceleratorResidentRegistration[] OnePerParticipant(
+        IEnumerable<AcceleratorResidentRegistration> registrations)
+        => registrations
+            .GroupBy(r => r.ParticipantId, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.Last())
+            .ToArray();
+
+    /// <summary>Starts the idle wait, then frees the gate: whoever takes it next ends its use after this wait began.</summary>
+    private void EndUse(AcceleratorState state)
+    {
+        StartIdleWait(state);
+        state.Gate.Release();
+    }
+
+    private void StartIdleWait(AcceleratorState state)
+    {
+        lock (state.Sync)
+        {
+            state.IdleTimer?.Dispose();
+            state.IdleTimer = null;
+            var wait = ++state.IdleWait;
+            if (state.Registrations.Count == 0) return;
+            state.IdleTimer = _clock.CreateTimer(
+                _ => DetachedWork.Start(() => ReleaseIdleResidentsAsync(state, wait)),
+                null, IdleReleaseAfter, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    private async Task ReleaseIdleResidentsAsync(AcceleratorState state, long wait)
+    {
+        // In use: the end of that use starts a new wait.
+        if (!await state.Gate.WaitAsync(0)) return;
+        try
+        {
+            AcceleratorResidentRegistration[] residents;
+            lock (state.Sync)
+            {
+                if (wait != state.IdleWait) return;
+                residents = OnePerParticipant(state.Registrations.Values);
+            }
+
+            var refused = false;
+            foreach (var resident in residents)
+            {
+                AcceleratorReleaseResult result;
+                try { result = await resident.ReleaseAsync(CancellationToken.None); }
+                catch (Exception ex) { result = AcceleratorReleaseResult.Refused(ex.Message); }
+
+                if (result.Success)
+                {
+                    _log($"[Accelerator] {resident.ParticipantId} released after " +
+                         $"{IdleReleaseAfter.TotalMinutes:0} idle minutes: {result.Detail}");
+                    continue;
+                }
+
+                // Unregistered meanwhile (its provider is shutting down): not a refusal.
+                lock (state.Sync)
+                    if (!state.Registrations.ContainsValue(resident)) continue;
+                refused = true;
+                if (!state.IdleRefusalLogged)
+                    _log($"[Accelerator] {resident.ParticipantId} kept its models after " +
+                         $"{IdleReleaseAfter.TotalMinutes:0} idle minutes, retrying quietly: {result.Detail}");
+            }
+
+            // Refused usually means someone uses the backend directly: wait again.
+            state.IdleRefusalLogged = refused;
+            if (refused) StartIdleWait(state);
+        }
+        finally
+        {
+            state.Gate.Release();
         }
     }
 
     private AcceleratorState StateFor(string acceleratorId, string? nodeId)
         => _accelerators.GetOrAdd(Qualify(acceleratorId, nodeId), _ => new AcceleratorState());
 
-    private sealed class Lease(SemaphoreSlim gate) : IAsyncDisposable
+    private sealed class Lease(Action end) : IAsyncDisposable
     {
-        private SemaphoreSlim? _gate = gate;
+        private Action? _end = end;
 
         public ValueTask DisposeAsync()
         {
-            Interlocked.Exchange(ref _gate, null)?.Release();
+            Interlocked.Exchange(ref _end, null)?.Invoke();
             return ValueTask.CompletedTask;
         }
     }

@@ -317,6 +317,39 @@ public sealed class ComfyUIProviderTests
         }
     }
 
+    [Fact]
+    public async Task Idle_ComfyUI_shared_by_two_capabilities_frees_its_models_once()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var requests = new List<string>();
+        var server = ServeAsync(listener, requests, "{\"queue_running\":[],\"queue_pending\":[]}", "{}");
+        var clock = new ManualClock();
+        var released = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var coordinator = new AcceleratorAdmissionCoordinator(line => released.TrySetResult(line), clock: clock);
+        var image = NewProvider(port, acceleratorAdmission: coordinator);
+        var music = NewProvider(port, acceleratorAdmission: coordinator);
+
+        try
+        {
+            clock.Advance(AcceleratorAdmissionCoordinator.IdleReleaseAfter);
+
+            Assert.Contains("released after 10 idle minutes", await released.Task.WaitAsync(TimeSpan.FromSeconds(30)));
+            await server;
+            Assert.StartsWith("GET /queue ", requests[0]);
+            Assert.StartsWith("POST /free ", requests[1]);
+            Assert.False(listener.Pending());
+            Assert.Equal(0, clock.ArmedTimers);
+        }
+        finally
+        {
+            await image.DisposeAsync();
+            await music.DisposeAsync();
+            listener.Stop();
+        }
+    }
+
     [WindowsFact("relies on Windows refusing connections once a listener's accept backlog is full; Linux leaves them pending")]
     public async Task Refused_connection_from_a_listening_backend_still_refuses_release()
     {

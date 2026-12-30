@@ -514,7 +514,7 @@ public class ComfyUIProvider : IPluginProvider, ICustomEndpointProvider
                 return AcceleratorReleaseResult.Refused(
                     $"ComfyUI cache release failed with HTTP {(int)releaseResponse.StatusCode}");
 
-            _log("[ComfyUI] Released cached models for accelerator transition");
+            _log("[ComfyUI] Released cached models");
             return AcceleratorReleaseResult.Released("ComfyUI acknowledged model unload and memory release");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)

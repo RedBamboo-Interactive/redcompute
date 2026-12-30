@@ -119,6 +119,152 @@ public sealed class AcceleratorAdmissionCoordinatorTests
         await first.DisposeAsync();
     }
 
+    private static readonly TimeSpan Idle = AcceleratorAdmissionCoordinator.IdleReleaseAfter;
+    private static readonly TimeSpan Second = TimeSpan.FromSeconds(1);
+
+    /// <summary>A coordinator on a manual clock with one ComfyUI resident; image and music register the same backend.</summary>
+    private sealed class IdleFixture : IDisposable
+    {
+        private readonly IDisposable[] _registrations;
+        public ManualClock Clock { get; } = new();
+        public List<string> Logs { get; } = [];
+        public AcceleratorAdmissionCoordinator Coordinator { get; }
+        public int Releases { get; private set; }
+        public Func<Task<AcceleratorReleaseResult>> Answer { get; set; } =
+            () => Task.FromResult(AcceleratorReleaseResult.Released("freed"));
+
+        public IdleFixture()
+        {
+            Coordinator = new AcceleratorAdmissionCoordinator(Logs.Add, clock: Clock);
+            _registrations = Enumerable.Range(0, 2).Select(_ => Coordinator.RegisterPreemptibleResident(new(
+                "cuda:0", "comfyui", "comfyui:test", _ => { Releases++; return Answer(); }))).ToArray();
+        }
+
+        public void Dispose() { foreach (var registration in _registrations) registration.Dispose(); }
+    }
+
+    [Fact]
+    public async Task Idle_accelerator_releases_its_residents_once()
+    {
+        using var fixture = new IdleFixture();
+        await using (await fixture.Coordinator.AcquireAsync(Image)) { }
+
+        fixture.Clock.Advance(Idle - Second);
+        Assert.Equal(0, fixture.Releases);
+        fixture.Clock.Advance(Second);
+        Assert.Equal(1, fixture.Releases);
+
+        fixture.Clock.Advance(Idle * 5);
+        Assert.Equal(1, fixture.Releases);
+
+        await using (await fixture.Coordinator.AcquireAsync(Image)) { }
+        fixture.Clock.Advance(Idle);
+        Assert.Equal(2, fixture.Releases);
+    }
+
+    [Fact]
+    public void Models_left_loaded_before_a_restart_are_released_without_any_job()
+    {
+        using var fixture = new IdleFixture();
+        fixture.Clock.Advance(Idle);
+        Assert.Equal(1, fixture.Releases);
+    }
+
+    [Fact]
+    public async Task Nothing_is_released_during_a_job_or_right_after_it()
+    {
+        using var fixture = new IdleFixture();
+        var lease = await fixture.Coordinator.AcquireAsync(Image);
+        fixture.Clock.Advance(Idle * 3);
+        await lease.DisposeAsync();
+        fixture.Clock.Advance(Idle - Second);
+        Assert.Equal(0, fixture.Releases);
+
+        fixture.Clock.Advance(Second);
+        Assert.Equal(1, fixture.Releases);
+    }
+
+    [Fact]
+    public async Task Every_job_starts_the_idle_wait_again()
+    {
+        using var fixture = new IdleFixture();
+        for (var picture = 0; picture < 5; picture++)
+        {
+            await using (await fixture.Coordinator.AcquireAsync(Image)) { }
+            fixture.Clock.Advance(Idle - Second);
+        }
+
+        Assert.Equal(0, fixture.Releases);
+    }
+
+    [Fact]
+    public async Task A_job_that_arrives_during_an_idle_release_waits_for_it()
+    {
+        using var fixture = new IdleFixture();
+        var answer = new TaskCompletionSource<AcceleratorReleaseResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Answer = () => answer.Task;
+        fixture.Clock.Advance(Idle);
+        Assert.Equal(1, fixture.Releases);
+
+        var job = fixture.Coordinator.AcquireAsync(Image).AsTask();
+        Assert.False(job.IsCompleted);
+
+        answer.SetResult(AcceleratorReleaseResult.Released());
+        await using var lease = await job.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_refused_idle_release_is_logged_once_and_tried_again_later(bool throws)
+    {
+        using var fixture = new IdleFixture();
+        fixture.Answer = () => throws
+            ? throw new HttpRequestException("busy")
+            : Task.FromResult(AcceleratorReleaseResult.Refused("busy"));
+        fixture.Clock.Advance(Idle);
+        fixture.Clock.Advance(Idle);
+        Assert.Equal(2, fixture.Releases);
+        Assert.Single(fixture.Logs, line => line.Contains("busy"));
+
+        // The gate is free, and once the backend agrees the models go and the retries end.
+        await using (await fixture.Coordinator.AcquireAsync(Image)) { }
+        fixture.Answer = () => Task.FromResult(AcceleratorReleaseResult.Released());
+        fixture.Clock.Advance(Idle);
+        fixture.Clock.Advance(Idle);
+        Assert.Equal(3, fixture.Releases);
+    }
+
+    [Fact]
+    public async Task Unregistered_residents_are_left_alone()
+    {
+        var fixture = new IdleFixture();
+        await using (await fixture.Coordinator.AcquireAsync(Image)) { }
+        fixture.Dispose();
+
+        fixture.Clock.Advance(Idle * 2);
+
+        Assert.Equal(0, fixture.Releases);
+        Assert.Empty(fixture.Logs);
+    }
+
+    [Fact]
+    public async Task A_provider_that_shuts_down_during_its_idle_release_is_no_refusal()
+    {
+        var fixture = new IdleFixture();
+        fixture.Answer = () =>
+        {
+            fixture.Dispose();
+            return Task.FromResult(AcceleratorReleaseResult.Refused("the client is disposed"));
+        };
+        fixture.Clock.Advance(Idle);
+        fixture.Clock.Advance(Idle * 2);
+
+        Assert.Equal(1, fixture.Releases);
+        Assert.Empty(fixture.Logs);
+        await using var lease = await fixture.Coordinator.AcquireAsync(Image);
+    }
+
     [Theory]
     [InlineData("ollama/gemma4-heretic-fast", true)]
     [InlineData("OLLAMA/qwen3", true)]
