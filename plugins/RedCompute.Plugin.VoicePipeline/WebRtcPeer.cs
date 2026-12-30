@@ -36,7 +36,8 @@ internal interface IVoicePeer : IDisposable
 /// <summary>
 /// One WebRTC session ended in .NET with libdatachannel (P/Invoke of its C API) and Concentus (Opus): the data channel
 /// "oai-events", the user's Opus track decoded to 16 kHz, and an Opus track of the provider's voice fed every 20 ms by
-/// the shared transmit clock. Direct sessions bind UDP and passive ICE-TCP to loopback. Relay sessions use outbound UDP.
+/// the shared transmit clock. Direct sessions bind UDP and passive ICE-TCP to loopback, or for Firefox UDP to this PC's
+/// own address (<see cref="DirectPath"/>). Relay sessions use outbound UDP.
 /// No exception goes back
 /// into native code: every callback goes through <see cref="Safe"/>.
 /// </summary>
@@ -105,7 +106,7 @@ internal sealed unsafe partial class WebRtcPeer : IVoicePeer
     {
         NativeRuntime.Lifecycle.EnsureInitialized();
         var relay = _settings.RelayIceServer;
-        _bindAddr = Marshal.StringToCoTaskMemUTF8(relay is null ? "127.0.0.1" : "0.0.0.0");
+        _bindAddr = Marshal.StringToCoTaskMemUTF8(relay is null ? _directAddress.ToString() : "0.0.0.0");
         var cfg = new Rtc.RtcConfiguration
         {
             bindAddress = _bindAddr,
@@ -178,7 +179,7 @@ internal sealed unsafe partial class WebRtcPeer : IVoicePeer
         {
             _disconnectTimer?.Dispose();
             _disconnectTimer = null;
-            if (_settings.RelayIceServer is not null && !ConfirmBrowserRelay()) RaiseFailed("relay_pair_required");
+            if (!ConfirmBrowser()) RaiseFailed(PairRequired);
         }
     }
 
@@ -203,9 +204,9 @@ internal sealed unsafe partial class WebRtcPeer : IVoicePeer
 
     private void OnDcOpen()
     {
-        if (_settings.RelayIceServer is not null && !ConfirmBrowserRelay())
+        if (!ConfirmBrowser())
         {
-            RaiseFailed("relay_pair_required");
+            RaiseFailed(PairRequired);
             return;
         }
         lock (_lock) { if (_dcOpen) return; _dcOpen = true; }

@@ -74,6 +74,19 @@ RedCompute owns the provider-neutral runtime:
 
 Voice transports are ephemeral. The core keeps active state in memory and emits durable conversational facts to the owning Nova discussion as they become stable. A restart closes active media rather than attempting to resurrect an external call.
 
+### Local Leaf Voice transport
+
+A call without a relay ticket comes from a browser on this PC, and its media stays on the PC. The native peer binds
+127.0.0.1 and adds a passive ICE-TCP candidate there (`LocalIceTcpRelay`), which Chromium reaches. Firefox leaves its
+loopback addresses out of the offer and never pairs them with another address, so for a Firefox offer the peer binds
+the PC's own address that Firefox offered (`WebRtcPeer.DirectPath`): the default route's if it is among them. Windows
+handles traffic to an own address locally, so it works while the firewall blocks incoming connections and raises no
+firewall prompt. Media still requires the browser's end of the selected pair to be this PC (`local_pair_required`).
+
+Only candidates on the bound address go to libdatachannel: libjuice keeps 30 remote candidates, and a PC with many
+interfaces offers hundreds. A PC without any network gives Firefox no address to call from. The create route then answers
+400 `invalid_request` at once, with a message for the user.
+
 ### Remote Leaf Voice transport
 
 Nova submits a signed `POST /voice-session/relay-credentials` with `{discussionId, provider:"voice-pipeline"}`

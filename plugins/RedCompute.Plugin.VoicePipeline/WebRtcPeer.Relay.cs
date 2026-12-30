@@ -13,7 +13,10 @@ internal sealed unsafe partial class WebRtcPeer
     private volatile bool _browserRelaySelected;
 
     private bool MediaAllowed => _settings.RelayIceServer is null
-        || (_hasRelayAnswer && _browserRelaySelected && !_failedRaised);
+        ? _sameComputer
+        : _hasRelayAnswer && _browserRelaySelected && !_failedRaised;
+
+    private string PairRequired => _settings.RelayIceServer is null ? "local_pair_required" : "relay_pair_required";
 
     private static int CreateRelayPeer(ref Rtc.RtcConfiguration config, VoiceIceServer relay)
     {
@@ -40,15 +43,19 @@ internal sealed unsafe partial class WebRtcPeer
 
     private bool ConfirmBrowserRelay()
     {
+        // libdatachannel's relay policy filters SDP. libjuice may still reach the browser's
+        // TURN allocation directly from its native socket, so check the browser endpoint.
+        return _browserRelaySelected = IsAdmittedBrowserRelay(SelectedRemoteCandidate(), _offeredBrowserRelays);
+    }
+
+    /// <summary>The browser's end of the selected pair, or an empty string.</summary>
+    private string SelectedRemoteCandidate()
+    {
         const int size = 1024;
         byte* local = stackalloc byte[size];
         byte* remote = stackalloc byte[size];
-        // libdatachannel's relay policy filters SDP. libjuice may still reach the browser's
-        // TURN allocation directly from its native socket, so check the browser endpoint.
-        _browserRelaySelected = Rtc.rtcGetSelectedCandidatePair(_pc, local, size, remote, size) > 0
-            && IsAdmittedBrowserRelay(
-                Encoding.UTF8.GetString(MemoryMarshal.CreateReadOnlySpanFromNullTerminated(remote)), _offeredBrowserRelays);
-        return _browserRelaySelected;
+        return Rtc.rtcGetSelectedCandidatePair(_pc, local, size, remote, size) > 0
+            ? Encoding.UTF8.GetString(MemoryMarshal.CreateReadOnlySpanFromNullTerminated(remote)) : "";
     }
 
     internal static bool IsAdmittedBrowserRelay(string candidate, IReadOnlySet<IPEndPoint> offeredRelays)

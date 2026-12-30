@@ -9,7 +9,9 @@ internal sealed partial class WebRtcPeer
     public async Task<string> NegotiateAsync(string offerSdp, CancellationToken ct)
     {
         bool relayOnly = _settings.RelayIceServer is not null;
-        CreateAndApplyOffer(relayOnly ? RelayOnlySdp(offerSdp, offer: true, _offeredBrowserRelays) : offerSdp);
+        if (relayOnly) offerSdp = RelayOnlySdp(offerSdp, offer: true, _offeredBrowserRelays);
+        else (_directAddress, offerSdp) = DirectPath(offerSdp, OwnAddresses, DefaultAddress);
+        CreateAndApplyOffer(offerSdp);
         try { await WaitAsync(_gathered.Task, TimeSpan.FromSeconds(10), "ICE gathering took too long", ct).ConfigureAwait(false); }
         catch (TimeoutException) when (relayOnly) { throw new VoiceRelayCandidateException(); }
         try { await WaitAsync(_trackReady.Task, TimeSpan.FromSeconds(3), "no Opus audio track", ct).ConfigureAwait(false); }

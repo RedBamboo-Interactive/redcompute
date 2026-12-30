@@ -53,7 +53,7 @@ internal static class NativeRuntime
     private static readonly Rtc.LogCb LogCallback = (level, message) => Safe.Run(() =>
     {
         var text = Marshal.PtrToStringUTF8(message) ?? "";
-        // libjuice also tries the browser's LAN and IPv6 candidates from its loopback socket: expected failures.
+        // libjuice also tries browser candidates its socket cannot reach: expected failures.
         if (text.Contains("Send failed") || text.Contains("STUN message send failed") || text.Contains("ICE-TCP is disabled"))
         {
             Interlocked.Increment(ref _suppressedSendFailures);
