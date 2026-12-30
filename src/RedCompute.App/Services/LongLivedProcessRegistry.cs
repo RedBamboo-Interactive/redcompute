@@ -63,6 +63,9 @@ public sealed class LongLivedProcessRegistry : IDisposable
     /// <summary>The first relaunch delay, doubled for each quick exit in a row. Tests shorten it.</summary>
     internal TimeSpan RelaunchDelay { get; set; } = TimeSpan.FromSeconds(2);
 
+    /// <summary>How long a stop waits for the processes to be gone before it says which are not. Tests shorten it.</summary>
+    internal TimeSpan StopGrace { get; set; } = TimeSpan.FromSeconds(5);
+
     internal Func<DateTimeOffset> Clock { get; set; } = () => DateTimeOffset.UtcNow;
 
     /// <param name="monitor">Watch entries for exit and relaunch on a timer; tests drive <see cref="Tick"/> instead.</param>
@@ -226,28 +229,49 @@ public sealed class LongLivedProcessRegistry : IDisposable
     }
 
     /// <summary>
-    /// Stop the whole tree (only processes that are provably still its own) and forget it. This is
-    /// also how the owner clears an entry that has exited.
+    /// Stop the whole tree (only processes that are provably still its own) and forget it, once every
+    /// one of them is gone. If some are not within <see cref="StopGrace"/>, the answer is a conflict that
+    /// names them and the entry stays listed, so it can be stopped again. Asking for a stop ends its
+    /// relaunching either way. This is also how the owner clears an entry that has exited.
     /// </summary>
     public LongLivedProcessResult Stop(string id)
     {
         LongLivedProcessRecord record;
         IContainedTree? tree;
-        LongLivedProcessView view;
         lock (_gate)
         {
-            if (!_records.Remove(id, out record!)) return LongLivedProcessResult.NotFound($"no long-lived process {id}");
-            _trees.Remove(id, out tree);
+            if (!_records.TryGetValue(id, out record!)) return LongLivedProcessResult.NotFound($"no long-lived process {id}");
+            if (_disposed) return LongLivedProcessResult.Conflict("RedCompute is stopping; stop it once RedCompute is back");
+            // Nothing relaunches it from here on: not its exit, nor a relaunch already under way.
+            record.Restart = RestartNever;
             _relaunchDue.Remove(id);
-            view = View(record);
-            Save();
+            // An entry with no tree is checked too: its root may be running all the same.
+            if (!_trees.TryGetValue(id, out tree) && ResumeTree(record) is { } found) _trees[id] = tree = found;
         }
 
         var wasRunning = tree is not null && tree.LiveProcesses.Count > 0;
-        if (tree is not null && _host.Platform.IsWindows) tree.Reap();
+        var left = tree?.Stop(StopGrace) ?? [];
+        LongLivedProcessView view;
+        lock (_gate)
+        {
+            // Stopping, RedCompute let the tree go before its end was confirmed; the entry is saved for the next one.
+            if (_disposed) return LongLivedProcessResult.Conflict("RedCompute is stopping; stop it once RedCompute is back");
+            if (left.Count > 0)
+            {
+                Save();
+                var pids = left.Select(process => process.Pid).Order().ToArray();
+                var error = $"still running after {StopGrace.TotalSeconds:0.#} s: PID {string.Join(", ", pids)}; it stays listed, stop it again";
+                _log($"[LongLived] Could not stop '{record.Name}' ({id}) PID {record.Pid}: {error}");
+                return LongLivedProcessResult.StillRunning(View(record) with { State = "running", Running = true, ProcessIds = pids }, error);
+            }
+            view = View(record) with { State = "exited", Running = false, ProcessIds = [], ExitedAt = tree?.LastExitAt ?? record.ExitedAt };
+            _trees.Remove(id);
+            _records.Remove(id);
+            Save();
+        }
         DeleteEntryFiles(id);
         _log($"[LongLived] Removed '{record.Name}' ({id}) PID {record.Pid}{(wasRunning ? ", stopped" : ", was not running")}");
-        return LongLivedProcessResult.Ok(view with { Running = false, ProcessIds = [] });
+        return LongLivedProcessResult.Ok(view);
     }
 
     /// <summary>
@@ -388,8 +412,8 @@ public sealed class LongLivedProcessRegistry : IDisposable
         var started = StartTree(record, record.Environment);
         lock (_gate)
         {
-            // Removed (or the registry stopped) while it was starting: it is nobody's now.
-            if (_disposed || !_records.TryGetValue(id, out var current) || current != record)
+            // Stopped (or the registry was) while it was starting: it is nobody's now.
+            if (_disposed || record.Restart != RestartOnExit || !_records.TryGetValue(id, out var current) || current != record)
             {
                 if (started is not null && _host.Platform.IsWindows) started.Tree.Reap();
                 return;
@@ -483,12 +507,7 @@ public sealed class LongLivedProcessRegistry : IDisposable
                 // Written absolute; a relative value (a later release may write one) resolves against the data root.
                 record.LogPath = StoredPaths.Resolve(_dataRoot, record.LogPath);
                 record.WorkingDirectory = StoredPaths.Resolve(_dataRoot, record.WorkingDirectory);
-                // Its ledger lists every live process of the tree; a record written before ledgers
-                // existed knows only its root.
-                var tree = _host.Files.FileExists(_host.Path(LedgerPath(record.Id)))
-                    ? _host.Containment.Resume($"long-lived {record.Id}", LedgerPath(record.Id))
-                    : _host.Containment.Resume($"long-lived {record.Id}", LedgerPath(record.Id),
-                        [(record.Pid, record.ProcessCreatedUtcTicks)]);
+                var tree = ResumeTree(record);
                 lock (_gate)
                 {
                     _records[record.Id] = record;
@@ -515,6 +534,10 @@ public sealed class LongLivedProcessRegistry : IDisposable
             _log($"[LongLived] Could not resume the processes in {_statePath}: {ex.Message}");
         }
     }
+
+    /// <summary>The entry's tree as far as it is still alive: its root and every process its ledger lists.</summary>
+    private IContainedTree? ResumeTree(LongLivedProcessRecord record)
+        => _host.Containment.Resume($"long-lived {record.Id}", LedgerPath(record.Id), [(record.Pid, record.ProcessCreatedUtcTicks)]);
 
     /// <summary>
     /// The saved records; null when there is no file. A file that does not read (torn by a power cut, say) is set aside
@@ -646,6 +669,7 @@ public sealed record LongLivedProcessResult(int Status, LongLivedProcessView? Pr
     public static LongLivedProcessResult Ok(LongLivedProcessView view) => new(200, view, null);
     public static LongLivedProcessResult Invalid(string error) => new(400, null, error);
     public static LongLivedProcessResult Conflict(string error) => new(409, null, error);
+    public static LongLivedProcessResult StillRunning(LongLivedProcessView view, string error) => new(409, view, error);
     public static LongLivedProcessResult NotFound(string error) => new(404, null, error);
 }
 

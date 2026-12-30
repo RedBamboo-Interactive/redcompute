@@ -578,11 +578,11 @@ public class RelayServer
         MaintenanceEndpoints.Map(registry, maintenance, _nodes?.StampNodeId);
         // Every session tree dies with its session; the long-lived registry is the one way out.
         // Wire its guard before the boot sweep reaps what an earlier run's sessions left behind.
-        // All of it on node zero's host, in this order: load (which resumes kept trees), log, guard, sweep.
+        // All of it on node zero's host, in this order: log, load (which resumes kept trees and says so), guard, sweep.
         var localHost = _nodes?.LocalHost ?? LocalExecutionHost.Shared;
+        localHost.Containment.Log = message => _log(message, null);
         var longLived = new LongLivedProcessRegistry(LongLivedProcessRegistry.DefaultDirectory(localHost),
             message => _log(message, null), host: localHost);
-        localHost.Containment.Log = message => _log(message, null);
         localHost.Containment.IsProtected = longLived.IsProtected;
         // Linux: detect once whether each session can have its own cgroup (logging what is missing), then reap the
         // session scopes an earlier RedCompute left, which outlive it.

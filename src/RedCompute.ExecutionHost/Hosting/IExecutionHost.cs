@@ -230,6 +230,12 @@ public interface IContainedTree
     void Reap();
     /// <summary>Reap this session's job and confirm the job and tracked descendants have exited.</summary>
     Task<bool> TryReapAndConfirmExitAsync(CancellationToken ct) => Task.FromResult(false);
+    /// <summary>
+    /// End a kept tree and wait up to <paramref name="grace"/> for its processes to be gone. Returns the
+    /// ones still there (empty when it ended); they stay tracked, so it can be stopped again.
+    /// </summary>
+    IReadOnlyList<(int Pid, long CreatedUtcTicks)> Stop(TimeSpan grace)
+        => throw new InvalidOperationException("only a kept tree is stopped; a session tree is reaped");
     void Release(bool deleteLedger);
     event Action<IContainedTree>? Reaped;
 }
@@ -280,7 +286,10 @@ public interface IHostContainment
     /// </summary>
     IContainedTree? Keep(int rootPid, long createdUtcTicks, string owner, string ledgerPath);
 
-    IContainedTree? Resume(string owner, string ledgerPath);
+    /// <summary>
+    /// Take a kept tree back after a restart: the processes in its ledger and the identities its owner
+    /// recorded, each only while PID and creation time both still match. Null when none is alive.
+    /// </summary>
     IContainedTree? Resume(string owner, string ledgerPath, IEnumerable<(int Pid, long CreatedUtcTicks)> identities);
 
     /// <summary>

@@ -194,7 +194,6 @@ public sealed class RemoteExecutionHost : IExecutionHost
         public IContainedTree? FindByRoot(int rootPid) => throw Refused(nodeId, "IHostContainment.FindByRoot");
         public IContainedTree? Keep(int rootPid, string owner, string ledgerPath) => throw Refused(nodeId, "IHostContainment.Keep");
         public IContainedTree? Keep(int rootPid, long createdUtcTicks, string owner, string ledgerPath) => throw Refused(nodeId, "IHostContainment.Keep");
-        public IContainedTree? Resume(string owner, string ledgerPath) => throw Refused(nodeId, "IHostContainment.Resume");
         public IContainedTree? Resume(string owner, string ledgerPath, IEnumerable<(int Pid, long CreatedUtcTicks)> identities)
             => throw Refused(nodeId, "IHostContainment.Resume");
         public DetachedLaunch StartDetachedKept(DetachedSpawnSpec spec) => throw Refused(nodeId, "IHostContainment.StartDetachedKept");

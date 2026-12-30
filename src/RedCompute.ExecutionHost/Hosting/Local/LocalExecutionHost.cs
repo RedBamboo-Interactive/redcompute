@@ -312,9 +312,6 @@ public sealed class LocalExecutionHost : IExecutionHost
             }
         }
 
-        public IContainedTree? Resume(string owner, string ledgerPath)
-            => SessionProcessContainment.Resume(owner, ledgerPath);
-
         public IContainedTree? Resume(string owner, string ledgerPath, IEnumerable<(int Pid, long CreatedUtcTicks)> identities)
             => SessionProcessContainment.Resume(owner, ledgerPath, identities);
 

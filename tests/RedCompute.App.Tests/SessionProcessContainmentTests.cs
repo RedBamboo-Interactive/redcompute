@@ -598,6 +598,148 @@ public sealed class SessionProcessContainmentTests : IDisposable
 
     private LongLivedProcessRegistry NewRegistry() => new(Path.Combine(_root, "registry"), _ => { }, monitor: false);
 
+    [WindowsTheory("Requires Windows Job Objects and a desktop shell")]
+    [InlineData(2, 0)]
+    [InlineData(2, 1)]
+    [InlineData(2, 5)]
+    [InlineData(3, 0)]
+    [InlineData(3, 1)]
+    [InlineData(3, 5)]
+    public async Task A_long_lived_tree_stops_whole_however_often_RedCompute_restarted(int levels, int restarts)
+    {
+        // 2026-12-30: a resume rewrote the ledger with only the first process it took back. The next resume knew no other,
+        // so a stop ended a console host and left the server running (b5fc7275d318, 89ef925322bb).
+        var (registry, id, server) = await LaunchLevelsAsync(levels);
+        var view = registry.Get(id)!;
+        Assert.Contains(view.Pid, view.ProcessIds);
+        foreach (var pid in view.ProcessIds) Track(pid);
+
+        for (var restart = 0; restart < restarts; restart++)
+        {
+            registry.Dispose();
+            registry = NewRegistry();
+            Assert.Equal(view.ProcessIds, registry.Get(id)!.ProcessIds);
+            // The next restart knows only what this ledger names.
+            Assert.All(view.ProcessIds, pid => Assert.True(LedgerNames(RegistryLedgerDirectory, "*.processes.json", pid),
+                $"the ledger must name PID {pid} after restart {restart + 1}"));
+        }
+
+        var stopped = registry.Stop(id);
+        Assert.True(stopped.Status == 200, stopped.Error);
+        // Already gone when the stop answers, not some time later.
+        Assert.DoesNotContain(view.ProcessIds, IsAlive);
+        Assert.False(IsAlive(server));
+        Assert.Null(registry.Get(id));
+    }
+
+    [WindowsFact("Requires Windows Job Objects and a desktop shell")]
+    public async Task A_ledger_that_lost_processes_is_made_whole_from_the_entrys_root()
+    {
+        // What every entry resumed once before 2026-12-30 has on disk.
+        var (registry, id, server) = await LaunchLevelsAsync(3);
+        var pids = registry.Get(id)!.ProcessIds;
+        foreach (var pid in pids) Track(pid);
+        registry.Dispose();
+        var path = Path.Combine(RegistryLedgerDirectory, $"{id}.processes.json");
+        var ledger = JsonSerializer.Deserialize<SessionProcessContainment.EscapeeLedger>(File.ReadAllText(path))!;
+        File.WriteAllText(path, JsonSerializer.Serialize(ledger with { Escapees = [ledger.Escapees.Single(entry => entry.Pid == server)] }));
+
+        var restarted = NewRegistry();
+        var taken = restarted.Get(id)!.ProcessIds;
+        Assert.Equal(200, restarted.Stop(id).Status);
+        Assert.DoesNotContain(pids, IsAlive);
+        Assert.Equal(pids, taken);
+    }
+
+    [WindowsFact("Requires Windows Job Objects and process access control")]
+    public async Task A_stop_that_leaves_a_process_says_which_and_keeps_the_entry_until_it_is_really_gone()
+    {
+        var (registry, id, server) = await LaunchLevelsAsync(2);
+        var root = registry.Get(id)!.Pid;
+        registry.Dispose();
+        // Its access list now refuses to end it or put it in a job, even to its owner: the stop cannot succeed.
+        using var refused = new RefusedTermination(server);
+
+        var restarted = NewRegistry();
+        restarted.StopGrace = TimeSpan.FromSeconds(1);
+        var failed = restarted.Stop(id);
+        Assert.Equal(409, failed.Status);
+        Assert.Equal([server], failed.Process!.ProcessIds);
+        Assert.Contains($"PID {server}", failed.Error);
+        Assert.True(IsAlive(server));
+        Assert.False(IsAlive(root), "the rest of the tree is ended");
+        Assert.Equal([server], restarted.Get(id)!.ProcessIds);
+
+        // Still stoppable after another restart, and gone when the stop finally says so.
+        restarted.Dispose();
+        restarted = NewRegistry();
+        Assert.Equal([server], restarted.Get(id)!.ProcessIds);
+        refused.Dispose();
+        var stopped = restarted.Stop(id);
+        Assert.True(stopped.Status == 200, stopped.Error);
+        Assert.False(stopped.Process!.Running);
+        Assert.Equal("exited", stopped.Process.State);
+        Assert.False(IsAlive(server));
+        Assert.Null(restarted.Get(id));
+    }
+
+    /// <summary>One process that nobody may terminate or assign to a job until this is disposed. It can still be looked at.</summary>
+    private sealed class RefusedTermination : IDisposable
+    {
+        private const uint ReadControl = 0x20000, WriteDac = 0x40000, DaclInformation = 4;
+        private readonly IntPtr _process;
+        private readonly byte[] _original = new byte[4096];
+        private bool _restored;
+
+        public RefusedTermination(int pid)
+        {
+            _process = OpenProcess(ReadControl | WriteDac, false, pid);
+            Assert.True(_process != IntPtr.Zero, $"open PID {pid} to change its access list");
+            Assert.True(GetKernelObjectSecurity(_process, DaclInformation, _original, (uint)_original.Length, out _), "read its access list");
+            // Everyone: PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, and nothing else.
+            var descriptor = new System.Security.AccessControl.RawSecurityDescriptor("D:P(A;;0x101000;;;WD)");
+            var restricted = new byte[descriptor.BinaryLength];
+            descriptor.GetBinaryForm(restricted, 0);
+            Assert.True(SetKernelObjectSecurity(_process, DaclInformation, restricted), "restrict its access list");
+        }
+
+        public void Dispose()
+        {
+            if (_restored) return;
+            _restored = true;
+            SetKernelObjectSecurity(_process, DaclInformation, _original);
+            CloseHandle(_process);
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetKernelObjectSecurity(IntPtr handle, uint information, byte[] descriptor, uint length, out uint needed);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool SetKernelObjectSecurity(IntPtr handle, uint information, byte[] descriptor);
+    }
+
+    /// <summary>A launched entry whose ping runs under its own script (2 levels: script, command) or one batch file deeper (3).</summary>
+    private async Task<(LongLivedProcessRegistry Registry, string Id, int Server)> LaunchLevelsAsync(int levels, [CallerMemberName] string test = "")
+    {
+        var command = $"\"{Ping}\" {PingArguments} >nul";
+        if (levels == 3)
+        {
+            var inner = Path.Combine(_root, "inner.cmd");
+            File.WriteAllText(inner, $"@{command}\r\n");
+            command = $"\"%ComSpec%\" /d /c \"{inner}\"";
+        }
+        var registry = NewRegistry();
+        var result = registry.Launch(new LongLivedLaunchRequest($"{levels} levels", command, _root), new LongLivedOwner("user", "Nova", null));
+        Assert.True(result.Status == 200, result.Error);
+        Track(result.Process!.Pid);
+        var server = await WaitForServerPingAsync(registry, result.Process.Id, result.Process.Pid, test);
+        await WaitForRegistryLedgerAsync(server, result.Process.Pid, test);
+        return (registry, result.Process.Id, server);
+    }
+
     /// <summary>
     /// A job this test process joins for the rest of its life, standing in for RedLeaf's. Without
     /// kill-on-close, so nothing ever dies of it, and without breakaway, like RedLeaf's.

@@ -44,7 +44,7 @@ public static class LongLivedProcessEndpoints
             });
 
         endpoints.MapDelete("/processes/long-lived/{id}",
-            "Stop a registered long-lived server (its whole tree, only if it is still the same process) and remove it; also clears an exited entry. Admin execution identity required",
+            "Stop a registered long-lived server (its whole tree, only if it is still the same process) and remove it once every process is gone; also clears an exited entry. If some are not gone after a few seconds: 409 still_running with their PIDs in process.processIds, and it stays listed so it can be stopped again. Admin execution identity required",
             (HttpContext context, string id) => Admin(context) is null ? Forbidden() : ToResult(registry.Stop(id)));
     }
 
@@ -64,6 +64,8 @@ public static class LongLivedProcessEndpoints
     private static IResult ToResult(LongLivedProcessResult result)
         => result.Status == StatusCodes.Status200OK
             ? Results.Json(result.Process)
+            : result.Process is { } stillRunning
+            ? Results.Json(new { error = "still_running", message = result.Error, process = stillRunning }, statusCode: result.Status)
             : Results.Json(new { error = result.Status switch { 400 => "invalid_request", 404 => "not_found", _ => "conflict" }, message = result.Error },
                 statusCode: result.Status);
 

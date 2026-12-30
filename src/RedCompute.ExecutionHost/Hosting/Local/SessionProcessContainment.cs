@@ -198,7 +198,8 @@ internal static class SessionProcessContainment
     /// Keep a deliberately long-lived tree: its own job without kill-on-close, tracked by parentage
     /// like a session, but never reaped when its root exits (a launcher that returns at once is
     /// normal). Every live identity is written to <paramref name="ledgerPath"/>, so a later
-    /// RedCompute can <see cref="Resume"/> it. It ends only through <see cref="ContainedProcessTree.Reap"/>.
+    /// RedCompute can <see cref="Resume"/> it. It ends only through <see cref="ContainedProcessTree.Stop"/>
+    /// or <see cref="ContainedProcessTree.Reap"/>.
     /// </summary>
     public static ContainedProcessTree? Keep(Process root, string owner, string ledgerPath)
     {
@@ -215,36 +216,37 @@ internal static class SessionProcessContainment
     }
 
     /// <summary>
-    /// Resume a kept tree from its ledger after a restart: only processes whose PID and creation
-    /// time both still match are taken back. Null when none of them is alive.
+    /// Resume a kept tree after a restart from the identities its owner recorded (its root) and its
+    /// ledger: only processes whose PID and creation time both still match are taken back, then what
+    /// provably descends from them. Null when none of them is alive. The root counts even when the
+    /// ledger does not name it: until 2026-12-30 a resume left a ledger naming a single process.
     /// </summary>
-    public static ContainedProcessTree? Resume(string owner, string ledgerPath)
-    {
-        if (!OperatingSystem.IsWindows() || !File.Exists(ledgerPath)) return null;
-        try
-        {
-            var ledger = JsonSerializer.Deserialize<EscapeeLedger>(File.ReadAllText(ledgerPath));
-            return ledger is null ? null : ResumeCore(owner, ledgerPath, ledger.Escapees.Select(e => (e.Pid, e.CreatedUtcTicks)));
-        }
-        catch (Exception ex)
-        {
-            Log?.Invoke($"[Containment] Could not resume {owner} from {Path.GetFileName(ledgerPath)}: {ex.Message}");
-            return null;
-        }
-    }
-
-    /// <summary>Resume a kept tree from known identities (a record written before ledgers existed).</summary>
     public static ContainedProcessTree? Resume(string owner, string ledgerPath, IEnumerable<(int Pid, long CreatedUtcTicks)> identities)
     {
         if (!OperatingSystem.IsWindows()) return null;
         try
         {
-            return ResumeCore(owner, ledgerPath, identities);
+            return ResumeCore(owner, ledgerPath, identities.Concat(LedgerIdentities(owner, ledgerPath)).Distinct());
         }
         catch (Exception ex)
         {
             Log?.Invoke($"[Containment] Could not resume {owner}: {ex.Message}");
             return null;
+        }
+    }
+
+    private static IEnumerable<(int Pid, long CreatedUtcTicks)> LedgerIdentities(string owner, string ledgerPath)
+    {
+        if (!File.Exists(ledgerPath)) return [];
+        try
+        {
+            return JsonSerializer.Deserialize<EscapeeLedger>(File.ReadAllText(ledgerPath))?.Escapees
+                .Select(entry => (entry.Pid, entry.CreatedUtcTicks)).ToArray() ?? [];
+        }
+        catch (Exception ex)
+        {
+            Log?.Invoke($"[Containment] Could not read the ledger of {owner} ({Path.GetFileName(ledgerPath)}): {ex.Message}");
+            return [];
         }
     }
 
@@ -271,19 +273,22 @@ internal static class SessionProcessContainment
         var key = (nuint)Interlocked.Increment(ref _nextKey);
         var tree = new ContainedProcessTree(job, key, owner, alive[0].Pid, alive[0].Created, ledgerPath);
         Native.AssociatePort(job, port, key);
-        Trees[key] = tree;
-        foreach (var (pid, handle, created) in alive)
+        // Every process is tracked before the first one joins the job: joining rewrites the ledger with what is tracked,
+        // and a ledger naming only some of them loses the others at the next restart (2026-12-30).
+        foreach (var (pid, handle, created) in alive) tree.Seed(pid, handle, created, member: false);
+        foreach (var (pid, _, _) in alive)
         {
-            var member = false;
             try
             {
                 using var process = Process.GetProcessById(pid);
-                member = Native.AssignProcessToJobObject(job, process.SafeHandle);
+                if (Native.AssignProcessToJobObject(job, process.SafeHandle)) tree.OnMemberAdded(pid);
             }
             catch { }
-            tree.Seed(pid, handle, created, member);
         }
+        // Only now visible to the scanner, which releases handles: until here each one kept its PID from being reused.
+        Trees[key] = tree;
         tree.Scan(Native.Snapshot());
+        tree.PersistLedger();
         Log?.Invoke($"[Containment] Resumed {owner}: {alive.Count} live process(es)");
         return tree;
     }
@@ -950,6 +955,48 @@ internal sealed class ContainedProcessTree : IContainedTree
         return await _exitConfirmed.Task.WaitAsync(ct);
     }
 
+    /// <summary>
+    /// End a kept tree and say what is left of it. Its job is terminated and whatever is still alive is
+    /// killed by exact identity, again and again until every process has really gone (then the tree is
+    /// released and its ledger deleted) or <paramref name="grace"/> has passed. What survives stays
+    /// tracked and in the ledger, so it can be stopped again.
+    /// </summary>
+    public IReadOnlyList<(int Pid, long CreatedUtcTicks)> Stop(TimeSpan grace)
+    {
+        if (!IsKept) throw new InvalidOperationException("only a kept tree is stopped; a session tree is reaped");
+        if (!OperatingSystem.IsWindows()) return [];
+        var waited = Stopwatch.StartNew();
+        var refused = false;
+        while (true)
+        {
+            Scan(SessionProcessContainment.Native.Snapshot());
+            (int Pid, long Created)[] left;
+            lock (_gate)
+                // Not merely given an exit code: a process being torn down still holds its port and files.
+                left = _tracked.Where(pair => !SessionProcessContainment.Native.IsSignaled(pair.Value.Handle))
+                    .Select(pair => (pair.Key, pair.Value.Created)).ToArray();
+            if (left.Length == 0)
+            {
+                Release(deleteLedger: true);
+                return [];
+            }
+            if (waited.Elapsed >= grace) return left;
+
+            lock (_gate)
+            {
+                if (!_reaped && !SessionProcessContainment.Native.TerminateJobObject(_job, 1) && !refused)
+                {
+                    refused = true;
+                    SessionProcessContainment.Log?.Invoke(
+                        $"[Containment] {Owner} root {RootPid}: its job could not be terminated ({new Win32Exception().Message}); ending its processes one by one");
+                }
+            }
+            foreach (var (pid, created) in LiveProcesses)
+                SessionProcessContainment.KillIdentity(pid, created, $"{Owner} root {RootPid}", ignoreProtection: true);
+            Thread.Sleep(50);
+        }
+    }
+
     /// <summary>Kill every member and every tracked escapee, leaving registered long-lived processes.</summary>
     [SupportedOSPlatform("windows")]
     public void Reap()
@@ -1050,7 +1097,7 @@ internal sealed class ContainedProcessTree : IContainedTree
     // could otherwise write them in the other order, leaving an older ledger on disk while _persisted names the newer.
     private readonly object _persistGate = new();
 
-    private void PersistLedger()
+    internal void PersistLedger()
     {
         lock (_persistGate) PersistLedgerSerialized();
     }

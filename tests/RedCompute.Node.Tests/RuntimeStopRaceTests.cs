@@ -183,7 +183,6 @@ public sealed class RuntimeStopRaceTests : IAsyncLifetime
         public IContainedTree? FindByRoot(int rootPid) => null;
         public IContainedTree? Keep(int rootPid, string owner, string ledgerPath) => null;
         public IContainedTree? Keep(int rootPid, long createdUtcTicks, string owner, string ledgerPath) => null;
-        public IContainedTree? Resume(string owner, string ledgerPath) => null;
         public IContainedTree? Resume(string owner, string ledgerPath, IEnumerable<(int Pid, long CreatedUtcTicks)> identities) => null;
         public DetachedLaunch StartDetachedKept(DetachedSpawnSpec spec) => throw new NotSupportedException("not in this test");
     }

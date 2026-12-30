@@ -279,9 +279,7 @@ public sealed class RuntimeManager : IHostRuntimes, IAsyncDisposable
         var alive = false;
         if (state is not null)
         {
-            tree = _env.Host.Files.FileExists(_env.Host.Path(LedgerPath(id)))
-                ? _env.Host.Containment.Resume(Owner(id), LedgerPath(id))
-                : _env.Host.Containment.Resume(Owner(id), LedgerPath(id), [(state.Pid, state.CreatedUtcTicks)]);
+            tree = _env.Host.Containment.Resume(Owner(id), LedgerPath(id), [(state.Pid, state.CreatedUtcTicks)]);
             alive = tree is not null || IdentityAlive(state.Pid, state.CreatedUtcTicks);
         }
         if (!alive || state is null)
