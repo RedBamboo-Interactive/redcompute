@@ -53,7 +53,6 @@ internal sealed record VoicePipelineSettings
     public int MaxSessions { get; init; } = 4;
     public ushort UdpPortBegin { get; init; } = 50100;
     public ushort UdpPortEnd { get; init; } = 50199;
-    public int MaxSessionMinutes { get; init; } = 20;
     public int ConnectTimeoutMs { get; init; } = 20_000;
     public int SttTimeoutMs { get; init; } = 30_000;
     public int FatalFailureStreak { get; init; } = 3;
@@ -95,7 +94,6 @@ internal sealed record VoicePipelineSettings
             MaxSessions = Int(extra, "maxSessions", d.MaxSessions, 1, 16),
             UdpPortBegin = (ushort)Int(extra, "udpPortBegin", d.UdpPortBegin, 1024, 65535),
             UdpPortEnd = (ushort)Int(extra, "udpPortEnd", d.UdpPortEnd, 1024, 65535),
-            MaxSessionMinutes = Int(extra, "maxSessionMinutes", d.MaxSessionMinutes, 1, 120),
             ConnectTimeoutMs = Int(extra, "connectTimeoutMs", d.ConnectTimeoutMs, 100, 120_000),
             FatalFailureStreak = Int(extra, "fatalFailureStreak", d.FatalFailureStreak, 1, 20),
         };

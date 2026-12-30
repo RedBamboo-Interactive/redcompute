@@ -113,6 +113,41 @@ internal static class SessionExecutionToken
         return issued.AccessToken;
     }
 
+    /// <summary>
+    /// A token source for work with no fixed end, such as a voice call. It keeps one child identity and signs it
+    /// again once half the lifetime has passed, so a caller asking at each use never holds an expired token.
+    /// </summary>
+    internal static Func<string>? IssueRenewing(
+        HttpContext context,
+        string providerId,
+        string providerName,
+        TimeSpan lifetime,
+        TimeProvider? clock = null)
+    {
+        var parent = ExecutionContextScope.Current;
+        if (parent is null) return null;
+
+        // Resolve request state now: the source is used long after the request ended.
+        var child = Child(parent, providerId, providerName, sessionId: null);
+        var user = context.User;
+        var issuer = context.RequestServices.GetRequiredService<IExecutionTokenIssuer>();
+        var time = clock ?? TimeProvider.System;
+        var gate = new object();
+        var token = "";
+        var renewAt = DateTimeOffset.MinValue;
+        return () =>
+        {
+            lock (gate)
+            {
+                var now = time.GetUtcNow();
+                if (now < renewAt) return token;
+                token = issuer.Issue(child, user, lifetime).AccessToken;
+                renewAt = now + lifetime / 2;
+                return token;
+            }
+        };
+    }
+
     internal static string IssueRecoveredClaudeChild(IExecutionTokenIssuer issuer, ExecutionIdentity recovered,
         System.Security.Claims.ClaimsPrincipal principal, TimeSpan lifetime, string sessionId)
         => issuer.Issue(Child(recovered, "claude-code", "Claude Code", sessionId), principal, lifetime).AccessToken;

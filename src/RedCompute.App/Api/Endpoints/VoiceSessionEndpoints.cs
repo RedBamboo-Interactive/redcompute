@@ -11,6 +11,7 @@ namespace RedCompute.App.Api.Endpoints;
 
 public static partial class VoiceSessionEndpoints
 {
+    // How long one token is good for, not how long a call may last: it is renewed while the call runs.
     private static readonly TimeSpan CallbackTokenLifetime = TimeSpan.FromMinutes(20);
 
     public static void Map(EndpointRegistry endpoints, CapabilityRegistry registry,
@@ -104,9 +105,9 @@ public static partial class VoiceSessionEndpoints
                 return Error(422, "invalid_talk_quality", "Select a valid Talk quality mode.");
 
             var provenance = JobProvenanceHttp.Resolve(ctx, "/voice-session/sessions");
-            var callbackAccessToken = SessionExecutionToken.Issue(
+            var callbackAccessToken = SessionExecutionToken.IssueRenewing(
                 ctx, provider.VoiceProviderId, provider.VoiceProviderId, CallbackTokenLifetime);
-            if (string.IsNullOrWhiteSpace(callbackAccessToken))
+            if (string.IsNullOrWhiteSpace(callbackAccessToken?.Invoke()))
                 return Error(401, "execution_identity_required",
                     "Voice sessions require a signed execution identity for durable callbacks");
             try
@@ -403,8 +404,9 @@ public static partial class VoiceSessionEndpoints
                                 endReason = new
                                 {
                                     type = new[] { "string", "null" },
-                                    description = "client_close, peer_closed, provider_error, idle_timeout, max_lifetime, admission_failed, "
-                                        + "admission_cancelled, watchdog_failed, host_shutdown or host_restart",
+                                    description = "client_close, peer_closed, provider_error, idle_timeout, admission_failed, "
+                                        + "admission_cancelled, watchdog_failed, host_shutdown or host_restart; "
+                                        + "max_lifetime only on calls recorded before the duration limit was removed",
                                 },
                                 errorCode = new { type = new[] { "string", "null" } },
                                 delegationCount = new { type = "integer" },

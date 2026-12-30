@@ -8,7 +8,9 @@ namespace RedCompute.Plugin.VoicePipeline;
 internal static class CloudflareTurn
 {
     internal static readonly Uri Origin = new("https://rtc.live.cloudflare.com");
-    private const int TtlSeconds = 1200;
+    // Cloudflare disconnects a call soon after its credential expires, and the native peer cannot take a new one
+    // mid-call, so ask for the longest it grants: 48 hours.
+    private const int TtlSeconds = 172_800;
     internal const string Udp = "turn:turn.cloudflare.com:3478?transport=udp";
     internal const string Tls = "turns:turn.cloudflare.com:443?transport=tcp";
     private static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false })

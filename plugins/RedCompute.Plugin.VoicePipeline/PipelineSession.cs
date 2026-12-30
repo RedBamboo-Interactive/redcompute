@@ -253,7 +253,7 @@ internal sealed class PipelineSession
         _tasks.Add(Run("speech", SpeechLoopAsync));
         _tasks.Add(Run("updates", UpdateLoopAsync));
         _tasks.Add(Run("backend", BackendLoopAsync));
-        _tasks.Add(Run("limits", LimitsAsync));
+        _tasks.Add(Run("connect", WatchConnectionAsync));
     }
 
     private Task Run(string name, Func<Task> body) => DetachedWork.Start(async () =>
@@ -273,18 +273,11 @@ internal sealed class PipelineSession
         Emit("session.started");
     }
 
-    private async Task LimitsAsync()
+    /// <summary>Gives up on a peer that never opens. An open call has no maximum duration: the coordinator closes an idle one.</summary>
+    private async Task WatchConnectionAsync()
     {
-        var connect = Task.Delay(_settings.ConnectTimeoutMs, _life.Token);
-        var first = await Task.WhenAny(connect, _opened.Task);
-        if (_life.IsCancellationRequested) return;
-        if (first == connect && !_opened.Task.IsCompleted)
-        {
-            await FailAsync("connect_timeout", "The voice connection did not open");
-            return;
-        }
-        await Task.Delay(TimeSpan.FromMinutes(_settings.MaxSessionMinutes), _life.Token);
-        await CloseAsync(); // the end of life, not an error
+        try { await _opened.Task.WaitAsync(TimeSpan.FromMilliseconds(_settings.ConnectTimeoutMs), _life.Token); }
+        catch (TimeoutException) { await FailAsync("connect_timeout", "The voice connection did not open"); }
     }
 
     // ---- events ----

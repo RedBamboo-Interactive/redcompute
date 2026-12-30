@@ -216,6 +216,37 @@ public sealed class SessionExecutionTokenTests
         Assert.Equal("must-not-survive", caller["redleaf_execution_token"]);
     }
 
+    [Fact]
+    public void A_renewing_token_is_signed_again_before_it_expires_and_keeps_its_identity()
+    {
+        var (context, jwt, parent) = CreateFixture();
+        var clock = new ManualClock();
+        Func<string>? source;
+        using (ExecutionContextScope.Push(parent))
+            source = SessionExecutionToken.IssueRenewing(context, "voice", "voice", TimeSpan.FromMinutes(20), clock);
+        Assert.NotNull(source);
+
+        var first = source!();
+        clock.Now = clock.Now.AddMinutes(9);
+        Assert.Same(first, source());
+        clock.Now = clock.Now.AddMinutes(2);
+        var renewed = source(); // the request and its ambient identity are long gone
+        Assert.NotSame(first, renewed);
+
+        Assert.True(ExecutionIdentityClaims.TryRead(jwt.ValidateToken(first)!, out var before, out _));
+        Assert.True(ExecutionIdentityClaims.TryRead(jwt.ValidateToken(renewed)!, out var after, out _));
+        Assert.Equal(before!.ExecutionId, after!.ExecutionId);
+        Assert.Equal(parent.ExecutionId, after.ParentExecutionId);
+        Assert.Equal("user-1", after.Beneficiary.Id);
+        Assert.Null(SessionExecutionToken.IssueRenewing(context, "voice", "voice", TimeSpan.FromMinutes(20)));
+    }
+
+    private sealed class ManualClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
     private static (DefaultHttpContext Context, JwtService Jwt, ExecutionIdentity Parent) CreateFixture()
     {
         var options = new JwtOptions

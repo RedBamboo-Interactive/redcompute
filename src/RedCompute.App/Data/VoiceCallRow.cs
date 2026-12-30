@@ -47,8 +47,8 @@ internal static class VoiceCallEndReasons
     public const string PeerClosed = "peer_closed";
     /// <summary>The provider ended it after reporting an error.</summary>
     public const string ProviderError = "provider_error";
+    /// <summary>Nobody spoke and nothing arrived. An active call has no maximum duration.</summary>
     public const string IdleTimeout = "idle_timeout";
-    public const string MaxLifetime = "max_lifetime";
     /// <summary>The provider could not create it; nothing was ever connected.</summary>
     public const string AdmissionFailed = "admission_failed";
     /// <summary>The admission request was abandoned before the provider answered.</summary>

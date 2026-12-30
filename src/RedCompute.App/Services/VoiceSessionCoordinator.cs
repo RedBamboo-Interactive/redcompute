@@ -40,7 +40,7 @@ public sealed record VoiceSessionStart(
     string AiSessionId,
     JobProvenance Provenance,
     IReadOnlyList<VoiceHistoryMessage>? InitialHistory = null,
-    string? CallbackAccessToken = null,
+    Func<string?>? CallbackAccessToken = null,
     string? ListeningLanguage = null,
     string? ReplyLanguage = null,
     bool AcceptsExactTurnResults = false)
@@ -108,7 +108,8 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         public bool IsRoom { get; init; }
         public required string AiSessionId { get; init; }
         public required JobProvenance Provenance { get; init; }
-        public string? CallbackAccessToken { get; init; }
+        /// <summary>Asked for every callback, so a long call never sends an expired token.</summary>
+        public Func<string?>? CallbackAccessToken { get; init; }
         public required DateTimeOffset CreatedAt { get; init; }
         public required DateTimeOffset LastActivityAt { get; set; }
         public string ProviderSessionId { get; set; } = "";
@@ -226,13 +227,13 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
     private readonly Action<string, Guid?> _log;
     private readonly Uri _callbackUri;
     private readonly TimeSpan _idleTimeout;
-    private readonly TimeSpan _maxLifetime;
+    private readonly TimeSpan _handoffIdleTimeout;
     private readonly TimeSpan _watchdogInterval;
     private readonly TimeSpan _speechQuietPeriod;
     private readonly Func<DateTimeOffset> _utcNow;
 
     public VoiceSessionCoordinator(HttpClient callbacks, Action<string, Guid?> log,
-        string redLeafUrl, TimeSpan? idleTimeout = null, TimeSpan? maxLifetime = null,
+        string redLeafUrl, TimeSpan? idleTimeout = null, TimeSpan? handoffIdleTimeout = null,
         TimeSpan? watchdogInterval = null, Func<DateTimeOffset>? utcNow = null,
         TimeSpan? speechQuietPeriod = null)
     {
@@ -245,12 +246,15 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         _log = log;
         _callbackUri = new Uri(new Uri(redLeafUrl.TrimEnd('/') + "/"),
             "api/apps/nova/callbacks/voice-session");
+        // Inactivity is the only thing that ends a call here: an active one has no maximum duration.
+        // Work in progress may stay silent for longer, but not forever: Nova gives up on a handoff after
+        // ten minutes, so one silent past this was lost and must not keep a forgotten call open.
         _idleTimeout = idleTimeout ?? TimeSpan.FromMinutes(1);
-        _maxLifetime = maxLifetime ?? TimeSpan.FromMinutes(15);
+        _handoffIdleTimeout = handoffIdleTimeout ?? TimeSpan.FromMinutes(15);
         _watchdogInterval = watchdogInterval ?? TimeSpan.FromSeconds(5);
         _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
         if (_idleTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(idleTimeout));
-        if (_maxLifetime <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(maxLifetime));
+        if (_handoffIdleTimeout < _idleTimeout) throw new ArgumentOutOfRangeException(nameof(handoffIdleTimeout));
         if (_watchdogInterval <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(watchdogInterval));
     }
 
@@ -315,7 +319,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                 },
                 evt => HandleProviderEventAsync(state, evt), ct);
             state.ProviderSessionId = created.ProviderSessionId;
-            _ = DetachedWork.Start(() => WatchSessionLifetimeAsync(state));
+            _ = DetachedWork.Start(() => WatchSessionActivityAsync(state));
             return new(Snapshot(state), created.AnswerSdp, supportsExactResults, parallelConversation);
         }
         catch (Exception ex)
@@ -365,7 +369,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
         await state.Gate.WaitAsync(ct);
         try
         {
-            if (state.Status is "closing" or "closed" or "error" || state.ErrorCode is "idle_timeout" or "max_lifetime")
+            if (state.Status is "closing" or "closed" or "error" || state.ErrorCode is "idle_timeout")
                 return false;
             if (state.CancelledDelegations.Contains(delegationId)) return true;
             if (!state.SeenUpdates.Add(update.EventId)) return true;
@@ -738,7 +742,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                 case "session.delegation.created":
                     if (string.IsNullOrWhiteSpace(evt.DelegationId)
                         || state.Status is "closing" or "closed" or "error"
-                        || state.ErrorCode is "idle_timeout" or "max_lifetime") break;
+                        || state.ErrorCode is "idle_timeout") break;
                     state.PendingSolHandoffs?.Add(evt.DelegationId);
                     state.DelegationCount++;
                     Record(state);
@@ -975,9 +979,8 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                 {
                     Content = JsonContent.Create(body),
                 };
-                if (!string.IsNullOrWhiteSpace(state.CallbackAccessToken))
-                    request.Headers.TryAddWithoutValidation(
-                        "Authorization", $"Bearer {state.CallbackAccessToken}");
+                if (state.CallbackAccessToken?.Invoke() is { } token && !string.IsNullOrWhiteSpace(token))
+                    request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
                 using var response = await _callbacks.SendAsync(request, ct);
                 if (response.IsSuccessStatusCode) return;
                 _log($"[Voice] Nova callback {type} failed with HTTP {(int)response.StatusCode} (attempt {attempt})", null);
@@ -1004,7 +1007,7 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
                 _sessions.TryRemove(entry.Key, out _);
     }
 
-    private async Task WatchSessionLifetimeAsync(SessionState state)
+    private async Task WatchSessionActivityAsync(SessionState state)
     {
         try
         {
@@ -1031,24 +1034,20 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
 
     private async Task<bool> ExpireIfInactiveAsync(SessionState state, DateTimeOffset now)
     {
-        string? reason = null;
+        const string reason = VoiceCallEndReasons.IdleTimeout;
         await state.Gate.WaitAsync();
         try
         {
             if (state.Status is "closed" or "closing" or "error") return true;
-            if (now - state.CreatedAt >= _maxLifetime) reason = "max_lifetime";
-            else if (state.PendingSolHandoffs is not { Count: > 0 }
-                && now - state.LastActivityAt >= _idleTimeout) reason = "idle_timeout";
-            if (reason is null)
+            var idleLimit = state.PendingSolHandoffs is { Count: > 0 } ? _handoffIdleTimeout : _idleTimeout;
+            if (now - state.LastActivityAt < idleLimit)
             {
                 if (state.LastActivityAt - state.RecordedActivityAt >= ActivityRecordInterval)
                     Record(state, announce: false);
                 return false;
             }
             state.ErrorCode = reason;
-            state.ErrorMessage = reason == "idle_timeout"
-                ? "Voice session closed after one minute without activity"
-                : "Voice session reached its fifteen-minute safety limit";
+            state.ErrorMessage = $"Voice session closed after {idleLimit.TotalMinutes:0.#} min without activity";
         }
         finally { state.Gate.Release(); }
 

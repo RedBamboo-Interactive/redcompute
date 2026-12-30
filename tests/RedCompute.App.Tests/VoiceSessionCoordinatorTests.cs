@@ -316,7 +316,7 @@ public sealed class VoiceSessionCoordinatorTests
         var provider = new FakeVoiceProvider();
         var coordinator = new VoiceSessionCoordinator(
             new HttpClient(new RecordingHandler()), (_, _) => { }, "http://127.0.0.1:18804",
-            idleTimeout: TimeSpan.FromMinutes(1), maxLifetime: TimeSpan.FromMinutes(15),
+            idleTimeout: TimeSpan.FromMinutes(1),
             watchdogInterval: TimeSpan.FromHours(1), utcNow: () => now);
         var created = await coordinator.CreateAsync(provider, Start("offer"), CancellationToken.None);
 
@@ -415,7 +415,7 @@ public sealed class VoiceSessionCoordinatorTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task Pending_Sol_handoff_cannot_extend_explicit_close_or_the_absolute_lifetime(bool explicitClose)
+    public async Task A_silent_Sol_handoff_cannot_extend_explicit_close_or_keep_a_forgotten_call_open(bool explicitClose)
     {
         var now = new DateTimeOffset(2026, 12, 11, 18, 48, 41, TimeSpan.Zero);
         var provider = new FakeVoiceProvider { SupportsExactTurnResults = true };
@@ -432,7 +432,7 @@ public sealed class VoiceSessionCoordinatorTests
         {
             Assert.False(await coordinator.ExpireIfInactiveAsync(call.Session.Id, now.AddMinutes(15).AddSeconds(-1)));
             Assert.True(await coordinator.ExpireIfInactiveAsync(call.Session.Id, now.AddMinutes(15)));
-            Assert.Equal("max_lifetime", coordinator.Get(call.Session.Id, "user-1")!.ErrorCode);
+            Assert.Equal("idle_timeout", coordinator.Get(call.Session.Id, "user-1")!.ErrorCode);
         }
 
         Assert.Equal(1, provider.CloseCount);
@@ -442,23 +442,68 @@ public sealed class VoiceSessionCoordinatorTests
     }
 
     [Fact]
-    public async Task Activity_extends_idle_window_but_not_absolute_lifetime()
+    public async Task An_active_call_has_no_maximum_duration_and_closes_only_once_idle()
     {
-        var now = new DateTimeOffset(2026, 10, 12, 16, 0, 0, TimeSpan.Zero);
+        var start = new DateTimeOffset(2026, 12, 30, 0, 45, 0, TimeSpan.Zero);
+        var now = start;
         var provider = new FakeVoiceProvider();
         var coordinator = new VoiceSessionCoordinator(
             new HttpClient(new RecordingHandler()), (_, _) => { }, "http://127.0.0.1:18804",
-            idleTimeout: TimeSpan.FromMinutes(1), maxLifetime: TimeSpan.FromMinutes(15),
             watchdogInterval: TimeSpan.FromHours(1), utcNow: () => now);
         var created = await coordinator.CreateAsync(provider, Start("offer"), CancellationToken.None);
 
-        now = now.AddMinutes(14).AddSeconds(30);
-        await provider.Emit(new("session.input_transcript.delta", "active-1", "Still here", 1, 2));
-        Assert.False(await coordinator.ExpireIfInactiveAsync(created.Session.Id, now.AddSeconds(20)));
-        Assert.True(await coordinator.ExpireIfInactiveAsync(created.Session.Id, now.AddSeconds(30)));
+        // Three hours of talking, one exchange every 50 seconds: far past the old 15 and 20 minute limits.
+        for (var turn = 1; now < start.AddHours(3); turn++)
+        {
+            now = now.AddSeconds(50);
+            Assert.False(await coordinator.ExpireIfInactiveAsync(created.Session.Id, now));
+            await provider.Emit(new("session.input_transcript.delta", $"active-{turn}", "Still here", 1, 2));
+        }
+        Assert.Equal(0, provider.CloseCount);
 
+        Assert.False(await coordinator.ExpireIfInactiveAsync(created.Session.Id, now.AddSeconds(59)));
+        Assert.True(await coordinator.ExpireIfInactiveAsync(created.Session.Id, now.AddSeconds(60)));
         Assert.Equal(1, provider.CloseCount);
-        Assert.Equal("max_lifetime", coordinator.Get(created.Session.Id, "user-1")!.ErrorCode);
+        Assert.Equal("idle_timeout", coordinator.Get(created.Session.Id, "user-1")!.ErrorCode);
+    }
+
+    [Fact]
+    public async Task A_Sol_handoff_that_keeps_reporting_is_never_cut()
+    {
+        var now = new DateTimeOffset(2026, 12, 30, 0, 45, 0, TimeSpan.Zero);
+        var provider = new FakeVoiceProvider { SupportsExactTurnResults = true };
+        var coordinator = new VoiceSessionCoordinator(
+            new HttpClient(new RecordingHandler()), (_, _) => { }, "http://127.0.0.1:18804",
+            watchdogInterval: TimeSpan.FromHours(1), utcNow: () => now);
+        var call = await coordinator.CreateAsync(provider, Start("offer") with { AcceptsExactTurnResults = true },
+            default, boundSessionSupportsExactTurnResults: true);
+        await provider.Emit(new("session.delegation.created", "handoff", DelegationId: "task"));
+
+        for (var step = 1; step <= 6; step++)
+        {
+            now = now.AddMinutes(9);
+            Assert.False(await coordinator.ExpireIfInactiveAsync(call.Session.Id, now));
+            Assert.True(await coordinator.UpdateDelegationAsync(call.Session.Id, "task",
+                new($"progress-{step}", "progress", "Checking"), "user-1", false, default));
+        }
+
+        Assert.Equal(0, provider.CloseCount);
+    }
+
+    [Fact]
+    public async Task Every_callback_asks_for_a_current_access_token()
+    {
+        var callbacks = new RecordingHandler();
+        var provider = new FakeVoiceProvider();
+        var token = "first";
+        await NewCoordinator(callbacks).CreateAsync(provider,
+            Start("offer") with { CallbackAccessToken = () => token }, CancellationToken.None);
+
+        await provider.Emit(new("session.started", "started-1"));
+        token = "renewed";
+        await provider.Emit(new("session.delegation.created", "handoff", DelegationId: "task"));
+
+        Assert.Equal(["Bearer first", "Bearer renewed"], callbacks.Authorization);
     }
 
     [Fact]
@@ -472,7 +517,7 @@ public sealed class VoiceSessionCoordinatorTests
             client, (_, _) => { }, "http://127.0.0.1:18804");
         await coordinator.CreateAsync(provider, Start("offer") with
         {
-            CallbackAccessToken = "voice-session-token",
+            CallbackAccessToken = () => "voice-session-token",
         }, CancellationToken.None);
 
         client.DefaultRequestHeaders.Remove("Authorization");

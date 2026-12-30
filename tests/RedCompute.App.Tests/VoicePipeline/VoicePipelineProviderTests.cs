@@ -935,6 +935,26 @@ public sealed class VoicePipelineProviderTests
         Assert.DoesNotContain("session.started", log.Types);
     }
 
+    [Fact(Timeout = 30_000)]
+    public async Task An_open_call_is_not_ended_by_the_connect_timeout_or_an_old_duration_setting()
+    {
+        var peer = new FakePeer(); var log = new EventLog();
+        var provider = VoicePipelineTestKit.NewProvider(Config(c =>
+        {
+            c["connectTimeoutMs"] = 200;
+            c["maxSessionMinutes"] = 1; // a removed setting: a stored config may still carry it
+        }), _ => { }, new FakeCalls(), _ => peer);
+        await provider.StartAsync();
+        var id = (await provider.CreateVoiceSessionAsync(Request(), log.Sink, default)).ProviderSessionId;
+        await log.WaitForType("session.started");
+
+        await Task.Delay(600);
+
+        Assert.Equal(["session.started"], log.Types);
+        Assert.Equal(0, peer.DisposeCount);
+        await provider.CloseVoiceSessionAsync(id, default);
+    }
+
     // ---- the speech capabilities fail ----
 
     [Theory(Timeout = 30_000)]

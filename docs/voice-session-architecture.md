@@ -94,8 +94,9 @@ when the native peer cannot gather a relay candidate.
 The existing Voice Pipeline Provider settings are `turnEnabled` (default false) and `turnKeyId`.
 For vault destination binding, set the Provider entity's `endpoint_url` to `https://rtc.live.cloudflare.com`
 before storing the TURN secret in its existing vaulted `api_key` field. The plugin sends it only to the fixed
-Cloudflare credential endpoint. It mints separate browser and native credentials with 20-minute lifetimes
-and an eight-second deadline for the pair. The browser receives only Cloudflare TURN UDP on 3478 and TURN over
+Cloudflare credential endpoint. It mints separate browser and native credentials with 48-hour lifetimes
+(Cloudflare's maximum; it disconnects a call soon after its credential expires, and the native peer cannot take a new
+one mid-call) and an eight-second deadline for the pair. The browser receives only Cloudflare TURN UDP on 3478 and TURN over
 TLS on 443. The shipped libdatachannel v0.25.0 uses libjuice and receives only UDP/3478. The native peer binds
 outbound-capable IPv4 interfaces and advertises a relay-only answer. Media requires the selected browser endpoint
 to match a UDP relay candidate in the offer, including a matching endpoint reported as peer-reflexive. libjuice can
@@ -159,6 +160,11 @@ Response:
 
 `GET /voice-session/sessions/{id}` returns a confidentiality-safe lifecycle snapshot after authorization.
 
+An active call has no maximum duration. The coordinator closes it after one minute without speech, a delegation or an
+update (`idle_timeout`); while a Nova handoff is pending it waits 15 minutes for any sign of it, longer than Nova itself
+waits for a result. The callback token is renewed for as long as the call runs. Only two outside limits remain: the
+48-hour TURN credential of a relayed call, and OpenAI Live's own session duration limit, which it does not publish.
+
 `GET /voice-session/sessions?limit=&since=` lists durable, content-free call records, newest first:
 `{ items: VoiceCallRecord[], total }` (`limit` default 200, at most 5000; `since` filters on `createdAt`; `total`
 counts the matches before `limit`). A record (`VoiceCalls` table in the job database) holds the id, the provider's name
@@ -166,9 +172,9 @@ under the voice-session capability, model, `isRoom`, `discussionId`, `originApp`
 (`connecting|active|closed|failed`), `createdAt`, `connectedAt`, `closedAt`, `durationMs`, `endReason`, `errorCode` and
 `delegationCount`; never SDP, instructions, history, transcripts, voice prompts or tokens. It is written at admission
 and updated on connection, delegation and provider error, and exactly once when the call ends: `client_close`,
-`peer_closed`, `provider_error`, `idle_timeout`, `max_lifetime`, `admission_failed`, `admission_cancelled`,
+`peer_closed`, `provider_error`, `idle_timeout`, `admission_failed`, `admission_cancelled`,
 `watchdog_failed`, `host_shutdown`, or, for a call a previous process left open, `host_restart` at its last known
-activity. Writes go through one background writer and never delay a call. It is scoped like the snapshot route (the
+activity. Records from before the duration limit was removed can also say `max_lifetime`. Writes go through one background writer and never delay a call. It is scoped like the snapshot route (the
 call's beneficiary, or trusted RedLeaf infrastructure), and each change is broadcast as `voice-session.updated`.
 
 `POST /voice-session/sessions/{id}/delegations/{delegationId}/update` accepts `thinking`, `commentary`, or `failed` updates from the owning Nova execution. It is idempotent by `eventId`.

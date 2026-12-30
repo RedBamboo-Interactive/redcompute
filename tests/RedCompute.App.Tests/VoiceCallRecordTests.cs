@@ -146,29 +146,29 @@ public sealed class VoiceCallRecordTests : IDisposable
     }
 
     [Theory]
-    [InlineData(2, VoiceCallEndReasons.IdleTimeout)]
-    [InlineData(16, VoiceCallEndReasons.MaxLifetime)]
-    public async Task The_safety_reaper_records_its_reason_without_an_error_code(int minutes, string reason)
+    [InlineData(0)]
+    [InlineData(45)]
+    public async Task The_idle_reaper_records_its_reason_without_an_error_code(int activeMinutes)
     {
         var clock = new Clock(T0);
         var (coordinator, provider, records) = NewCall(clock);
         var id = (await coordinator.CreateAsync(provider, Start(), default)).Session.Id;
         await provider.Emit(new("session.started", "started-1"));
-        if (reason == VoiceCallEndReasons.MaxLifetime)
-            for (var minute = 1; minute < minutes; minute++)
-            {
-                clock.Now = T0.AddMinutes(minute);
-                await provider.Emit(new("session.input_transcript.delta", $"in-{minute}", "still here", 0, 10));
-            }
+        for (var half = 1; half <= activeMinutes * 2; half++)
+        {
+            clock.Now = T0.AddSeconds(30 * half);
+            Assert.False(await coordinator.ExpireIfInactiveAsync(id, clock.Now));
+            await provider.Emit(new("session.input_transcript.delta", $"in-{half}", "still here", 0, 10));
+        }
 
-        clock.Now = T0.AddMinutes(minutes);
+        clock.Now = T0.AddMinutes(activeMinutes + 2);
         Assert.True(await coordinator.ExpireIfInactiveAsync(id, clock.Now));
 
         var ended = Assert.Single(records.Ended(id));
         Assert.Equal(VoiceCallStatuses.Closed, ended.Status);
-        Assert.Equal(reason, ended.EndReason);
+        Assert.Equal(VoiceCallEndReasons.IdleTimeout, ended.EndReason);
         Assert.Null(ended.ErrorCode);
-        Assert.Equal(T0.AddMinutes(minutes), ended.ClosedAt);
+        Assert.Equal(T0.AddMinutes(activeMinutes + 2), ended.ClosedAt);
     }
 
     [Fact]
@@ -293,7 +293,7 @@ public sealed class VoiceCallRecordTests : IDisposable
             OfferSdp = $"v=0 {Secret}-sdp",
             Instructions = $"{Secret}-instructions",
             InitialHistory = [new("user", $"{Secret}-history")],
-            CallbackAccessToken = $"{Secret}-token",
+            CallbackAccessToken = () => $"{Secret}-token",
         };
         var id = (await coordinator.CreateAsync(provider, start with { CapabilityProviderName = "pipeline-instance" }, default)).Session.Id;
         await provider.Emit(new("session.started", "started-1"));
