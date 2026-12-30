@@ -21,7 +21,11 @@ public sealed class WindowsSessionGitBashTests
         {
             var a = Directory.CreateDirectory(Path.Combine(root.FullName, "a")).FullName;
             var b = Directory.CreateDirectory(Path.Combine(root.FullName, "b")).FullName;
-            var aBase = SessionScratch.Environment(a, suiteAccess: false, sessionId: "a")!;
+            // Run from an agent session, this process inherits that session's own private Bash, which is never copied again.
+            var aBase = new Dictionary<string, string>(SessionScratch.Environment(a, suiteAccess: false, sessionId: "a")!)
+            {
+                [WindowsSessionGitBash.ClaudeBashPathVariable] = "",
+            };
             var bBase = SessionScratch.Environment(b, suiteAccess: false, sessionId: "b")!;
             void Log(string _, Guid? __) { }
             aRuntime = WindowsSessionGitBash.Prepare(LocalExecutionHost.Shared, new(aBase, true, false, Log));
