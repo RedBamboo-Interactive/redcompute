@@ -60,7 +60,7 @@ public sealed class ElevenLabsLiveSpeechTests
 
     [Theory]
     [InlineData("eleven_v3", "Oh, okay.", "Oh, [sighs] okay.", "Oh, [sighs] okay.")]
-    [InlineData("eleven_v4_turbo", "…", "[laughs]", "[laughs]")]
+    [InlineData("eleven_v4_turbo", "…", "[laughs]", "[laughs] …")] // a tag alone answers 400 input_text_empty
     [InlineData("eleven_flash_v2_5", "Oh, okay.", "Oh, [sighs] okay.", "Oh, okay.")]
     [InlineData("eleven_flash_v2_5", "…", "[laughs]", null)]
     public async Task Inline_cues_reach_only_a_model_that_performs_them_and_never_beside_an_emotion(

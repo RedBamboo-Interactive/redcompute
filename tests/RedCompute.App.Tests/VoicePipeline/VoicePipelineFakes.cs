@@ -304,9 +304,10 @@ internal static class VoicePipelineTestKit
 
     public static async Task<(VoicePipelineProvider Provider, string SessionId)> OpenAsync(FakeCalls calls, FakePeer peer, EventLog log,
         Action<Dictionary<string, object?>>? tweak = null, string voice = "tts-test/Serena",
-        bool acceptsExactTurnResults = true, CancellationToken ct = default, bool parallelConversation = false, TimeProvider? time = null)
+        bool acceptsExactTurnResults = true, CancellationToken ct = default, bool parallelConversation = false, TimeProvider? time = null,
+        Action<string>? trace = null)
     {
-        var provider = VoicePipelineTestKit.NewProvider(Config(tweak), _ => { }, calls, _ => peer, time);
+        var provider = VoicePipelineTestKit.NewProvider(Config(tweak), trace ?? (_ => { }), calls, _ => peer, time);
         await provider.StartAsync();
         var created = await provider.CreateVoiceSessionAsync(Request(voice, acceptsExactTurnResults: acceptsExactTurnResults, parallelConversation: parallelConversation),
             log.Sink, ct);

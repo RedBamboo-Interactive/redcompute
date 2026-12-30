@@ -234,7 +234,8 @@ public sealed class VoiceOwnWordsTests
         var calls = new FakeCalls { TtsError = error };
         using var peer = new FakePeer();
         var log = new EventLog();
-        var (provider, id) = await OpenAsync(calls, peer, log, c => c["ttsProvider"] = tts, tts + "/Voice", ct: ct);
+        var stages = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var (provider, id) = await OpenAsync(calls, peer, log, c => c["ttsProvider"] = tts, tts + "/Voice", ct: ct, trace: stages.Enqueue);
         try
         {
             var d = await TurnAsync(peer, log, ct);
@@ -243,6 +244,11 @@ public sealed class VoiceOwnWordsTests
             Assert.Equal("completed", ended.TranscriptReason);
             Assert.Equal(tts == "elevenlabs" ? ["[laughs]"] : [], calls.TtsCalls.Select(call => (string)call.Parameters["expressiveText"]!));
             Assert.DoesNotContain(calls.SpokenTexts, text => text.Contains('['));
+            string? reason = tts == "elevenlabs" ? error : EphemeralErrorCodes.ValidationFailed;
+            var skipped = stages.Where(line => line.Contains("stage=sound_skipped ")).ToArray();
+            if (reason is null) Assert.Empty(skipped);
+            else Assert.Contains($"reason={reason} ", Assert.Single(skipped)); // the log says why, without the sound
+            Assert.DoesNotContain(stages, line => line.Contains("laughs"));
 
             calls.TtsError = null;
             await provider.SendDelegationUpdateAsync(id, d, Update("result", "commentary", Final), ct);

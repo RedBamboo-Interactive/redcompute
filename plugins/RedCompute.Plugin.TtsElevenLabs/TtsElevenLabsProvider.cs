@@ -81,7 +81,10 @@ public partial class TtsElevenLabsProvider : IPluginProvider, ICustomEndpointPro
 
         // Only models with audio-tag support receive delivery cues. Flash still gets plain speech.
         var emotion = parameters.GetValueOrDefault("emotion")?.ToString();
-        if (performsTags && !string.IsNullOrWhiteSpace(expressive)) text = expressive; // the agent placed its own cues
+        // The agent placed its own cues. ElevenLabs refuses a text with nothing left once its tags are removed
+        // (400 input_text_empty), so a sound alone keeps the wordless text it came with.
+        if (performsTags && !string.IsNullOrWhiteSpace(expressive))
+            text = text.Any(char.IsLetterOrDigit) ? expressive : $"{expressive} {text}";
         else if (performsTags)
         {
             var tag = emotion is "excited" or "happy" or "sad" or "angry" or "sarcastic" or "curious" or "confident"

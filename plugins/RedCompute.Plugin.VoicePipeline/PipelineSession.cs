@@ -2160,14 +2160,19 @@ internal sealed class PipelineSession
                     channel.Writer.TryWrite(chunk);
                 }
                 audio.TotalSamples = produced;
+                if (produced == 0 && text.Length == 0) Mark("sound_skipped", detail: "reason=tts_no_audio");
                 channel.Writer.TryComplete();
             }
             catch (OperationCanceledException) when (directFirstSentence && !ct.IsCancellationRequested)
             {
                 channel.Writer.TryComplete(new TtsFailure("tts_timeout"));
             }
-            // A sound that could not be made is no failed reply: no word was lost.
-            catch (Exception) when (text.Length == 0 && !ct.IsCancellationRequested) { channel.Writer.TryComplete(); }
+            // A sound that could not be made is no failed reply: no word was lost. Only the log says so.
+            catch (Exception ex) when (text.Length == 0 && !ct.IsCancellationRequested)
+            {
+                Mark("sound_skipped", detail: $"reason={(ex is TtsFailure ? ex.Message : ex.GetType().Name)}");
+                channel.Writer.TryComplete();
+            }
             catch (Exception ex) { channel.Writer.TryComplete(ex); }
         }, CancellationToken.None);
         return audio;
