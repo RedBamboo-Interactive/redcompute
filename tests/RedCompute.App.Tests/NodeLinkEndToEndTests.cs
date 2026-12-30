@@ -184,12 +184,13 @@ public sealed class NodeLinkEndToEndTests(ITestOutputHelper output)
             _agentRun = _agent.RunAsync(_cts.Token);
 
             // 1. Linked, described, reported: the registry holds what the agent said about itself.
-            await UntilAsync(() => _registry.Find(_nodeId) is { Status: NodeStatus.Online, Link.CredentialStore: "file", Report.Hardware: not null },
-                "the node to link and describe itself");
+            // The hub asks for its CLIs and its hardware at once, and either answer may come first.
+            await UntilAsync(() => _registry.Find(_nodeId) is
+                    { Status: NodeStatus.Online, Link.CredentialStore: "file", Report: { Hardware: not null, Clis.Count: > 0 } },
+                "the node to link, describe itself and report its hardware and CLIs");
             var linked = _registry.Find(_nodeId)!;
             if (linked.Link!.AgentVersion != AgentIdentity.Version) return $"agent version {linked.Link.AgentVersion}";
             if (linked.Report!.Hardware!.NodeId != _nodeId) return "the hardware sample names another node";
-            if (linked.Report.Clis.Count == 0) return "no CLI report";
 
             // 2. Exactly once, in order, through whatever the proxy does.
             NodeEchoResult? echo = null;

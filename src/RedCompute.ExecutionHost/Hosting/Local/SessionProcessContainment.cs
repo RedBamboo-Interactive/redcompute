@@ -645,6 +645,92 @@ internal static class SessionProcessContainment
 
         /// <summary>(pid, parent pid) of every process now.</summary>
         public static List<(int Pid, int ParentPid)> Snapshot()
+            => BasicProcesses(static (pid, parent, _) => (pid, parent)) ?? ToolhelpSnapshot();
+
+        /// <summary>
+        /// The name of every process now, as <see cref="Process.ProcessName"/> gives it, or null where Windows has no
+        /// light list. Asking a Process instead costs a full process and thread listing for each protected one.
+        /// </summary>
+        public static Dictionary<int, string>? ProcessNames()
+            => BasicProcesses(static (pid, _, name) => (Pid: pid, Name: ShortName(name)))?.ToDictionary(row => row.Pid, row => row.Name);
+
+        private static string ShortName(UnicodeString image)
+        {
+            if (image.Length == 0 || image.Buffer == IntPtr.Zero) return "";
+            var name = Marshal.PtrToStringUni(image.Buffer, image.Length / 2);
+            return name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name[..^4] : name;
+        }
+
+        // SystemBasicProcessInformation: every process without its threads. Toolhelp lists the threads too, which on a busy
+        // PC is nearly all of its cost (2026-12-30, 676 processes and 7,764 threads: 31 ms of kernel time against 0.1 ms).
+        private const int SystemBasicProcessInformation = 252;
+        private const int StatusInfoLengthMismatch = unchecked((int)0xC0000004);
+        private static int _basicBuffer = 128 * 1024;
+        private static bool _basicUnavailable = !Environment.Is64BitProcess;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct UnicodeString
+        {
+            public ushort Length, MaximumLength;
+            public IntPtr Buffer;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BasicProcess
+        {
+            public uint NextEntryOffset;
+            public IntPtr ProcessId, ParentProcessId;
+            public ulong SequenceNumber;
+            public UnicodeString ImageName;
+        }
+
+        [DllImport("ntdll.dll")]
+        private static extern int NtQuerySystemInformation(int infoClass, IntPtr buffer, int length, out int needed);
+
+        /// <summary>
+        /// Every process in one light query, or null when this Windows does not know it (older ones refuse the class) or
+        /// its answer is not one this layout reads: a list without this very process is not believed.
+        /// </summary>
+        private static List<T>? BasicProcesses<T>(Func<int, int, UnicodeString, T> row)
+        {
+            if (Volatile.Read(ref _basicUnavailable)) return null;
+            for (var attempt = 0; attempt < 5; attempt++)
+            {
+                var length = Volatile.Read(ref _basicBuffer);
+                var buffer = Marshal.AllocHGlobal(length);
+                try
+                {
+                    var status = NtQuerySystemInformation(SystemBasicProcessInformation, buffer, length, out var used);
+                    if (status == StatusInfoLengthMismatch)
+                    {
+                        // Processes start between two calls: ask for room to spare.
+                        Volatile.Write(ref _basicBuffer, Math.Max(used, length) + 64 * 1024);
+                        continue;
+                    }
+                    var rows = new List<T>();
+                    var self = false;
+                    for (long offset = 0; status == 0 && offset + Marshal.SizeOf<BasicProcess>() <= used;)
+                    {
+                        var entry = Marshal.PtrToStructure<BasicProcess>(buffer + (nint)offset);
+                        rows.Add(row((int)entry.ProcessId, (int)entry.ParentProcessId, entry.ImageName));
+                        self |= (int)entry.ProcessId == Environment.ProcessId;
+                        if (entry.NextEntryOffset == 0) break;
+                        offset += entry.NextEntryOffset;
+                    }
+                    if (self) return rows;
+                    Volatile.Write(ref _basicUnavailable, true);
+                    return null;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
+            }
+            return null;
+        }
+
+        /// <summary>The documented listing, for a Windows without the light one.</summary>
+        internal static List<(int Pid, int ParentPid)> ToolhelpSnapshot()
         {
             var result = new List<(int, int)>();
             var snapshot = CreateToolhelp32Snapshot(0x2, 0);

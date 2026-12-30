@@ -17,11 +17,20 @@ internal sealed partial class LocalHardware : IHostHardware
     public IHostHardwareSampler OpenSampler() => new LocalHardwareSampler();
 
     /// <summary>
-    /// Every process twice, as the monitor's attribution read them: first each one's parent (only
-    /// where the OS answers, a failure skipping just that process), then the PIDs to walk.
+    /// Every process and its parent. Windows: the one listing containment reads too. Elsewhere every
+    /// process twice: first each one's parent (only where the OS answers, a failure skipping just that
+    /// process), then the PIDs to walk.
     /// </summary>
     public HostProcessParentage ProcessParentage()
     {
+        if (OperatingSystem.IsWindows())
+        {
+            var processes = SessionProcessContainment.Native.Snapshot();
+            return new HostProcessParentage(
+                processes.Where(process => process.ParentPid > 0).ToDictionary(process => process.Pid, process => process.ParentPid),
+                processes.Select(process => process.Pid).ToList());
+        }
+
         // Build child→parent map to attribute child process VRAM to capabilities
         var childToParent = new Dictionary<int, int>();
         try
@@ -55,26 +64,12 @@ internal sealed partial class LocalHardware : IHostHardware
 
     private static int GetParentProcessId(int pid)
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            try
-            {
-                return OperatingSystem.IsLinux()
-                       && LinuxProc.TryParseParentPid(File.ReadAllText($"/proc/{pid}/stat"), out var parent)
-                    ? parent
-                    : 0;
-            }
-            catch { return 0; }
-        }
-
         try
         {
-            using var proc = Process.GetProcessById(pid);
-            var handle = proc.Handle;
-            var pbi = new NtInterop.PROCESS_BASIC_INFORMATION();
-            int status = NtInterop.NtQueryInformationProcess(handle, 0, ref pbi,
-                System.Runtime.InteropServices.Marshal.SizeOf(pbi), out _);
-            return status == 0 ? (int)pbi.InheritedFromUniqueProcessId : 0;
+            return OperatingSystem.IsLinux()
+                   && LinuxProc.TryParseParentPid(File.ReadAllText($"/proc/{pid}/stat"), out var parent)
+                ? parent
+                : 0;
         }
         catch { return 0; }
     }
@@ -339,12 +334,20 @@ internal sealed class LocalHardwareSampler : IHostHardwareSampler
         }
         catch { return []; }
 
+        var names = byPid.Count > 0 ? SessionProcessContainment.Native.ProcessNames() : null;
         var result = new List<GpuProcessInfo>();
         foreach (var (pid, bytes) in byPid)
         {
-            string procName;
-            try { procName = Process.GetProcessById((int)pid).ProcessName; }
-            catch { continue; }
+            string? procName;
+            if (names is null)
+            {
+                try { procName = Process.GetProcessById((int)pid).ProcessName; }
+                catch { continue; }
+            }
+            else if (!names.TryGetValue((int)pid, out procName))
+            {
+                continue; // it has exited
+            }
 
             result.Add(new GpuProcessInfo
             {

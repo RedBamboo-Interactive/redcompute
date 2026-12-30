@@ -210,12 +210,10 @@ public sealed class NodeZeroCharacterizationTests : IDisposable
         throw new TimeoutException($"No child of {parent} appeared");
     }
 
+    /// <summary>From the documented listing, which attribution itself reads only where Windows has no lighter one.</summary>
     private static int ParentOf(int pid)
-    {
-        // The parent reader attribution walks, moved with the sampling into the local host.
-        var method = typeof(LocalHardware).GetMethod("GetParentProcessId", BindingFlags.Static | BindingFlags.NonPublic)!;
-        return (int)method.Invoke(null, [pid])!;
-    }
+        => SessionProcessContainment.Native.ToolhelpSnapshot().Where(process => process.Pid == pid)
+            .Select(process => process.ParentPid).FirstOrDefault();
 
     public void Dispose()
     {

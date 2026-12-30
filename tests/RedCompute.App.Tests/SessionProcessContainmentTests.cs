@@ -740,6 +740,36 @@ public sealed class SessionProcessContainmentTests : IDisposable
         return (registry, result.Process.Id, server);
     }
 
+    [WindowsFact("Compares two Windows process listings")]
+    public void The_light_process_listing_misses_nothing_the_documented_one_has()
+    {
+        // Containment proves a child by finding it here with its parent: a listing that left one out would let it escape.
+        for (var round = 0; round < 20; round++)
+        {
+            using var child = StartPing();
+            var before = SessionProcessContainment.Native.Snapshot();
+            var documented = SessionProcessContainment.Native.ToolhelpSnapshot();
+            var after = SessionProcessContainment.Native.Snapshot();
+
+            Assert.Contains((child.Id, Environment.ProcessId), before);
+            // Whatever ran throughout is in all three; the documented one names nothing the others never saw.
+            Assert.Empty(before.Intersect(after).Except(documented));
+            Assert.Empty(documented.Except(before.Union(after)));
+            child.Kill();
+        }
+    }
+
+    [WindowsFact("Compares process names read two ways")]
+    public void The_light_listing_names_a_process_as_Process_does()
+    {
+        using var child = StartPing();
+        var names = SessionProcessContainment.Native.ProcessNames();
+        if (names is null) return; // this Windows has no light listing; the sampler asks each Process instead
+        using var self = Process.GetCurrentProcess();
+        Assert.Equal(self.ProcessName, names[self.Id]);
+        Assert.Equal(child.ProcessName, names[child.Id]);
+    }
+
     /// <summary>
     /// A job this test process joins for the rest of its life, standing in for RedLeaf's. Without
     /// kill-on-close, so nothing ever dies of it, and without breakaway, like RedLeaf's.
