@@ -21,7 +21,7 @@ internal static class SpeechCues
     private static readonly Regex Touching = new(Cue + @"(?=\[\p{L})", RegexOptions.Compiled);
 
     // A private-use character stands for each cue while the text around it is cleaned.
-    private const char FirstMark = '';
+    private const char FirstMark = '\uE000';
 
     /// <summary>A cue and the number of spoken characters (spaces apart) before it.</summary>
     internal readonly record struct Placed(int Offset, string Tag);

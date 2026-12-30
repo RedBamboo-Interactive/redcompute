@@ -386,8 +386,10 @@ public sealed class VoiceSessionCoordinatorTests
         finally { await coordinator.CloseAsync(call.Session.Id, "user-1", false, default); }
     }
 
-    [Fact]
-    public async Task Remaining_Sol_handoffs_protect_the_call_until_the_last_one_settles()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // a Claude session: a silent lookup of more than a minute must not hang up on the person
+    public async Task Remaining_Sol_handoffs_protect_the_call_until_the_last_one_settles(bool exactTurns)
     {
         var now = new DateTimeOffset(2026, 12, 11, 18, 48, 41, TimeSpan.Zero);
         var provider = new FakeVoiceProvider { SupportsExactTurnResults = true };
@@ -395,7 +397,7 @@ public sealed class VoiceSessionCoordinatorTests
             new HttpClient(new RecordingHandler()), (_, _) => { }, "http://127.0.0.1:18804",
             watchdogInterval: TimeSpan.FromHours(1), utcNow: () => now);
         var call = await coordinator.CreateAsync(provider, Start("offer") with { AcceptsExactTurnResults = true },
-            default, boundSessionSupportsExactTurnResults: true);
+            default, boundSessionSupportsExactTurnResults: exactTurns);
         await provider.Emit(new("session.delegation.created", "first", DelegationId: "task-1"));
         await provider.Emit(new("session.delegation.created", "second", DelegationId: "task-2"));
 

@@ -288,7 +288,8 @@ public sealed class VoiceSessionCoordinator : IVoiceCallAuthority
             CallAuthorization = new SessionCallAuthorization(id),
             InferenceTarget = inferenceTarget,
             ParallelConversation = parallelConversation,
-            PendingSolHandoffs = exactResults ? new(StringComparer.Ordinal) : null,
+            // Every session behind the pipeline reports how its work ended, with or without exact turn results (Claude).
+            PendingSolHandoffs = provider.SupportsExactTurnResults ? new(StringComparer.Ordinal) : null,
             CreatedAt = now,
             LastActivityAt = now,
             RecordProvider = string.IsNullOrWhiteSpace(request.CapabilityProviderName)
