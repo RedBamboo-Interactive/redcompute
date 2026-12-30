@@ -112,9 +112,13 @@ public sealed class VoiceOwnWordsTests
             await DrainToCaptionAsync(peer, log, Final, ct);
 
             Assert.Equal([Interim, "Still looking, nearly there now.", Final], Captions(log));
-            Assert.Equal([Interim, "Still looking, nearly there now.", Final], calls.SpokenTexts);
-            Assert.Equal(["[gasps] " + Interim, null, Final + " [laughs]"],
-                calls.TtsCalls.Select(call => call.Parameters.GetValueOrDefault("expressiveText") as string));
+            // Sentences are prepared in parallel, so their synthesis calls arrive in any order.
+            var cues = calls.TtsCalls.ToDictionary(call => (string)call.Parameters["text"]!,
+                call => call.Parameters.GetValueOrDefault("expressiveText") as string);
+            Assert.Equal(3, cues.Count);
+            Assert.Equal("[gasps] " + Interim, cues[Interim]);
+            Assert.Null(cues["Still looking, nearly there now."]);
+            Assert.Equal(Final + " [laughs]", cues[Final]);
             Assert.All(log.Of("session.output_transcript.delta"), e => Assert.Equal(d, e.DelegationId));
             Assert.Equal(1, provider.MetricsOf(id)!.StaleUpdatesIgnored);
             Assert.Empty(log.Of("session.delegation.cancelled"));
@@ -196,7 +200,7 @@ public sealed class VoiceOwnWordsTests
             await Task.Delay(1_200, ct); // past the "taking longer" wait: its timer is stopped
 
             Assert.Equal(said, Captions(log));
-            Assert.Equal(said, calls.SpokenTexts);
+            Assert.Equal(said.Order(), calls.SpokenTexts.Order()); // prepared in parallel
             Assert.Empty(log.Of("session.notice"));
             Assert.Empty(log.Of("session.output_transcript.ended"));
             Assert.Empty(log.Of("session.delegation.cancelled"));
