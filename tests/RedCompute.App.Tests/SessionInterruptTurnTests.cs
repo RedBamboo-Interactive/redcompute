@@ -539,6 +539,46 @@ public sealed class SessionInterruptAdmissionEndpointTests
         Assert.Equal("also", item.GetProperty("turnId").GetString());
     }
 
+    // 2026-12-30: one automation note into LIVE marked its turn as having nobody to answer. Nova signs a
+    // person's message as its Agent and names the target session, so the next message inherited that mark
+    // and set it again: every later "send into this turn" was silently recorded as after-current.
+    [Theory]
+    [InlineData(JobCauses.Beneficiary, "steer-current", false)]
+    [InlineData(JobCauses.Agent, "after-current", true)]
+    public async Task A_persons_steer_never_inherits_the_question_policy_of_the_session_it_goes_to(
+        string cause, string delivery, bool questionsDisabled)
+    {
+        using var f = new SessionInterruptTurnTests.Fixture();
+        await using var api = await Api.CreateAsync(f);
+        await f.DeliverAsync("workflow");
+        f.Runtime.Info.ActiveTurnQuestionsDisabled = true;
+
+        var (_, reply) = await api.PostMessageAsync(
+            new { content = "also", messageUid = "also", delivery = "steer-current", waitForDelivery = false },
+            api.SignedByNova(cause));
+
+        var item = reply.GetProperty("item");
+        Assert.Equal(delivery, item.GetProperty("requestedDelivery").GetString());
+        Assert.Equal(delivery, item.GetProperty("delivery").GetString());
+        var stored = (await f.Store.GetAsync("session", item.GetProperty("id").GetString()!, "owner"))!;
+        Assert.Equal(questionsDisabled, SessionTurnQuestions.RequiresNonInteractive(stored.Provenance));
+    }
+
+    [Fact]
+    public async Task A_workflow_input_a_person_started_still_waits_for_its_own_turn()
+    {
+        using var f = new SessionInterruptTurnTests.Fixture();
+        await using var api = await Api.CreateAsync(f);
+        await f.DeliverAsync("running");
+
+        var (_, reply) = await api.PostMessageAsync(
+            new { content = "step", messageUid = "step", delivery = "steer-current" },
+            api.SignedByNova(JobCauses.Beneficiary,
+                new ExecutionContextReference(SessionTurnQuestions.ContextKind, SessionTurnQuestions.DisabledValue)));
+
+        Assert.Equal("after-current", reply.GetProperty("item").GetProperty("delivery").GetString());
+    }
+
     [Theory]
     [InlineData("""{"content":"café"}""")]
     [InlineData("""{"input":[{"type":"text","text":"café"}]}""")]
@@ -618,6 +658,17 @@ public sealed class SessionInterruptAdmissionEndpointTests
 
         private RouteEndpoint _steer = null!;
         internal ClaimsPrincipal Stranger = null!;
+        private Func<ExecutionIdentity, ClaimsPrincipal> _sign = null!;
+
+        // The identity Nova sends a discussion message with: its Agent as the actor, the owner as the
+        // beneficiary, and the session the message goes to in the context.
+        internal ClaimsPrincipal SignedByNova(string cause, params ExecutionContextReference[] extra) => _sign(new(
+            ExecutionIdentity.CurrentSchemaVersion, Guid.NewGuid().ToString(),
+            new ExecutionAppIdentity("nova", "Nova", "app-entity", null, null),
+            new ExecutionActorIdentity("agent", "nova", "Nova", "agent-entity", null),
+            new ExecutionBeneficiaryIdentity("user", "owner", "Owner", null),
+            [new ExecutionContextReference("discussion", "live"), new ExecutionContextReference("session", "session"),
+                new ExecutionContextReference(JobCauses.ContextKind, cause), .. extra]));
 
         private Api(WebApplication app, RouteEndpoint message, ClaimsPrincipal user) { _app = app; _message = message; _user = user; }
 
@@ -657,16 +708,24 @@ public sealed class SessionInterruptAdmissionEndpointTests
             var steer = ((IEndpointRouteBuilder)app).DataSources.SelectMany(d => d.Endpoints).OfType<RouteEndpoint>()
                 .Single(e => e.RoutePattern.RawText == "/ai-session/sessions/{id}/input-queue/{itemId}/steer");
             var stranger = jwt.ValidateToken(jwt.GenerateAccessToken("stranger", "stranger@test", "Stranger", ["operator"]))!;
-            return new Api(app, message, user) { _steer = steer, Stranger = stranger };
+            return new Api(app, message, user)
+            {
+                _steer = steer, Stranger = stranger,
+                _sign = identity => jwt.ValidateToken(new ExecutionTokenIssuer(jwt, options)
+                    .Issue(identity, new ExecutionPrincipal("owner", "owner@test", "Owner", ["operator"])).AccessToken)!,
+            };
         }
 
-        internal Task<(int Status, JsonElement Reply)> PostMessageAsync(object body)
-            => PostMessageBytesAsync(JsonSerializer.SerializeToUtf8Bytes(body));
+        internal Task<(int Status, JsonElement Reply)> PostMessageAsync(object body, ClaimsPrincipal? user = null)
+            => PostMessageBytesAsync(JsonSerializer.SerializeToUtf8Bytes(body), user: user);
 
         internal async Task<(int Status, JsonElement Reply)> PostMessageBytesAsync(
-            byte[] bytes, string contentType = "application/json")
+            byte[] bytes, string contentType = "application/json", ClaimsPrincipal? user = null)
         {
-            var ctx = new DefaultHttpContext { RequestServices = _app.Services, User = _user };
+            var ctx = new DefaultHttpContext { RequestServices = _app.Services, User = user ?? _user };
+            // What the auth middleware does for a signed execution token.
+            if (ExecutionIdentityClaims.TryRead(ctx.User, out var identity, out _))
+                ctx.Items[ExecutionIdentityClaims.HttpContextItemKey] = identity;
             ctx.SetEndpoint(_message); ctx.Request.RouteValues["id"] = "session";
             ctx.Request.Method = "POST"; ctx.Request.ContentType = contentType;
             ctx.Request.Body = new MemoryStream(bytes); ctx.Request.ContentLength = bytes.Length;

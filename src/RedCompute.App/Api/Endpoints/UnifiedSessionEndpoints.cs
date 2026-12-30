@@ -185,8 +185,12 @@ public static partial class UnifiedSessionEndpoints
 
         JobProvenance WithCallerQuestionPolicy(HttpContext context, JobProvenance provenance)
         {
+            // What a person typed has someone to answer it. An app signs it as its Agent and names the
+            // session it goes to, so without this the input would inherit that session's own last turn:
+            // one Workflow input would then hold every later message of the person's as after-current.
             if (SessionTurnQuestions.RequiresNonInteractive(provenance)
-                || provenance.Assurance != JobProvenanceAssurance.Verified)
+                || provenance.Assurance != JobProvenanceAssurance.Verified
+                || provenance.Cause == JobCauses.Beneficiary)
                 return provenance;
 
             // An interactive process may be executing a Workflow input on this turn. Its
