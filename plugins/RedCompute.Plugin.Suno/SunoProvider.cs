@@ -861,12 +861,14 @@ public sealed class SunoProvider : IPluginProvider
         if (value.ValueKind == JsonValueKind.Number)
         {
             if (value.TryGetInt32(out var numeric)) return numeric;
-            if (value.TryGetDecimal(out var decimalValue) && decimalValue is >= 0 and <= int.MaxValue && decimalValue == Math.Truncate(decimalValue))
+            // The balance can carry a fraction of a credit. Whole credits keep the difference
+            // between two readings right for whole-credit work.
+            if (value.TryGetDecimal(out var decimalValue) && decimalValue is >= 0 and <= int.MaxValue)
                 return (int)decimalValue;
         }
         if (value.ValueKind == JsonValueKind.String &&
             decimal.TryParse(value.GetString(), NumberStyles.Number, CultureInfo.InvariantCulture, out var textValue) &&
-            textValue is >= 0 and <= int.MaxValue && textValue == Math.Truncate(textValue))
+            textValue is >= 0 and <= int.MaxValue)
             return (int)textValue;
         if (value.ValueKind is not (JsonValueKind.Object or JsonValueKind.Array)) return null;
         return FindNamedInt(value,

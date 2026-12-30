@@ -505,14 +505,17 @@ public sealed class SunoProviderTests
         Assert.False(SunoProvider.IsNonPublicAddress(IPAddress.Parse("1.1.1.1")));
     }
 
-    [Fact]
-    public async Task FailedOperationStillRecordsTheActualCreditDelta()
+    [Theory]
+    [InlineData("20", "17")]
+    [InlineData("20.5", "17.5")]
+    [InlineData("\"20.5\"", "\"17.5\"")]
+    public async Task FailedOperationStillRecordsTheActualCreditDelta(string before, string after)
     {
         var creditReads = 0;
         var apiHandler = new DelegateHandler(request =>
         {
             if (request.RequestUri!.AbsolutePath.EndsWith("/generate/credit", StringComparison.Ordinal))
-                return Json($"{{\"code\":200,\"data\":{(++creditReads == 1 ? 20 : 17)}}}");
+                return Json($"{{\"code\":200,\"data\":{(++creditReads == 1 ? before : after)}}}");
             if (request.Method == HttpMethod.Post && request.RequestUri.AbsolutePath.EndsWith("/generate"))
                 return new HttpResponseMessage(HttpStatusCode.InternalServerError)
                 {
