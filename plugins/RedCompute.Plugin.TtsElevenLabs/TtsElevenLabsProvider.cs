@@ -69,13 +69,20 @@ public partial class TtsElevenLabsProvider : IPluginProvider, ICustomEndpointPro
         if (string.IsNullOrWhiteSpace(text) || !VoiceId.IsValid(voice))
             return new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest);
 
+        // The sentence with its inline cues, when it has any. "text" is then the words alone.
+        var expressive = parameters.GetValueOrDefault("expressiveText") as string;
+        bool performsTags = _liveModel is "eleven_v3" or "eleven_v4" or "eleven_v4_turbo";
+        if (!string.IsNullOrWhiteSpace(expressive) && !performsTags && !text.Any(char.IsLetterOrDigit))
+            return new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest); // only a sound, which this model can not make
+
         var target = new Uri($"https://api.elevenlabs.io/v1/text-to-speech/{Uri.EscapeDataString(voice!)}/stream?output_format=pcm_24000");
         var key = ProviderKeyBindings.Release(_config, target);
         if (string.IsNullOrWhiteSpace(key)) return new HttpResponseMessage(System.Net.HttpStatusCode.Forbidden);
 
         // Only models with audio-tag support receive delivery cues. Flash still gets plain speech.
         var emotion = parameters.GetValueOrDefault("emotion")?.ToString();
-        if (_liveModel is "eleven_v3" or "eleven_v4" or "eleven_v4_turbo")
+        if (performsTags && !string.IsNullOrWhiteSpace(expressive)) text = expressive; // the agent placed its own cues
+        else if (performsTags)
         {
             var tag = emotion is "excited" or "happy" or "sad" or "angry" or "sarcastic" or "curious" or "confident"
                 ? emotion

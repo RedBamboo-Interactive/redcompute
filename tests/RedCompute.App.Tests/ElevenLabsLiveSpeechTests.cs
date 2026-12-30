@@ -58,6 +58,29 @@ public sealed class ElevenLabsLiveSpeechTests
         Assert.Equal("eleven_v4_turbo", handler.Model);
     }
 
+    [Theory]
+    [InlineData("eleven_v3", "Oh, okay.", "Oh, [sighs] okay.", "Oh, [sighs] okay.")]
+    [InlineData("eleven_v4_turbo", "…", "[laughs]", "[laughs]")]
+    [InlineData("eleven_flash_v2_5", "Oh, okay.", "Oh, [sighs] okay.", "Oh, okay.")]
+    [InlineData("eleven_flash_v2_5", "…", "[laughs]", null)]
+    public async Task Inline_cues_reach_only_a_model_that_performs_them_and_never_beside_an_emotion(
+        string model, string text, string expressive, string? expected)
+    {
+        var handler = new LiveSpeechHandler("audio/pcm", expected ?? "");
+        var config = Config("https://api.elevenlabs.io:443");
+        config.Extra = new() { ["liveModel"] = model };
+        await using var provider = new TtsElevenLabsProvider(config, "tts", _ => { }, new HttpClient(handler));
+        using var response = await provider.OpenLiveSpeechAsync(new Dictionary<string, object?>
+        {
+            ["voice"] = "FixtureVoice",
+            ["text"] = text,
+            ["expressiveText"] = expressive,
+            ["emotion"] = "happy",
+        }, default);
+        Assert.Equal(expected is null ? HttpStatusCode.BadRequest : HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(expected is null ? null : model, handler.Model); // a sound alone is not sent to a model that would read it
+    }
+
     [Fact]
     public async Task Binding_mismatch_blocks_outbound_request()
     {

@@ -61,6 +61,11 @@ public sealed record VoiceProviderEvent(
     public VoiceProviderSpeaker? Speaker { get; init; }
 }
 
+/// <summary>
+/// What the discussion reports of delegated work. <c>commentary</c> is its answer and <c>failed</c> its failure: both
+/// complete it. <c>spoken</c> is what the agent says before it is finished: said at once, in order, and the work goes on;
+/// the answer that follows never repeats it.
+/// </summary>
 public sealed record VoiceDelegationUpdate(
     string EventId,
     string Kind,

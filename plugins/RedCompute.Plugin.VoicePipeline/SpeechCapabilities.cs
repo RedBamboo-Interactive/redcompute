@@ -242,12 +242,16 @@ internal sealed class SpeechCapabilities
     }
 
     /// <summary>Opens the streamed synthesis of one sentence. The caller reads and disposes the stream (disposing cuts the call).</summary>
+    /// <param name="performed">The same sentence with its cues. Only the provider knows if its model performs them, so it gets both.</param>
     public async Task<EphemeralStream> OpenSpeechAsync(string text, string voice, CancellationToken ct,
-        VoiceEmotion emotion = VoiceEmotion.Neutral, string? language = null)
+        VoiceEmotion emotion = VoiceEmotion.Neutral, string? language = null, string? performed = null)
     {
+        bool performs = performed is not null && _ttsProvider == "elevenlabs";
+        // A cue alone has no words: nothing for a provider that can only read them.
+        if (text.Length == 0 && !performs) return new EphemeralStream { ErrorCode = EphemeralErrorCodes.ValidationFailed };
         var parameters = new Dictionary<string, object?>
         {
-            ["text"] = text,
+            ["text"] = text.Length == 0 ? "…" : text, // the capability requires a text; it has no word to read
             ["voice"] = voice,
             ["language"] = language ?? _settings.TtsLanguage,
             ["stream"] = true,
@@ -255,6 +259,7 @@ internal sealed class SpeechCapabilities
         if (emotion != VoiceEmotion.Neutral &&
             (_ttsProvider == "elevenlabs" || (_ttsProvider is "tts-local" or "local-wsl" && emotion.ReactionTag() is null)))
             parameters["emotion"] = emotion.ToString().ToLowerInvariant();
+        if (performs) parameters["expressiveText"] = performed;
         var invocation = new EphemeralInvocation
         {
             CapabilitySlug = "tts",

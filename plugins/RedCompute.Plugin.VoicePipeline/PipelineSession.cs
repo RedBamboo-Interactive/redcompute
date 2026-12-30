@@ -33,6 +33,8 @@ internal sealed class PipelineSession
     {
         public required ItemKind Kind { get; init; }
         public required IReadOnlyList<string> Sentences { get; init; }
+        /// <summary>The sentences that hold cues, as a speech model performs them (see <see cref="SpokenText"/>).</summary>
+        public IReadOnlyList<string?>? Performed { get; init; }
         /// <summary>Whether played sentences are committed to the output transcript.</summary>
         public required bool Delta { get; init; }
         public required CancellationTokenSource Cts { get; init; }
@@ -56,7 +58,7 @@ internal sealed class PipelineSession
 
     private sealed record PendingAnswer(
         IReadOnlyList<string> Sentences, string? VerifiedContent, VoiceEmotion Emotion = VoiceEmotion.Neutral,
-        int? PreparedEpoch = null);
+        int? PreparedEpoch = null, IReadOnlyList<string?>? Performed = null);
 
     private sealed record PreparedDraft(string Source, IReadOnlyList<string> Sentences, VoiceEmotion Emotion, int Epoch);
 
@@ -73,6 +75,8 @@ internal sealed class PipelineSession
         public long Turn { get; init; }
         public long? SoloVersion { get; init; }
         public volatile bool Answered;
+        /// <summary>When the agent last said something of this unfinished work (the session's clock); its creation before that.</summary>
+        public long LastHeardMs { get; set; }
         public string? Finding { get; set; }
         public long? LastFindingAt { get; set; }
         public string? Draft { get; set; }
@@ -93,6 +97,9 @@ internal sealed class PipelineSession
         EphemeralErrorCodes.SessionNotAuthorized, EphemeralErrorCodes.CapabilityNotAllowed,
         EphemeralErrorCodes.ProviderNotFound, EphemeralErrorCodes.ProviderNotSupported, EphemeralErrorCodes.ValidationFailed,
     };
+
+    /// <summary>The final of a turn whose every word was already sent as "spoken": it completes the work and says nothing.</summary>
+    internal const string NothingNewContent = "<!--leaf-voice-nothing-new-->";
 
     /// <summary>Host-only event: a user utterance's final text was committed (parallel conversation calls).</summary>
     internal const string HeardEvent = "session.input_transcript.heard";
@@ -1013,6 +1020,7 @@ internal sealed class PipelineSession
             Turn = job.Seq,
             SoloVersion = job.SoloVersion,
             Cts = CancellationTokenSource.CreateLinkedTokenSource(_life.Token),
+            LastHeardMs = _clock.ElapsedMilliseconds,
         };
         lock (_state)
         {
@@ -1318,13 +1326,21 @@ internal sealed class PipelineSession
 
     private async Task WatchCoreAsync(Delegation d)
     {
-        try { await Task.Delay(_settings.NovaTimeoutMs, d.Cts.Token).ConfigureAwait(false); }
-        catch (OperationCanceledException) { return; }
-        lock (_state)
+        long wait = _settings.NovaTimeoutMs;
+        while (true)
         {
-            if (OwnsDelegation(d) && !d.Answered)
+            try { await Task.Delay(TimeSpan.FromMilliseconds(wait), d.Cts.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+            lock (_state)
+            {
+                if (!OwnsDelegation(d) || d.Answered) return;
+                // Words the agent said meanwhile start the wait again.
+                wait = d.LastHeardMs + _settings.NovaTimeoutMs - _clock.ElapsedMilliseconds;
+                if (wait > 0) continue;
                 Emit("session.notice", delegationId: d.Id, errorCode: "taking_longer",
                     errorMessage: "Nova is still working on your request.");
+                return;
+            }
         }
     }
 
@@ -1386,7 +1402,11 @@ internal sealed class PipelineSession
             switch (update.Kind)
             {
                 case "commentary":
-                    QueueAnswer(d, Oralizer.Oralize(update.Content), verifiedContent: update.Content);
+                    var answer = Read(update.Content);
+                    QueueAnswer(d, answer.Sentences, verifiedContent: update.Content, performed: answer.Performed);
+                    break;
+                case "spoken" when _conversation is null:
+                    SpeakInterim(d, Read(update.Content));
                     break;
                 case "failed":
                     QueueAnswer(d, [], notice: "work_failed");
@@ -1416,6 +1436,27 @@ internal sealed class PipelineSession
             }
         }
     }
+
+    // Without a fast layer the agent speaks for itself, sounds included. Elsewhere brackets stay the words they are.
+    private SpokenText Read(string content)
+        => _conversation is null ? Oralizer.OralizeWithCues(content) : new(Oralizer.Oralize(content), null);
+
+    /// <summary>The agent's own words while its turn goes on: said in order with the answer, and the work stays open.</summary>
+    private void SpeakInterim(Delegation d, SpokenText words)
+    {
+        lock (_state)
+        {
+            if (IsClosing || !OwnsDelegation(d)) return;
+            d.LastHeardMs = _clock.ElapsedMilliseconds;
+            Mark("interim_ready", d.UtteranceId, delegationId: d.Id);
+            EnqueueSpeech(ItemKind.Spoken, words.Sentences, delta: true, d, prepare: NextAfterInterim(d), performed: words.Performed);
+        }
+    }
+
+    // Called under _state. Only an interim line of this work is ahead, so what follows it can be synthesized while it plays.
+    private bool NextAfterInterim(Delegation d) => _queuedItems == 0
+        && _current is { Kind: ItemKind.Spoken, IsAnswer: false } current && current.DelegationId == d.Id
+        && !current.Cts.IsCancellationRequested;
 
     private async Task<bool> SpeakProgressAsync()
     {
@@ -1527,7 +1568,7 @@ internal sealed class PipelineSession
     }
 
     private void QueueAnswer(Delegation d, IReadOnlyList<string> sentences,
-        string? verifiedContent = null, string? notice = null)
+        string? verifiedContent = null, string? notice = null, IReadOnlyList<string?>? performed = null)
     {
         lock (_state)
         {
@@ -1537,6 +1578,7 @@ internal sealed class PipelineSession
             CancelQuietly(d.Cts);
             CancelUnstartedCues(d);
             Mark("result_ready", d.UtteranceId, delegationId: d.Id);
+            if (verifiedContent?.Trim() == NothingNewContent) return;
             if (notice is null && d.ScopeUnconfirmed)
             {
                 Emit("session.notice", delegationId: d.Id, errorCode: "answer_in_chat",
@@ -1549,7 +1591,7 @@ internal sealed class PipelineSession
                 Emit("session.notice", delegationId: d.Id, errorCode: notice ?? "answer_in_chat",
                     errorMessage: notice is null ? "Your answer is in chat." : "Nova could not finish this request.");
             }
-            else if (_conversation is null) EnqueueAnswer(d, sentences);
+            else if (_conversation is null) EnqueueAnswer(d, sentences, performed: performed);
             else
             {
                 var prepared = d.Prepared;
@@ -1576,11 +1618,12 @@ internal sealed class PipelineSession
         && _rx.Reader.Count == 0 && _turns.Reader.Count == 0 && _floor.Count == 0
         && !_unsettled.Values.Any(detected => _clock.ElapsedMilliseconds - detected < NewerTurnWait.TotalMilliseconds);
 
-    private void EnqueueAnswer(Delegation delegation, IReadOnlyList<string> sentences, VoiceEmotion emotion = VoiceEmotion.Neutral)
+    private void EnqueueAnswer(Delegation delegation, IReadOnlyList<string> sentences, VoiceEmotion emotion = VoiceEmotion.Neutral,
+        IReadOnlyList<string?>? performed = null)
         => EnqueueSpeech(ItemKind.Spoken, sentences, delta: true, delegation,
-            prepare: _queuedItems == 0 && _current is { } current && !current.Cts.IsCancellationRequested
+            prepare: NextAfterInterim(delegation) || _queuedItems == 0 && _current is { } current && !current.Cts.IsCancellationRequested
                 && (current.Kind != ItemKind.Spoken || (_conversation is not null && current.DelegationId is null)),
-            isAnswer: true, emotion: emotion);
+            isAnswer: true, emotion: emotion, performed: performed);
 
     // The buffer serializes this decision with Take, including the very first frame of a clip.
     private void CancelUnstartedCues(Delegation delegation)
@@ -1631,9 +1674,9 @@ internal sealed class PipelineSession
                 {
                     update = latest;
                     _pendingBackendSpeak = null;
-                    var sentences = Oralizer.Oralize(latest.Content);
-                    if (sentences.Count == 0) continue;
-                    answer = new(sentences, latest.Content);
+                    var words = Read(latest.Content);
+                    if (words.Sentences.Count == 0) continue;
+                    answer = new(words.Sentences, latest.Content, Performed: words.Performed);
                 }
                 else continue;
 
@@ -1691,7 +1734,8 @@ internal sealed class PipelineSession
                 }
                 else if (update is not null && delivered is not null && UserQuiet() && !IsSpeaking()
                     && !routing.IsCancellationRequested)
-                    EnqueueSpeech(ItemKind.Spoken, delivered, delta: true, updateId: update.UpdateId, emotion: emotion, speech: speech);
+                    EnqueueSpeech(ItemKind.Spoken, delivered, delta: true, updateId: update.UpdateId, emotion: emotion, speech: speech,
+                        performed: answer.Performed);
             }
         }
     }
@@ -1810,7 +1854,7 @@ internal sealed class PipelineSession
         Delegation? delegation = null, bool prepare = false, string? utteranceId = null, string? updateId = null,
         bool isAnswer = false, CallSpeech? speech = null,
         (SentenceAudio Audio, CancellationTokenSource Life)? firstSentence = null, VoiceEmotion emotion = VoiceEmotion.Neutral,
-        long? afterTurn = null, long? soloVersion = null)
+        long? afterTurn = null, long? soloVersion = null, IReadOnlyList<string?>? performed = null)
     {
         lock (_state)
         {
@@ -1829,7 +1873,7 @@ internal sealed class PipelineSession
             var voice = speech ?? delegation?.Settings ?? _callSpeech;
             var item = new SpeechItem
             {
-                Kind = kind, Sentences = sentences, Delta = delta,
+                Kind = kind, Sentences = sentences, Performed = performed, Delta = delta,
                 Voice = voice.Voice,
                 Language = voice.Settings.TtsLanguage,
                 CaptionId = $"output_{++_captionSeq}",
@@ -2022,11 +2066,11 @@ internal sealed class PipelineSession
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(cause).Throw();
             }
             ct.ThrowIfCancellationRequested();
-            if (!any) throw new TtsFailure("tts_no_audio");
-            _ttsFailStreak = 0;
+            if (any) _ttsFailStreak = 0;
+            else if (text.Length > 0) throw new TtsFailure("tts_no_audio");
             if (i + 1 < sentences.Count)
                 current = StartSentence(sentences[i + 1], item.Voice, item.Language, ct,
-                    emotion: item.Emotion.ReactionTag() is null ? item.Emotion : VoiceEmotion.Neutral);
+                    emotion: item.Emotion.ReactionTag() is null ? item.Emotion : VoiceEmotion.Neutral, performed: item.Performed?[i + 1]);
             Interlocked.Increment(ref _sentences);
             var final = i == sentences.Count - 1;
             if (item.Delta || final)
@@ -2042,6 +2086,13 @@ internal sealed class PipelineSession
                         if (!item.Delta || !_pendingCaptions.Contains(item)) return;
                         item.HeardPartial = null;
                         if (final) _pendingCaptions.Remove(item);
+                        if (text.Length == 0)
+                        {
+                            // A sound alone: the clip ended, and there are no words to report.
+                            Emit("session.output_transcript.ended", delegationId: item.DelegationId, captionId: item.CaptionId,
+                                captionReason: "completed", utteranceId: item.UtteranceId, speechId: item.CaptionId, updateId: item.UpdateId);
+                            return;
+                        }
 
                         _conversation?.Remember("assistant", spokenCue || (item.DelegationId is null && item.UpdateId is null)
                             ? spoken : $"Verified result emitted as speech: {spoken}");
@@ -2078,10 +2129,11 @@ internal sealed class PipelineSession
         StartSentence(item.Sentences[0], item.Voice, item.Language, item.Cts.Token,
             () => Mark($"{PlaybackStage(item.Kind)}_audio_ready", item.UtteranceId,
                 speechId: item.CaptionId, delegationId: item.DelegationId),
-            directFirstSentence: item.Kind == ItemKind.Acknowledgment, emotion: item.Emotion);
+            directFirstSentence: item.Kind == ItemKind.Acknowledgment, emotion: item.Emotion, performed: item.Performed?[0]);
 
     private SentenceAudio StartSentence(string text, string voice, string language, CancellationToken ct,
-        Action? onFirstAudio = null, bool directFirstSentence = false, VoiceEmotion emotion = VoiceEmotion.Neutral)
+        Action? onFirstAudio = null, bool directFirstSentence = false, VoiceEmotion emotion = VoiceEmotion.Neutral,
+        string? performed = null)
     {
         var channel = Channel.CreateUnbounded<short[]>(new() { SingleWriter = true });
         var audio = new SentenceAudio(channel.Reader);
@@ -2093,7 +2145,7 @@ internal sealed class PipelineSession
                 var synthesisToken = budget?.Token ?? ct;
                 int remaining = directFirstSentence ? 12 * PlaybackBuffer.SampleRate : int.MaxValue;
                 int produced = 0;
-                await using var stream = await _speech.OpenSpeechAsync(text, voice, synthesisToken, emotion, language).ConfigureAwait(false);
+                await using var stream = await _speech.OpenSpeechAsync(text, voice, synthesisToken, emotion, language, performed).ConfigureAwait(false);
                 if (!stream.Success) throw new TtsFailure(stream.ErrorCode!);
                 await foreach (var chunk in TtsAudioReader.ReadAsync(stream.Body, stream.ContentType, synthesisToken).ConfigureAwait(false))
                 {
@@ -2114,6 +2166,8 @@ internal sealed class PipelineSession
             {
                 channel.Writer.TryComplete(new TtsFailure("tts_timeout"));
             }
+            // A sound that could not be made is no failed reply: no word was lost.
+            catch (Exception) when (text.Length == 0 && !ct.IsCancellationRequested) { channel.Writer.TryComplete(); }
             catch (Exception ex) { channel.Writer.TryComplete(ex); }
         }, CancellationToken.None);
         return audio;

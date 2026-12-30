@@ -37,13 +37,22 @@ internal static class Oralizer
     };
 
     public static IReadOnlyList<string> Oralize(string? markdown, OralizerOptions? options = null)
+        => Oralize(markdown, options ?? new(), null);
+
+    /// <summary>The same reading for a text whose square-bracket cues are performed: they are in no sentence and no limit.</summary>
+    public static SpokenText OralizeWithCues(string? markdown)
     {
-        options ??= new();
+        var cues = new List<SpeechCues.Placed>();
+        return SpeechCues.Place(Oralize(markdown is null ? null : SpeechCues.Separate(markdown), new(), cues), cues);
+    }
+
+    private static IReadOnlyList<string> Oralize(string? markdown, OralizerOptions options, List<SpeechCues.Placed>? cues)
+    {
         if (string.IsNullOrWhiteSpace(markdown)) return [];
         var text = TruncationMarker.Replace(markdown, "").TrimEnd();
 
         var units = new List<string>();
-        Walk(Markdown.Parse(text, Pipeline), units);
+        Walk(Markdown.Parse(text, Pipeline), units, cues);
 
         var sentences = new List<string>();
         foreach (var unit in units) sentences.AddRange(Segment(unit, options));
@@ -62,7 +71,7 @@ internal static class Oralizer
         return spoken;
     }
 
-    private static void Walk(ContainerBlock container, List<string> units)
+    private static void Walk(ContainerBlock container, List<string> units, List<SpeechCues.Placed>? cues)
     {
         foreach (var block in container)
         {
@@ -73,23 +82,31 @@ internal static class Oralizer
                 case HtmlBlock or ThematicBreakBlock or LinkReferenceDefinitionGroup or LinkReferenceDefinition:
                     break;
                 case HeadingBlock heading:
-                    AddUnit(units, heading.Inline);
+                    AddUnit(units, heading.Inline, cues);
                     break;
                 case LeafBlock leaf:
-                    AddUnit(units, leaf.Inline);
+                    AddUnit(units, leaf.Inline, cues);
                     break;
                 case ContainerBlock inner:
-                    Walk(inner, units);
+                    Walk(inner, units, cues);
                     break;
             }
         }
     }
 
-    private static void AddUnit(List<string> units, ContainerInline? inline)
+    private static void AddUnit(List<string> units, ContainerInline? inline, List<SpeechCues.Placed>? cues)
     {
         if (inline is null) return;
-        var citation = FindCitationTail(inline);
-        var text = Clean(RenderInline(inline, citation));
+        var citation = FindCitationTail(inline, cues is not null);
+        var text = RenderInline(inline, citation);
+        if (cues is null) text = Clean(text);
+        else
+        {
+            var tags = new List<string>();
+            (text, var found) = SpeechCues.Extract(Clean(SpeechCues.Mark(text, tags)), tags);
+            int before = units.Sum(SpeechCues.CountSpoken);
+            cues.AddRange(found.Select(cue => cue with { Offset = before + cue.Offset }));
+        }
         if (citation is not null) text = text.TrimEnd(' ', '(', '[');
         if (text.Length == 0) return;
         char last = text[^1];
@@ -100,7 +117,7 @@ internal static class Oralizer
 
     // A paragraph can end with one or more source links after a complete sentence.
     // Keep an anchor's label when it supplies words in the sentence itself.
-    private static Inline? FindCitationTail(ContainerInline container)
+    private static Inline? FindCitationTail(ContainerInline container, bool performsCues)
     {
         Inline? citation = null;
         for (var child = container.LastChild; child is not null; child = child.PreviousSibling)
@@ -129,7 +146,10 @@ internal static class Oralizer
 
         if (citation is null) return null;
         // The punctuation can be inside an emphasis node or in a separate literal.
-        var prefix = Clean(RenderInline(container, citation)).TrimEnd(' ', '(', '[');
+        var before = RenderInline(container, citation);
+        var tags = new List<string>();
+        var prefix = (performsCues ? SpeechCues.Extract(Clean(SpeechCues.Mark(before, tags)), tags).Words : Clean(before))
+            .TrimEnd(' ', '(', '[');
         if (prefix.TrimEnd(':').TrimEnd().ToLowerInvariant() is "source" or "sources" or "references" or "références")
             return container.FirstChild;
         var sentence = prefix.TrimEnd(' ', ')', ']', '»', '"', '”');

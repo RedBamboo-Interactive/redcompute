@@ -491,6 +491,27 @@ public sealed class VoiceSessionCoordinatorTests
     }
 
     [Fact]
+    public async Task A_spoken_interim_counts_as_activity_and_reaches_the_provider_once()
+    {
+        var now = new DateTimeOffset(2026, 12, 30, 0, 45, 0, TimeSpan.Zero);
+        var provider = new FakeVoiceProvider();
+        var coordinator = new VoiceSessionCoordinator(
+            new HttpClient(new RecordingHandler()), (_, _) => { }, "http://127.0.0.1:18804",
+            watchdogInterval: TimeSpan.FromHours(1), utcNow: () => now);
+        var call = await coordinator.CreateAsync(provider, Start("offer"), default);
+        await provider.Emit(new("session.delegation.created", "work", DelegationId: "task"));
+
+        now = now.AddSeconds(50);
+        var interim = new VoiceDelegationUpdate("spoken:vs:task:row-1", "spoken", "Hang on, let me look.");
+        Assert.True(await coordinator.UpdateDelegationAsync(call.Session.Id, "task", interim, "user-1", false, default));
+        Assert.True(await coordinator.UpdateDelegationAsync(call.Session.Id, "task", interim, "user-1", false, default));
+        Assert.Single(provider.Updates);
+
+        Assert.False(await coordinator.ExpireIfInactiveAsync(call.Session.Id, now.AddSeconds(59)));
+        Assert.True(await coordinator.ExpireIfInactiveAsync(call.Session.Id, now.AddSeconds(60)));
+    }
+
+    [Fact]
     public async Task Every_callback_asks_for_a_current_access_token()
     {
         var callbacks = new RecordingHandler();
