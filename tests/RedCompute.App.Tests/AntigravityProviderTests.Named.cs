@@ -31,6 +31,10 @@ public sealed partial class AntigravityProviderTests
     {
         using var cli = new ProbeHarness("named-acp");
         var script = Replied();
+        var results = script["rpc"]!["results"]!;
+        var carbon = results["session/new"]!["configOptions"]![0]!.DeepClone();
+        carbon["currentValue"] = "gemini-4-carbon";
+        results["session/set_config_option"] = new JsonObject { ["configOptions"] = new JsonArray(carbon) };
         cli.Install("fixture-one", script);
         using var recovery = new SessionRecoveryTests.Fixture("maintenance_restart");
         var jobs = new JobTracker();
@@ -43,11 +47,13 @@ public sealed partial class AntigravityProviderTests
         var catalog = new ProviderConfigService(config, (_, _) => { }, http, () => leaf.Token);
         catalog.AttachAcp(host);
         catalog.AttachNamedAcp(host, "node_fixture");
-        using var qualityHttp = new HttpClient(new QualityModeServiceTests.CatalogHandler(modesJson: "[]"));
+        using var qualityHttp = new HttpClient(new QualityModeServiceTests.CatalogHandler(modesJson: "[]", tiersJson: """
+            {"items":[{"id":"t1","slug":"standard","data":{"label":"Standard","sort_order":1}},{"id":"t2","slug":"deep","data":{"label":"Deep","sort_order":2}}]}
+            """));
         var quality = new QualityModeService(config, (_, _) => { }, catalog, qualityHttp,
             Path.Combine(cli.Root, "tiers.json"), TimeSpan.Zero, TimeSpan.Zero);
         Assert.True(await quality.InitialSyncAsync());
-        Assert.Equal("deep", Assert.Single(quality.GetTiers()).Slug);
+        Assert.Equal(["standard", "deep"], quality.GetTiers().Select(tier => tier.Slug));
         Assert.Empty(quality.GetAll());
 
         var registry = new CapabilityRegistry();
@@ -138,7 +144,7 @@ public sealed partial class AntigravityProviderTests
         var launches = executionHost.Starts;
         var version = first.GetProperty("version").GetInt64();
         Assert.Equal(400, (await Call(edit, "configure", new { version, enabled = true, modes = new { deep = "made-up" } })).Status);
-        var configured = await Call(edit, "configure", new { version, enabled = true, modes = new { deep = Model } });
+        var configured = await Call(edit, "configure", new { version, enabled = true, modes = new { standard = "gemini-4-carbon", deep = Model } });
         Assert.Equal(200, configured.Status);
         Assert.True(configured.Body.GetProperty("canRestore").GetBoolean());
         Assert.Equal(409, (await Call(edit, "restore", new { version })).Status);
@@ -147,6 +153,13 @@ public sealed partial class AntigravityProviderTests
         Assert.Equal(launches, executionHost.Starts);
         Assert.True(host.GetSettings(launch).Enabled);
 
+        // Each level its owner mapped starts on exactly that level's model.
+        var standard = await Call("/ai-session/sessions", request: new { provider = "fixture-one", qualityTier = "standard", projectPath = cli.Root, accessLevel = "ask" });
+        Assert.True(standard.Status == 200, standard.Body.GetRawText());
+        var standardId = standard.Body.GetProperty("id").GetString()!;
+        Assert.Equal("gemini-4-carbon", host.GetSessionInfo(standardId)!.Model);
+        await host.StopSessionAsync(standardId);
+        jobs.Created.Clear();
         var start = await Call("/ai-session/sessions", request: new { provider = "fixture-one", qualityTier = "deep", projectPath = cli.Root, accessLevel = "ask" });
         Assert.True(start.Status == 200, start.Body.GetRawText());
         var session = host.GetSessionInfo(start.Body.GetProperty("id").GetString()!)!;

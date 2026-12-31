@@ -235,7 +235,9 @@ public partial class ProviderConfigService
     internal async Task RefreshForListingAsync(CancellationToken ct)
     {
         Task? running;
-        var primed = Volatile.Read(ref _listingRefreshedAt) != long.MinValue;
+        // The full sync at startup never reads the extensions' agents, so the first listing does:
+        // without it, a page opened right after a restart gets a list that misses them.
+        var primed = Volatile.Read(ref _listingRefreshedAt) != long.MinValue && (NamedAcp is null || _namedAcpRead);
         lock (_listingLock)
         {
             running = _listingRefresh;
@@ -255,6 +257,7 @@ public partial class ProviderConfigService
                     finally
                     {
                         // Stamped on failure too: a down RedLeaf is retried once per window, never per call.
+                        _namedAcpRead = true;
                         Volatile.Write(ref _listingRefreshedAt, Environment.TickCount64);
                         lock (_listingLock) { _listingRefresh = null; }
                     }

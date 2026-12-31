@@ -2891,7 +2891,7 @@ public static partial class UnifiedSessionEndpoints
             .WithParam("provider", "string", description: "Filter by provider", enumValues: providerEnum, location: ParamLocation.Query);
 
         endpoints.MapGet("/ai-session/quality-modes",
-            "List entity-defined quality tiers and the provider+model+effort each resolves to. Lets any suite app build a tier picker without duplicating entity data.", (HttpContext ctx) =>
+            "List entity-defined quality tiers and the provider+model+effort each resolves to. Lets any suite app build a tier picker without duplicating entity data.", async (HttpContext ctx) =>
         {
             if (_quality == null)
                 return Error(503, "not_configured", "Quality mode service is not available");
@@ -2904,8 +2904,7 @@ public static partial class UnifiedSessionEndpoints
                     t.Slug, t.Label, t.Color, t.Icon, t.SortOrder,
                     isDefault = string.Equals(t.Slug, defaultTier, StringComparison.OrdinalIgnoreCase),
                 }),
-                modes = _quality.GetAll()
-                    .Where(m => _providerConfig?.FindAcp(m.Provider) is not { } local || local.Owner == ResolveUserId(ctx))
+                modes = (_providerConfig == null ? _quality.GetAll() : (await UsableEnginesAsync(ctx, _providerConfig, _quality)).Modes)
                     .Select(m => new
                 {
                     m.Id, m.Slug, qualityTier = m.QualityTier, m.Provider, m.Model,
@@ -2933,8 +2932,7 @@ public static partial class UnifiedSessionEndpoints
                     t.Slug, t.Label, t.Color, t.Icon, t.SortOrder,
                     isDefault = string.Equals(t.Slug, defaultTier, StringComparison.OrdinalIgnoreCase),
                 }),
-                modes = _quality.GetAll()
-                    .Where(m => _providerConfig?.FindAcp(m.Provider) is not { } local || local.Owner == ResolveUserId(ctx))
+                modes = (_providerConfig == null ? _quality.GetAll() : (await UsableEnginesAsync(ctx, _providerConfig, _quality)).Modes)
                     .Select(m => new
                 {
                     m.Id, m.Slug, qualityTier = m.QualityTier, m.Provider, m.Model,
@@ -2944,32 +2942,18 @@ public static partial class UnifiedSessionEndpoints
         });
 
         endpoints.MapGet("/ai-session/providers/configured",
-            "List active AI inference Provider entities admitted by capability or quality mode, including their runtime binding and models. Use these slugs in the provider field. isDefault is the installation's default provider as RedLeaf currently has it.", async (HttpContext ctx) =>
+            "List active AI inference Provider entities admitted by capability or quality mode, and the caller's own ACP agents, including their runtime binding, models and the model each quality tier runs (modes). Use these slugs in the provider field. isDefault is the installation's default provider as RedLeaf currently has it.", async (HttpContext ctx) =>
         {
             if (_providerConfig == null || _quality == null)
                 return Error(503, "not_configured", "Provider and quality mode services are not available");
 
-            // The default can change in RedLeaf (onboarding, Settings) after this process loaded it.
-            // Stale-while-revalidate: never waits on RedLeaf once state has loaded.
-            await _providerConfig.RefreshForListingAsync(ctx.RequestAborted);
+            var engines = await UsableEnginesAsync(ctx, _providerConfig, _quality);
             var defaultSlug = _providerConfig.DefaultProviderSlug;
             var entry = registry.Get("ai-session");
-            var namedRows = new Dictionary<string, (NamedAcpAgent Agent, NamedAcpSettings Settings)>();
-            if (NamedAcpEndpoints.InteractiveOwner(ctx) is { } owner && _providerConfig.NamedAcp is { } namedRuntime)
+            var providers = engines.All.Select(engine =>
             {
-                var catalog = _providerConfig.NamedAcpSnapshot;
-                if (catalog?.OwnerId == owner)
-                    foreach (var agent in catalog.Agents.Where(a => _providerConfig.CouldBeNamedAcp(a.Launch.Provider)))
-                        namedRows.Add(agent.Launch.Provider, (agent, namedRuntime.GetSettings(agent.Launch)));
-            }
-            var namedProviders = namedRows.Values.Select(row => new ProviderEntityConfig(row.Agent.Launch.ExtensionId,
-                row.Agent.Launch.Provider, row.Agent.Name, "acp", "ph-bold ph-waveform", null, null, null, "active", "Local ACP agent")
-            { ProviderType = "Acp", Capabilities = ["ai-inference"], Color = "var(--color-accent-gold)" });
-            var providers = FilterInferenceProviders(_providerConfig.GetAll(), _quality.GetAll())
-                .Where(p => _providerConfig.FindAcp(p.Slug) is not { } profile || profile.Owner == ResolveUserId(ctx))
-                .Concat(namedProviders).Select(p =>
-            {
-                var named = namedRows.GetValueOrDefault(p.Slug).Settings;
+                var (p, named) = engine;
+                var modes = engines.ModelsByTier(p.Slug);
                 var runtime = entry == null
                     ? null
                     : FindRegisteredSessionProvider(entry, p.Slug, p.Backend);
@@ -2977,8 +2961,7 @@ public static partial class UnifiedSessionEndpoints
                 string? runtimeError = runtime == null ? "provider_plugin_not_loaded" : null;
                 if (runtime != null)
                 {
-                    try { models = named?.Models.Select(m => new ModelInfo { Id = m.Id, Name = m.Name }).ToList()
-                            ?? _providerConfig.ProfileModels(p) ?? ProviderConfigService.GetSharedOpenCodeModels(p) ?? runtime.GetAvailableModels(); }
+                    try { models = EngineModels(engine, runtime, _providerConfig); }
                     catch (Exception ex)
                     {
                         runtimeError = "model_discovery_failed";
@@ -3003,10 +2986,7 @@ public static partial class UnifiedSessionEndpoints
                     runtimeAvailable = runtime != null && (named == null || named is { Enabled: true, State: "ready" }),
                     runtimeProviderId = runtime?.ProviderId,
                     profile = named != null
-                        ? new NamedAcpEndpoints.PickerProfile(named.Version,
-                            named is { Enabled: true, State: "ready" }
-                                ? named.Modes.Where(m => named.Models.Any(model => model.Id == m.Value)).ToDictionary() : [],
-                            named.Error, "Ask", true, nodes?.LocalNodeId, p.Id)
+                        ? new NamedAcpEndpoints.PickerProfile(named.Version, modes, named.Error, "Ask", true, nodes?.LocalNodeId, p.Id)
                         : _providerConfig.FindAcp(p.Slug) is { } local
                             ? new NamedAcpEndpoints.PickerProfile(local.Version, local.Modes, local.ConnectionError, "Ask", true, nodes?.LocalNodeId)
                             : null,
@@ -3015,6 +2995,7 @@ public static partial class UnifiedSessionEndpoints
                     vision = runtime?.Capabilities.HasFlag(SessionCapabilities.GenerateVision) == true,
                     runtimeError,
                     models = models.Select(model => new { model.Id, model.Name, model.Fast }),
+                    modes,
                     p.Status,
                     p.Description,
                 };

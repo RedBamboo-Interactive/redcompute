@@ -237,7 +237,8 @@ public sealed class QualityModeServiceTests
         string? pricingJson = null,
         string? modesJson = null,
         string? providersJson = null,
-        string? suiteConfigJson = null) : HttpMessageHandler
+        string? suiteConfigJson = null,
+        string? tiersJson = null) : HttpMessageHandler
     {
         private int _failuresRemaining = failuresRemaining;
         private int _requestCount;
@@ -254,7 +255,7 @@ public sealed class QualityModeServiceTests
             var path = request.RequestUri?.AbsolutePath ?? "";
             var json = query switch
             {
-                var q when q.Contains("type=quality-tier", StringComparison.Ordinal) => TiersJson,
+                var q when q.Contains("type=quality-tier", StringComparison.Ordinal) => tiersJson ?? TiersJson,
                 var q when q.Contains("type=quality-mode", StringComparison.Ordinal) => modesJson ?? ModesJson,
                 var q when q.Contains("type=inference-model", StringComparison.Ordinal) => pricingJson ?? "{\"items\":[]}",
                 var q when q.Contains("type=suite-config", StringComparison.Ordinal) => suiteConfigJson ?? SuiteConfigJson,

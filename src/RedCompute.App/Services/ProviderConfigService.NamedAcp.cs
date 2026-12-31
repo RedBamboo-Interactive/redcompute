@@ -20,6 +20,7 @@ public partial class ProviderConfigService
 
     internal INamedAcpAgents? NamedAcp { get; private set; }
     private volatile NamedAcpCatalog? _namedAcpSnapshot;
+    private volatile bool _namedAcpRead;
     private string? _namedAcpNode;
 
     internal void AttachNamedAcp(INamedAcpAgents runtime, string nodeId)

@@ -33,17 +33,15 @@ public static partial class UnifiedSessionEndpoints
                 return Error(503, "not_configured", "Provider and quality mode services are not available");
 
             var entry = registry.Get("ai-session");
-            var providers = FilterInferenceProviders(providerCatalog.GetAll(), qualityModes.GetAll())
-                .Where(provider => providerCatalog.FindAcp(provider.Slug) is not { } local || local.Owner == ResolveUserId(ctx))
-                .Select(provider => DigestProviderFor(provider, entry, log, providerCatalog))
-                .ToArray();
+            var engines = await UsableEnginesAsync(ctx, providerCatalog, qualityModes);
+            var providers = engines.All.Select(engine => DigestProviderFor(engine, entry, log, providerCatalog)).ToArray();
 
             // Account usage is answered only to a resolved user, as /ai-session/providers/{provider}/usage is.
             var usageSources = new Dictionary<string, IProviderUsageSource>(StringComparer.OrdinalIgnoreCase);
             if (ResolveUserId(ctx) is not null)
             {
                 var sources = registry.FindProviders<IProviderUsageSource>().ToArray();
-                foreach (var provider in providerCatalog.GetAll())
+                foreach (var (provider, _) in engines.All)
                     if (FindProviderUsageSource(sources, provider.Slug, provider.Backend) is { } source)
                         usageSources[provider.Slug] = source;
             }
@@ -51,7 +49,7 @@ public static partial class UnifiedSessionEndpoints
             try
             {
                 var response = await (digest ?? SharedModelDigest.Value).BuildAsync(
-                    qualityModes.GetTiers(), qualityModes.GetAll(), providers, usageSources, ctx.RequestAborted);
+                    qualityModes.GetTiers(), engines.Modes, providers, usageSources, ctx.RequestAborted);
                 return Results.Json(response, ModelDigestJson);
             }
             catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
@@ -61,14 +59,14 @@ public static partial class UnifiedSessionEndpoints
         });
     }
 
-    internal static DigestProvider DigestProviderFor(ProviderEntityConfig provider, CapabilityEntry? entry, Action<string, Guid?> log, ProviderConfigService? catalog = null)
+    internal static DigestProvider DigestProviderFor(UsableEngine engine, CapabilityEntry? entry, Action<string, Guid?> log, ProviderConfigService? catalog = null)
     {
+        var provider = engine.Provider;
         var names = new Dictionary<string, string>(StringComparer.Ordinal);
         try
         {
             var runtime = entry == null ? null : FindRegisteredSessionProvider(entry, provider.Slug, provider.Backend);
-            var models = catalog?.ProfileModels(provider) ?? ProviderConfigService.GetSharedOpenCodeModels(provider) ?? runtime?.GetAvailableModels() ?? [];
-            foreach (var model in models)
+            foreach (var model in EngineModels(engine, runtime, catalog))
                 if (!string.IsNullOrWhiteSpace(model.Id) && !string.IsNullOrWhiteSpace(model.Name))
                     names.TryAdd(model.Id, model.Name);
         }

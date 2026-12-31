@@ -240,7 +240,7 @@ public sealed class ModelDigestTests
             ProviderType = providerType,
         };
 
-        var provider = UnifiedSessionEndpoints.DigestProviderFor(entity, null, (_, _) => { });
+        var provider = UnifiedSessionEndpoints.DigestProviderFor(new(entity), null, (_, _) => { });
 
         Assert.Equal(plan, provider.Plan?.Slug);
     }
