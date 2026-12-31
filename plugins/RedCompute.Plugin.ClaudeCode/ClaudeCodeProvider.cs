@@ -90,7 +90,7 @@ public class ClaudeCodeProvider : IPluginProvider, IPluginEventSource, IJobExten
             if (db.PlacementColumnAddedIn is { } placementAdded)
                 log($"[Claude] Added Sessions.Placement to claude.db in {placementAdded.TotalMilliseconds:0.#} ms", null);
         }
-        var runtimeOwner = RuntimeOwnerOf(config);
+        var runtimeOwner = ProviderHelpers.RuntimeOwnerOf(config);
         if (runtimeOwner is not null)
         {
             // Before the service recovers: rows from before owners existed come home first.
@@ -115,16 +115,6 @@ public class ClaudeCodeProvider : IPluginProvider, IPluginEventSource, IJobExten
                 : $"cost-backfill-v1-{ClaudeTranscriptPaths.ProjectSlug(runtimeOwner)}.done"));
         WireSessionEvents();
     }
-
-    /// <summary>
-    /// The instance that owns a session row: a dedicated provider entity's slug, the key it is
-    /// registered under, or null for the shared instance every other Claude profile runs on.
-    /// </summary>
-    internal static string? RuntimeOwnerOf(ProviderConfig config)
-        => string.Equals(config.RuntimeBinding, "dedicated", StringComparison.OrdinalIgnoreCase)
-           && !string.IsNullOrWhiteSpace(config.EntitySlug)
-            ? config.EntitySlug.Trim()
-            : null;
 
     /// <summary>
     /// Transfer ownership, slice 1b: a session this machine ran as node zero, taken over by its session worker. The old

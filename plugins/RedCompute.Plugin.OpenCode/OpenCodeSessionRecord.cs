@@ -31,6 +31,12 @@ public class OpenCodeSessionRecord
     public bool InferenceSettingsPinned { get; set; }
     public string? QualityTier { get; set; }
     public string? ProviderEntity { get; set; }
+    /// <summary>
+    /// The OpenCode provider instance that runs this session: a dedicated provider's slug, or null for
+    /// the shared instance. Several instances share opencode.db, and each claims only its own rows.
+    /// Written once at insert by <see cref="OpenCodeSessionStore"/>; saving a session never changes it.
+    /// </summary>
+    public string? RuntimeOwner { get; set; }
     public string? Source { get; set; }
     public string? UserId { get; set; }
     public string? UserName { get; set; }

@@ -35,6 +35,16 @@ public static class ProviderHelpers
         return defaultValue;
     }
 
+    /// <summary>
+    /// The instance that owns a session row: a dedicated provider entity's slug, the key it is
+    /// registered under, or null for the shared instance every other profile of its harness runs on.
+    /// </summary>
+    public static string? RuntimeOwnerOf(ProviderConfig config)
+        => string.Equals(config.RuntimeBinding, "dedicated", StringComparison.OrdinalIgnoreCase)
+           && !string.IsNullOrWhiteSpace(config.EntitySlug)
+            ? config.EntitySlug.Trim()
+            : null;
+
     /// <summary><see cref="RedCompute.PluginSdk.Hosting.RuntimeRecipes.WslPath"/>, where the launch recipes need it too.</summary>
     public static string ConvertToWslPath(string windowsPath)
         => RedCompute.PluginSdk.Hosting.RuntimeRecipes.WslPath(windowsPath);

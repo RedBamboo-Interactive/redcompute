@@ -51,6 +51,11 @@ public class OpenCodeDbContext : DbContext
                 try { cmd.ExecuteNonQuery(); }
                 catch { }
             }
+            // Nullable: every row written before dedicated instances were told apart belongs to the
+            // shared instance, except those a dedicated instance adopts by its entity at startup.
+            cmd.CommandText = "ALTER TABLE Sessions ADD COLUMN RuntimeOwner TEXT";
+            try { cmd.ExecuteNonQuery(); }
+            catch { }
             // Nullable: a row from before the count reads NULL until OpenCode's store is read again.
             cmd.CommandText = "ALTER TABLE Sessions ADD COLUMN CompactionCount INTEGER";
             try { cmd.ExecuteNonQuery(); }

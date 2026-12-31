@@ -122,11 +122,11 @@ public sealed class DedicatedClaudeProviderRoutingTests : IDisposable
     [Fact]
     public void Only_a_dedicated_entity_gets_its_own_owner()
     {
-        Assert.Equal(Work, ClaudeCodeProvider.RuntimeOwnerOf(new ProviderConfig
+        Assert.Equal(Work, ProviderHelpers.RuntimeOwnerOf(new ProviderConfig
             { Type = "ClaudeCode", RuntimeBinding = "Dedicated", EntitySlug = $" {Work} " }));
-        Assert.Null(ClaudeCodeProvider.RuntimeOwnerOf(new ProviderConfig
+        Assert.Null(ProviderHelpers.RuntimeOwnerOf(new ProviderConfig
             { Type = "ClaudeCode", RuntimeBinding = "shared", EntitySlug = "anthropic-direct" }));
-        Assert.Null(ClaudeCodeProvider.RuntimeOwnerOf(new ProviderConfig { Type = "ClaudeCode" }));
+        Assert.Null(ProviderHelpers.RuntimeOwnerOf(new ProviderConfig { Type = "ClaudeCode" }));
     }
 
     /// <summary>

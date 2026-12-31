@@ -84,7 +84,15 @@ public class OpenCodeProvider : IPluginProvider, IPluginEventSource, IJobExtende
             if (db.PlacementColumnAddedIn is { } placementAdded)
                 log($"[OpenCode] Added Sessions.Placement to opencode.db in {placementAdded.TotalMilliseconds:0.#} ms", null);
         }
-        _store = new OpenCodeSessionStore(nodes?.StampNodeId);
+        var runtimeOwner = ProviderHelpers.RuntimeOwnerOf(config);
+        if (runtimeOwner is not null)
+        {
+            // Before the service recovers: rows from before owners existed come home first.
+            var adopted = OpenCodeSessionStore.AdoptLegacySessions(runtimeOwner, config.EntityId);
+            if (adopted > 0)
+                log($"[OpenCode] Dedicated provider '{runtimeOwner}' adopted {adopted} earlier session(s) of its entity", null);
+        }
+        _store = new OpenCodeSessionStore(nodes?.StampNodeId, runtimeOwner);
         var openCodeConfig = BuildConfig(config);
         _opencode = new OpenCodeSessionService(openCodeConfig, jobTracker, _store, log,
             acceleratorAdmission: acceleratorAdmission, host: host, resolveSharedProfile: resolveSharedProfile,

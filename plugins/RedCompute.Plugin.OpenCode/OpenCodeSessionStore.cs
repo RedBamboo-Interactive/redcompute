@@ -7,15 +7,49 @@ namespace RedCompute.Plugin.OpenCode;
 public class OpenCodeSessionStore : IOpenCodeSessionStore
 {
     private readonly string? _nodeId;
+    private readonly string? _owner;
 
+    /// <summary>The store the shared OpenCode instance uses: rows with no runtime owner.</summary>
     public OpenCodeSessionStore() : this(null) { }
 
+    /// <summary>
+    /// A view of opencode.db that holds only <paramref name="runtimeOwner"/>'s sessions (null = the
+    /// shared instance). Every session-row read is filtered and every inserted row is stamped, so two
+    /// provider instances never claim, recover, list or resume each other's sessions. Message reads go
+    /// by a session id the caller already owns.
+    /// </summary>
     /// <param name="nodeId">
     /// The node id new rows are stamped with (<c>INodeRegistry.StampNodeId</c>): null when the node
     /// identity is not persisted, so those rows stay NULL and read as the legacy node.
     /// </param>
-    public OpenCodeSessionStore(string? nodeId)
-        => _nodeId = string.IsNullOrWhiteSpace(nodeId) ? null : nodeId;
+    public OpenCodeSessionStore(string? nodeId, string? runtimeOwner = null)
+    {
+        _nodeId = string.IsNullOrWhiteSpace(nodeId) ? null : nodeId;
+        _owner = string.IsNullOrWhiteSpace(runtimeOwner) ? null : runtimeOwner.Trim();
+    }
+
+    private IQueryable<OpenCodeSessionRecord> Owned(OpenCodeDbContext db)
+    {
+        var owner = _owner;
+        return owner is null
+            ? db.Sessions.Where(s => s.RuntimeOwner == null)
+            : db.Sessions.Where(s => s.RuntimeOwner == owner);
+    }
+
+    /// <summary>
+    /// Gives a dedicated instance the rows written for its provider entity (by slug or id) before rows
+    /// carried an owner. Without it those sessions stay with the shared instance and its binary.
+    /// Returns the number of rows adopted.
+    /// </summary>
+    internal static int AdoptLegacySessions(string runtimeOwner, string? entityId)
+    {
+        using var db = new OpenCodeDbContext();
+        return db.Sessions
+            .Where(s => s.RuntimeOwner == null && s.ProviderEntity != null
+                && (EF.Functions.Collate(s.ProviderEntity, "NOCASE") == runtimeOwner
+                    || EF.Functions.Collate(s.ProviderEntity, "NOCASE") == entityId))
+            .ExecuteUpdate(set => set.SetProperty(s => s.RuntimeOwner, runtimeOwner));
+    }
 
     internal static AiSessionSnapshot ToSnapshot(OpenCodeSessionRecord r) => new()
     {
@@ -72,19 +106,19 @@ public class OpenCodeSessionStore : IOpenCodeSessionStore
     {
         using var db = new OpenCodeDbContext();
         // Read-only: the context is disposed on return, so tracking the row would buy nothing.
-        return db.Sessions.AsNoTracking().FirstOrDefault(s => s.Id == sessionId);
+        return Owned(db).AsNoTracking().FirstOrDefault(s => s.Id == sessionId);
     }
 
     public OpenCodeSessionRecord? FindSessionByJobId(Guid jobId)
     {
         using var db = new OpenCodeDbContext();
-        return db.Sessions.FirstOrDefault(s => s.JobId == jobId);
+        return Owned(db).FirstOrDefault(s => s.JobId == jobId);
     }
 
     public List<OpenCodeSessionRecord> GetActiveSessions()
     {
         using var db = new OpenCodeDbContext();
-        return db.Sessions
+        return Owned(db)
             .Where(s => s.Status == "Active" || s.Status == "Starting" || s.Status == "Idle")
             .ToList();
     }
@@ -92,7 +126,7 @@ public class OpenCodeSessionStore : IOpenCodeSessionStore
     public List<OpenCodeSessionRecord> GetRecentSessions(HashSet<string> excludeIds, int limit = 20, bool includeDismissed = false)
     {
         using var db = new OpenCodeDbContext();
-        var query = db.Sessions.Where(s => !excludeIds.Contains(s.Id));
+        var query = Owned(db).Where(s => !excludeIds.Contains(s.Id));
         if (!includeDismissed) query = query.Where(s => !s.Dismissed);
         return query
             .OrderByDescending(s => s.StartedAt)
@@ -106,6 +140,9 @@ public class OpenCodeSessionStore : IOpenCodeSessionStore
         var existing = db.Sessions.Find(record.Id);
         if (existing != null)
         {
+            // Another instance's row: never write over it, and never move it.
+            if (!string.Equals(existing.RuntimeOwner, _owner, StringComparison.Ordinal)) return;
+
             existing.ProjectName = record.ProjectName;
             existing.ProjectPath = record.ProjectPath;
             existing.ScratchDirectory = record.ScratchDirectory;
@@ -148,6 +185,7 @@ public class OpenCodeSessionStore : IOpenCodeSessionStore
         }
         else
         {
+            record.RuntimeOwner = _owner;
             record.NodeId = _nodeId;
             db.Sessions.Add(record);
         }
@@ -158,7 +196,7 @@ public class OpenCodeSessionStore : IOpenCodeSessionStore
     public void DismissSession(string sessionId)
     {
         using var db = new OpenCodeDbContext();
-        var record = db.Sessions.Find(sessionId);
+        var record = Owned(db).FirstOrDefault(s => s.Id == sessionId);
         if (record != null)
         {
             record.Dismissed = true;
@@ -249,7 +287,7 @@ public class OpenCodeSessionStore : IOpenCodeSessionStore
     {
         var jobIdSet = new HashSet<Guid>(jobIds);
         using var db = new OpenCodeDbContext();
-        return db.Sessions
+        return Owned(db)
             .Where(s => s.JobId != null && jobIdSet.Contains(s.JobId.Value))
             .Select(s => new { s.JobId, s.Status })
             .ToList()
