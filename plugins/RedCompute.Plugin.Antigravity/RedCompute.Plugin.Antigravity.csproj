@@ -7,6 +7,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="RedCompute.App.Tests" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="9.0.18" />
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.12" />
     <ProjectReference Include="..\..\src\RedCompute.PluginSdk\RedCompute.PluginSdk.csproj" />
   </ItemGroup>
 </Project>
