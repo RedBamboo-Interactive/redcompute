@@ -11,6 +11,12 @@ public interface ISessionInferenceSettings
     /// <summary>Persists a selection already validated against the owning provider's catalog.</summary>
     Task<bool> TrySetInferenceSettingsAsync(string sessionId, string? model, string? effort, CancellationToken ct);
 
+    /// <summary>
+    /// Records the quality tier of a session that never had one recorded. False, changing nothing, when the
+    /// session has a tier or a person chose its model.
+    /// </summary>
+    bool TryRecordMissingQualityTier(string sessionId, string qualityTier) => false;
+
     /// <summary>Whether applying settings while the provider is working can affect the current turn.</summary>
     bool RequiresIdleForInferenceChanges => false;
 

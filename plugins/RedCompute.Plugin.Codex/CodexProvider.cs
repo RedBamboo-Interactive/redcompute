@@ -96,6 +96,9 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
     public Task<bool> TrySetInferenceSettingsAsync(string sessionId, string? model, string? effort, CancellationToken ct)
         => Task.FromResult(_interactive.TrySetInferenceSettings(sessionId, model, effort));
 
+    public bool TryRecordMissingQualityTier(string sessionId, string qualityTier)
+        => _interactive.TryRecordMissingQualityTier(sessionId, qualityTier);
+
     // IPromptCacheKeepWarmProvider
     public bool KeepConversationsWarm => _config is null || PromptCacheKeepWarmSettings.IsEnabled(_config);
     public PromptCacheKeepWarmPolicy KeepWarmPolicy => CodexPromptCache.KeepWarmPolicy;
@@ -714,7 +717,7 @@ public class CodexProvider : IPluginProvider, ICustomEndpointProvider, IPluginEv
         ContextTokens = s.ContextTokens,
         JobId = s.JobId,
         Effort = s.Effort,
-        QualityTier = s.QualityTier,
+        QualityTier = s.QualityTier is { Length: > 0 } tier ? tier : null,
         Source = s.Source,
         ExecutionProfile = s.ExecutionProfile,
         AccessLevel = s.AccessLevel,

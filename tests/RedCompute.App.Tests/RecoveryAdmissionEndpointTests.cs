@@ -94,5 +94,60 @@ public sealed class RecoveryAdmissionEndpointTests
         Assert.False(await f.Store.RequiresRecoveryAsync(item.Id, default));
         Assert.Null(SessionScratch.Environment(null));
     }
+    // Nova sends the binding's quality mode with every Discord message. It may only fill a gap.
+    [Theory]
+    [InlineData("deep-codex", null, "codex-default", false, 1, "deep")]
+    [InlineData("deep-codex", "standard", "codex-default", false, 0, "standard")]
+    [InlineData("deep-codex", null, "another-provider", false, 0, null)]
+    [InlineData("unknown-mode", null, "codex-default", false, 0, null)]
+    [InlineData(null, null, "codex-default", false, 0, null)]
+    [InlineData("deep-codex", null, "codex-default", true, 0, null)]
+    public async Task A_message_fills_in_a_missing_quality_tier_and_is_delivered_either_way(
+        string? mode, string? recorded, string providerEntity, bool writeFails, int writes, string? expected)
+    {
+        using var f = new SessionRecoveryTests.Fixture("idle_timeout");
+        var dbPath = Path.Combine(f.Root, "jobs.db");
+        RedComputeDbContext Db() => new(dbPath);
+        using (var db = Db()) db.Database.EnsureCreated();
+        var jobs = new JobTrackingService(Db); f.Jobs = jobs;
+        f.Runtime.Info.Status = SessionStatus.Idle;
+        f.Runtime.Info.StopReason = null;
+        (f.Runtime.Info.QualityTier, f.Runtime.Info.ProviderEntity) = (recorded, providerEntity);
+        (f.Runtime.Info.Model, f.Runtime.Info.Effort, f.Runtime.FailTierWrite) = ("model-a", "low", writeFails);
+        var cache = Path.Combine(f.Root, "quality.json");
+        var quality = new QualityModeService(f.Config, (_, _) => { }, new ProviderConfigService(f.Config, (_, _) => { }),
+            new HttpClient(new QualityModeServiceTests.CatalogHandler()), cache, TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(2));
+        Assert.True(await quality.InitialSyncAsync());
+
+        var options = new JwtOptions { SigningKey = "endpoint-recovery-identity-secret-1234567890123456789" };
+        var jwt = new JwtService(options);
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Services.AddSingleton(options).AddSingleton<IExecutionTokenIssuer>(new ExecutionTokenIssuer(jwt, options));
+        await using var app = builder.Build();
+        var ctx = new DefaultHttpContext { RequestServices = app.Services,
+            User = jwt.ValidateToken(jwt.GenerateAccessToken("owner", "owner@test", "Owner", ["operator"]))! };
+        ctx.Request.Method = "POST";
+        var provenance = await ProvenanceCapture.ResolveAsync(ctx, "/ai-session/sessions/{id}/message");
+        f.Runtime.Info.JobId = jobs.CreateJob(new JobSubmission("ai-session", "test", "{}", provenance)).Id;
+        UnifiedSessionEndpoints.Map(new EndpointRegistry(app), f.Registry, jobs, (_, _) => { }, f.Config,
+            quality: quality, attachmentStore: f.Attachments, inputQueue: f.Service());
+        var endpoint = ((IEndpointRouteBuilder)app).DataSources.SelectMany(d => d.Endpoints).OfType<RouteEndpoint>()
+            .Single(e => e.RoutePattern.RawText == "/ai-session/sessions/{id}/message");
+        ctx.SetEndpoint(endpoint); ctx.Request.RouteValues["id"] = "session";
+        ctx.Request.ContentType = "application/json";
+        var body = JsonSerializer.SerializeToUtf8Bytes(new { content = "prompt", messageUid = "prompt", qualityMode = mode });
+        ctx.Request.Body = new MemoryStream(body); ctx.Request.ContentLength = body.Length;
+        ctx.Features.Set<Microsoft.AspNetCore.Http.Features.IHttpRequestBodyDetectionFeature>(new BodyFeature());
+        ctx.Response.Body = new MemoryStream();
+
+        await endpoint.RequestDelegate!(ctx);
+
+        Assert.Equal(200, ctx.Response.StatusCode);
+        Assert.Equal(1, f.Runtime.Deliveries);
+        Assert.Equal(writes, f.Runtime.TierWrites);
+        Assert.Equal(expected, f.Runtime.Info.QualityTier);
+        Assert.Equal(("model-a", "low", 0), (f.Runtime.Info.Model, f.Runtime.Info.Effort, f.Runtime.InferenceWrites));
+    }
+
     private sealed class BodyFeature : Microsoft.AspNetCore.Http.Features.IHttpRequestBodyDetectionFeature { public bool CanHaveBody => true; }
 }

@@ -2466,8 +2466,14 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         return true;
     }
 
-    /// <param name="qualityTier">The tier a changed model belongs to. Null when a person picked the model itself.</param>
-    internal bool TrySetInferenceSettings(string sessionId, string? model, string? effort, string? qualityTier = null)
+    /// <summary>
+    /// Stored instead of a tier when a person picked the model itself: no tier, on purpose. Null is a
+    /// session whose tier was never recorded, which may still be filled in. Read outside as no tier.
+    /// </summary>
+    internal const string NoTierByChoice = "";
+
+    /// <param name="qualityTier">The tier a changed model belongs to, unless a person picked the model itself.</param>
+    internal bool TrySetInferenceSettings(string sessionId, string? model, string? effort, string qualityTier = NoTierByChoice)
     {
         if (_sessions.TryGetValue(sessionId, out var session))
         {
@@ -2511,6 +2517,31 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             record.ContextTokens = null;
         }
         record.Effort = effort;
+        _store.SaveSession(record);
+        return true;
+    }
+
+    /// <summary>Records a tier only where none was ever recorded. Nothing else about the session changes.</summary>
+    internal bool TryRecordMissingQualityTier(string sessionId, string qualityTier)
+    {
+        if (string.IsNullOrWhiteSpace(qualityTier)) return false;
+        if (_sessions.TryGetValue(sessionId, out var session))
+        {
+            var info = session.Info;
+            lock (info.PersistenceGate)
+            {
+                if (info.QualityTier is not null) return false;
+                info.QualityTier = qualityTier;
+                try { Persist(info); }
+                catch { info.QualityTier = null; throw; }
+            }
+            SessionUpdated?.Invoke(info);
+            return true;
+        }
+
+        var record = _store.FindSession(sessionId);
+        if (record is null || record.QualityTier is not null) return false;
+        record.QualityTier = qualityTier;
         _store.SaveSession(record);
         return true;
     }

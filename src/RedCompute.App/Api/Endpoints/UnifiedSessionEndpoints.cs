@@ -2050,6 +2050,18 @@ public static partial class UnifiedSessionEndpoints
                     messageUid,
                     attachmentIds,
                     idempotencyKey);
+                if (string.IsNullOrWhiteSpace(info.QualityTier) && provider is ISessionInferenceSettings inference
+                    && body.TryGetProperty("qualityMode", out var qualityMode) && qualityMode.ValueKind == JsonValueKind.String
+                    && _quality?.TierOfMode(qualityMode.GetString(), info.ProviderEntity ?? info.Provider) is { } missingTier)
+                {
+                    try
+                    {
+                        if (inference.TryRecordMissingQualityTier(id, missingTier))
+                            log($"[Quality] Session {id} had no recorded quality tier; recorded '{missingTier}' from its caller's mode", null);
+                    }
+                    // Bookkeeping never costs the person their message. The next one tries again.
+                    catch (Exception ex) { log($"[Quality] Could not record the quality tier of {id}: {ex.Message}", null); }
+                }
                 var waitForDelivery = deliveryPolicy != SessionInputDeliveryPolicy.SteerCurrent
                     || !body.TryGetProperty("waitForDelivery", out var wait) || wait.ValueKind != JsonValueKind.False;
                 var resumeAttempted = waitForDelivery && IsAutoResumable(provider, info);
@@ -2104,6 +2116,7 @@ public static partial class UnifiedSessionEndpoints
                         },
                     },
                     content = new { type = "string", description = "Message text to send. Optional when at least one image is supplied." },
+                    qualityMode = new { type = "string", description = "Slug of the quality mode the caller keeps for this conversation. Only fills in the quality tier of a session that has none recorded; a recorded tier, the model and the effort never change." },
                     images = new
                     {
                         type = "array",

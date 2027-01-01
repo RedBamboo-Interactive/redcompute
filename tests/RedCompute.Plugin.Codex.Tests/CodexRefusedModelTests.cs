@@ -159,14 +159,37 @@ public sealed class CodexRefusedModelTests : IDisposable
     }
 
     [Fact]
-    public void A_person_picking_a_model_still_clears_the_tier()
+    public void A_model_a_person_picked_has_no_tier_and_none_is_filled_in()
     {
         var harness = new CodexProviderRetryTests.Harness();
         harness.Info.QualityTier = "deep";
 
         Assert.True(harness.SetInference("gpt-other", "high"));
+        Assert.Null(harness.Read().QualityTier);
 
-        Assert.Null(harness.Info.QualityTier);
+        Assert.False(harness.RecordMissingTier("deep"));
+        Assert.Null(harness.Read().QualityTier);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_missing_tier_is_filled_in_once_and_a_recorded_one_is_never_overwritten(bool live)
+    {
+        var harness = new CodexProviderRetryTests.Harness();
+        harness.Info.Effort = "high";
+        harness.Info.ThreadId = "thread-1";
+        // Saves the row with no tier, as an old session has it.
+        harness.Start("turn-1");
+        if (!live) harness.Park();
+        Assert.Null(harness.Store.FindSession("session-1")!.QualityTier);
+
+        Assert.True(harness.RecordMissingTier("deep"));
+        Assert.False(harness.RecordMissingTier("standard"));
+
+        var saved = harness.Store.FindSession("session-1")!;
+        Assert.Equal(("deep", "gpt-test", "high", "thread-1"), (saved.QualityTier, saved.Model, saved.Effort, saved.ThreadId));
+        if (live) Assert.Equal("deep", harness.Read().QualityTier);
     }
 
     public void Dispose()

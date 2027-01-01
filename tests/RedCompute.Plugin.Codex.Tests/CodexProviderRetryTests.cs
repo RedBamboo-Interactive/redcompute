@@ -205,6 +205,16 @@ public sealed class CodexProviderRetryTests
 
         public bool SetInference(string? model, string? effort) => _service.TrySetInferenceSettings("session-1", model, effort);
 
+        public bool RecordMissingTier(string tier) => _service.TryRecordMissingQualityTier("session-1", tier);
+
+        /// <summary>Leaves only the stored row, as for a parked session.</summary>
+        public void Park()
+        {
+            var sessions = (System.Collections.IDictionary)typeof(CodexInteractiveService)
+                .GetField("_sessions", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(_service)!;
+            sessions.Clear();
+        }
+
         // The interrupt route's own bookkeeping, without sending turn/interrupt to an app-server.
         public void Interrupt()
         {

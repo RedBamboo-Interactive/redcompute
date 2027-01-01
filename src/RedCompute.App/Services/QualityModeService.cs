@@ -326,6 +326,15 @@ public class QualityModeService : IProviderQualityModeResolver
             && string.Equals(resolved!.Model, model.Trim(), StringComparison.Ordinal)
                 ? resolved.QualityTier : null;
 
+    /// <summary>The tier of a quality mode named by its slug, when that mode belongs to the session's provider.</summary>
+    internal string? TierOfMode(string? modeSlug, string? provider)
+    {
+        if (string.IsNullOrWhiteSpace(modeSlug) || string.IsNullOrWhiteSpace(provider)) return null;
+        var reference = _providerConfig.ResolveReference(provider);
+        return GetAll().FirstOrDefault(mode => string.Equals(mode.Slug, modeSlug.Trim(), StringComparison.OrdinalIgnoreCase)
+            && string.Equals(mode.Provider, reference, StringComparison.OrdinalIgnoreCase))?.QualityTier;
+    }
+
     ModelTokenPricing? IProviderQualityModeResolver.GetModelPricing(string model)
     {
         lock (_lock) { return _modelPricing.GetValueOrDefault(model); }

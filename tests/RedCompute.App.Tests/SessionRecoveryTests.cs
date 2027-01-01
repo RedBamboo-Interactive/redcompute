@@ -607,7 +607,8 @@ public sealed class SessionRecoveryTests
     public class RuntimeProvider : DispatchProxy
     {
         internal UnifiedSessionInfo Info = new() { Id = "session", Provider = "test", ProjectName = "Test", ProjectPath = ".", UserId = "owner", Status = SessionStatus.Stopped, StoppedAt = DateTimeOffset.UtcNow };
-        internal int Resumes, Deliveries, Restores, InferenceWrites;
+        internal int Resumes, Deliveries, Restores, InferenceWrites, TierWrites;
+        internal bool FailTierWrite;
         internal SessionCapabilities ExtraCapabilities;
         internal bool RestoreResult = true, Missing, InferenceRequiresIdle, InferenceRequiresResident;
         internal string? NativeDefaultEffort;
@@ -642,6 +643,9 @@ public sealed class SessionRecoveryTests
                     Info.Model = (string?)args![1];
                     Info.Effort = (string?)args[2] ?? NativeDefaultEffort;
                     return Task.FromResult(true);
+                case nameof(ISessionInferenceSettings.TryRecordMissingQualityTier):
+                    if (FailTierWrite) throw new IOException("disk");
+                    TierWrites++; Info.QualityTier = (string)args![1]!; return true;
                 case nameof(ISessionProvider.RestoreSession):
                     Restores++; if (RestoreResult) Info.Dismissed = false; return RestoreResult;
                 case nameof(ISessionProvider.GetBackgroundTasks): return (IReadOnlyList<BackgroundTaskInfo>)[];
