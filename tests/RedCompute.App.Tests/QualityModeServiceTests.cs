@@ -42,6 +42,28 @@ public sealed class QualityModeServiceTests
         }
     }
 
+    [Theory]
+    [InlineData("deep", "gpt-5.6-sol", "deep")]
+    [InlineData("deep", "gpt-other", null)]
+    [InlineData("unknown", "gpt-5.6-sol", null)]
+    [InlineData(null, "gpt-5.6-sol", null)]
+    [InlineData("deep", null, null)]
+    public async Task AnExplicitModelKeepsTheTierSentWithItOnlyWhenItIsThatTiersModel(
+        string? tier, string? model, string? expected)
+    {
+        var cachePath = TempCachePath();
+        try
+        {
+            var service = CreateService(new CatalogHandler(), cachePath);
+            Assert.True(await service.InitialSyncAsync());
+            Assert.Equal(expected, service.TierOfModel(tier, "codex-default", model));
+        }
+        finally
+        {
+            DeleteCache(cachePath);
+        }
+    }
+
     [Fact]
     public async Task EnsureLoaded_RetriesUntilRedLeafRecovers()
     {

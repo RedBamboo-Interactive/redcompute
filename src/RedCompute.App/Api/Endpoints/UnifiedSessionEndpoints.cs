@@ -909,7 +909,7 @@ public static partial class UnifiedSessionEndpoints
             .WithParam("provider", "string", description: "Provider to use. Defaults to the active provider.", enumValues: providerEnum, location: ParamLocation.Body)
             .WithParam("model", "string", description: "Model to use. Overrides qualityTier when both are given.", location: ParamLocation.Body)
             .WithParam("effort", "string", description: "Effort level (e.g. low, normal, high)", location: ParamLocation.Body)
-            .WithParam("qualityTier", "string", description: "Quality-tier entity slug resolved suite-wide to a provider+model+effort. Ignored when model is set.", location: ParamLocation.Body)
+            .WithParam("qualityTier", "string", description: "Quality-tier entity slug resolved suite-wide to a provider+model+effort. When model is set too, model is used and the tier is recorded on the session only if it resolves to that model.", location: ParamLocation.Body)
             .WithParam("thinkingBudget", "integer", description: "Thinking/reasoning token budget. Explicit value wins over qualityTier.", location: ParamLocation.Body)
             .WithParam("scratchDir", "string", description: "Existing absolute physical directory used for TEMP, TMP, TMPDIR, and REDLEAF_SCRATCH_DIR.", location: ParamLocation.Body)
             .WithParam("placement", "object", description: PlacementDescription
@@ -3935,15 +3935,18 @@ public static partial class UnifiedSessionEndpoints
         // Still resolve provider config so endpoint/apiKey flow through even without a quality tier.
         if (!string.IsNullOrWhiteSpace(model) || string.IsNullOrWhiteSpace(tier))
         {
+            // A caller that resolved the tier itself (Nova for Discord) sends both. The session records the
+            // tier, which is what it needs the day its provider stops offering the model.
+            var modelTier = _quality?.TierOfModel(tier, explicitProvider, model);
             if (explicitProvider != null && _providerConfig != null)
             {
                 var pc = _providerConfig.Resolve(explicitProvider);
                 return (new QualityResolution(
                     string.IsNullOrWhiteSpace(model) ? pc.DefaultModel : model,
                     effort, explicitProvider, pc.Backend, pc.EndpointUrl, pc.ApiKey,
-                    ApiKeyDestination: pc.ApiKeyDestination), null);
+                    QualityTier: modelTier, ApiKeyDestination: pc.ApiKeyDestination), null);
             }
-            return (new QualityResolution(model, effort, explicitProvider), null);
+            return (new QualityResolution(model, effort, explicitProvider, QualityTier: modelTier), null);
         }
 
         if (_quality == null)

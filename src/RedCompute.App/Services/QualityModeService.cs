@@ -316,6 +316,16 @@ public class QualityModeService : IProviderQualityModeResolver
         return true;
     }
 
+    /// <summary>
+    /// The tier a caller sent next to an explicit model, when that model is the one the tier resolves to
+    /// for the provider. Null when it is not: a session never carries a tier that is not its own.
+    /// </summary>
+    internal string? TierOfModel(string? qualityTier, string? provider, string? model)
+        => !string.IsNullOrWhiteSpace(qualityTier) && !string.IsNullOrWhiteSpace(model)
+            && TryResolveRequested(qualityTier, provider, out var resolved, out _)
+            && string.Equals(resolved!.Model, model.Trim(), StringComparison.Ordinal)
+                ? resolved.QualityTier : null;
+
     ModelTokenPricing? IProviderQualityModeResolver.GetModelPricing(string model)
     {
         lock (_lock) { return _modelPricing.GetValueOrDefault(model); }

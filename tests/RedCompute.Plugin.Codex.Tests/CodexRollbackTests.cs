@@ -320,7 +320,7 @@ public sealed class CodexRollbackTests : IDisposable
         return process;
     }
 
-    private static JobProvenance Provenance() => new(
+    internal static JobProvenance Provenance() => new(
         JobProvenance.CurrentSchemaVersion,
         new JobOrigin("redcompute", new JobAppReference("app", "test", null, "Test"), new JobEntrypoint("test", "/test")),
         new JobActor("system", "Test", Id: "test"),
@@ -336,7 +336,7 @@ public sealed class CodexRollbackTests : IDisposable
         }
     }
 
-    private sealed class OneJob : IJobTracker
+    internal sealed class OneJob : IJobTracker
     {
         private readonly JobRecord _job = new()
         {
@@ -353,7 +353,7 @@ public sealed class CodexRollbackTests : IDisposable
         public JobRecord? GetJob(Guid jobId) => _job.Id == jobId ? _job : null;
     }
 
-    private sealed class RollbackStore : ICodexSessionStore
+    internal sealed class RollbackStore : ICodexSessionStore
     {
         private readonly Dictionary<string, CodexSessionRecord> _sessions = [];
         private readonly List<CodexMessageRecord> _messages = [];

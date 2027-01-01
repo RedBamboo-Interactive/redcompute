@@ -6,6 +6,9 @@ namespace RedCompute.Plugin.Codex;
 /// <summary>Reads native terminal evidence at the wire boundary. Only the normalized result leaves it.</summary>
 internal sealed record CodexTurnFailure(string Message, SessionTurnFailure? Kind)
 {
+    /// <summary>The provider's typed answer that this account cannot use the model. Never read from the message.</summary>
+    public bool ModelRefused { get; init; }
+
     public static CodexTurnFailure? Read(JsonElement error)
     {
         if (error.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined) return null;
@@ -23,15 +26,16 @@ internal sealed record CodexTurnFailure(string Message, SessionTurnFailure? Kind
         var legacyKind = SessionTurnErrors.Kind(message);
         if (kind is null && legacyKind == SessionTurnErrors.AuthenticationKind)
             kind = SessionTurnFailure.Authentication;
-        return kind switch
+        var failure = kind switch
         {
-            SessionTurnFailure.Reconnect => new("Codex could not refresh the session. Please sign in again.", kind),
+            SessionTurnFailure.Reconnect => new CodexTurnFailure("Codex could not refresh the session. Please sign in again.", kind),
             SessionTurnFailure.ReplaceKey => new("The provider rejected the API key.", kind),
             SessionTurnFailure.Transport => new("Codex could not reach the provider.", kind),
             SessionTurnFailure.ProviderUnavailable => new("The provider was temporarily unavailable.", kind),
             SessionTurnFailure.Authentication => new("Codex could not authenticate with the provider.", kind),
             _ => new(SafeMessage(message, SessionTurnErrors.Kind(message, kind)), kind),
         };
+        return failure with { ModelRefused = info.ValueKind == JsonValueKind.String && info.GetString() == "modelNotFound" };
     }
 
     private static string SafeMessage(string? message, string? legacyKind)

@@ -48,6 +48,10 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         public bool TurnSettled { get; set; }
         public object TurnGate { get; } = new();
         public string? TurnModel { get; set; }
+        /// <summary>The running turn's input while sending it again cannot repeat work; null once the turn did any.</summary>
+        public object[]? RepeatableInput { get; set; }
+        /// <summary>A contextCompaction item that started and has not completed.</summary>
+        public string? OpenCompactionId { get; set; }
         /// <summary>
         /// The earliest the next model request can have started: the turn's start, the end of the request before it, or
         /// the end of the last tool. Codex reports a request only when it is over.
@@ -924,6 +928,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         session.InputMessageUid = messageUid;
         session.Info.ActiveTurnQuestionsDisabled = SessionTurnQuestions.Disabled;
         session.TurnModel = info.Model;
+        session.RepeatableInput = turnInput;
+        session.OpenCompactionId = null;
 
         var transcriptContent = SessionInputFormatting.TranscriptText(input, displayContent);
         _store.AddMessage(new CodexMessageRecord
@@ -943,7 +949,16 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         EnsureTitle(session, transcriptContent, SessionTitleFormatter.DescribeAttachments(input));
         Persist(info);
         SessionUpdated?.Invoke(info);
+        return await StartTurnAsync(session, turnInput, draftTurn);
+    }
 
+    /// <param name="repeated">The input's first turn was refused: nobody awaits this start, so every
+    /// failure to start has to end the turn.</param>
+    private async Task<bool> StartTurnAsync(ManagedSession session, object[] turnInput, OwnerDraftTurn? draftTurn,
+        bool repeated = false)
+    {
+        var info = session.Info;
+        var sessionId = info.Id;
         var previousTurnEndedAt = info.LastTurnEndedAt;
         try
         {
@@ -957,7 +972,9 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             lock (session.TurnGate)
             {
                 // The notification can precede the RPC reply, including the terminal notification.
-                if (info.LastTurnEndedAt == previousTurnEndedAt && info.Status == "Active")
+                // A refused turn being repeated has ended without settling, so its late reply names a finished turn.
+                if (info.LastTurnEndedAt == previousTurnEndedAt && info.Status == "Active"
+                    && (returnedTurnId is null || returnedTurnId != session.LastCompletedTurnId))
                 {
                     session.ActiveTurnId ??= returnedTurnId;
                     RecordTurnId(session, session.ActiveTurnId);
@@ -979,13 +996,14 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
                     return true;
                 if (info.Status != "Active") return false;
 
-                if (ex is CodexAppServerException { IsTerminalTurnStart: true } rejection)
+                var rejection = ex as CodexAppServerException;
+                if (rejection?.IsTerminalTurnStart == true || repeated)
                 {
                     RetireOwnerDraft(session);
                     session.PendingTurnUid = null;
                     SettleTurn(session,
                         session.InterruptRequested ? SessionTurnOutcomes.Interrupted : SessionTurnOutcomes.Failed,
-                        session.InterruptRequested ? null : rejection.Message, rejection.Failure);
+                        session.InterruptRequested ? null : ex.Message, rejection?.Failure);
                     return false;
                 }
 
@@ -1051,6 +1069,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             if (session.PendingSteer is not null)
                 return SessionInputDeliveryResult.Busy();
             session.PendingSteer = pending;
+            // The turn now carries more than the input that started it.
+            session.RepeatableInput = null;
         }
 
         try
@@ -1655,7 +1675,10 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             || (session.ActiveTurnId is { } activeTurnId && activeTurnId != itemTurnId));
         // The stream is back: any item of the running turn means the retry happened.
         if (!staleText && isItem)
+        {
             ClearRetry(session);
+            ObserveTurnItem(session, itemMethod, @params);
+        }
 
         if (itemMethod == "item/started"
             && @params.ValueKind == JsonValueKind.Object
@@ -1829,6 +1852,9 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         var outcome = TurnOutcome(parameters, session.InterruptRequested, error);
         if (outcome == SessionTurnOutcomes.Interrupted && session.LastCompletedTurnId is { } interruptedTurnId)
             session.InterruptedTurnIds.Add(interruptedTurnId);
+        if (outcome == SessionTurnOutcomes.Failed && failure is { ModelRefused: true }
+            && ContinueAfterRefusedModel(session, session.LastCompletedTurnId, ref error))
+            return;
         SettleTurn(session, outcome, error, failure?.Kind);
     }
 
@@ -1849,6 +1875,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             ? new(input, assistant, finalText) : null;
         session.Info.LastTurnEndedAt = DateTimeOffset.UtcNow;
         session.ActiveTurnId = null;
+        session.RepeatableInput = null;
+        session.OpenCompactionId = null;
         session.StreamedItems.Clear();
         session.MessagePhases.Clear();
         // A question belongs to its turn: once the turn ends (an interrupt, or the
@@ -2438,7 +2466,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         return true;
     }
 
-    internal bool TrySetInferenceSettings(string sessionId, string? model, string? effort)
+    /// <param name="qualityTier">The tier a changed model belongs to. Null when a person picked the model itself.</param>
+    internal bool TrySetInferenceSettings(string sessionId, string? model, string? effort, string? qualityTier = null)
     {
         if (_sessions.TryGetValue(sessionId, out var session))
         {
@@ -2451,7 +2480,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
                     if (RunsDifferentModel(info.Model, model))
                         info.PromptCache = PromptCacheInvalidations.Mark(info.PromptCache, PromptCacheInvalidations.ModelChanged);
                     info.Model = model;
-                    info.QualityTier = null;
+                    info.QualityTier = qualityTier;
                     info.ContextWindow = null;
                     info.ContextTokens = null;
                 }
@@ -2477,7 +2506,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
             if (RunsDifferentModel(record.Model, model))
                 record.PromptCache = PromptCacheInvalidations.Mark(record.PromptCache, PromptCacheInvalidations.ModelChanged);
             record.Model = model;
-            record.QualityTier = null;
+            record.QualityTier = qualityTier;
             record.ContextWindow = null;
             record.ContextTokens = null;
         }
