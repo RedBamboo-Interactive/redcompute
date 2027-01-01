@@ -976,8 +976,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
                 if (info.LastTurnEndedAt == previousTurnEndedAt && info.Status == "Active"
                     && (returnedTurnId is null || returnedTurnId != session.LastCompletedTurnId))
                 {
-                    session.ActiveTurnId ??= returnedTurnId;
-                    RecordTurnId(session, session.ActiveTurnId);
+                    NameActiveTurn(session, session.ActiveTurnId ?? returnedTurnId);
                 }
                 if (draftTurn is not null && ReferenceEquals(Volatile.Read(ref session.OwnerDraft), draftTurn))
                     Volatile.Write(ref draftTurn.NativeTurnId, returnedTurnId);
@@ -1448,7 +1447,7 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
     /// client-facing vocabulary ("killed" then "idle") rather than inventing a second dialect.
     /// Sized for "something is stuck", not for how long a normal interrupt takes.
     /// </summary>
-    private static readonly TimeSpan InterruptGraceTimeout = TimeSpan.FromSeconds(10);
+    internal TimeSpan InterruptGrace { get; set; } = TimeSpan.FromSeconds(10);
 
     public Core.Sessions.InterruptResult InterruptSession(string sessionId)
     {
@@ -1458,12 +1457,20 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         if (session.Info.ThreadId == null)
             return Core.Sessions.InterruptResult.NotFound;
 
-        // Nothing is running. This used to report success anyway, which is what made stop a no-op
-        // you could not diagnose: the caller takes "interrupted" as proof a turn is ending, keeps
-        // showing itself as busy, and nothing ever arrives to contradict it. Saying NotActive lets
-        // the client unstick a stale "responding" state instead of waiting forever.
-        if (session.Info.Status != "Active")
-            return Core.Sessions.InterruptResult.NotActive;
+        string? turnId;
+        DateTimeOffset? previousTurnEndedAt;
+        lock (session.TurnGate)
+        {
+            // Nothing is running. This used to report success anyway, which is what made stop a no-op
+            // you could not diagnose: the caller takes "interrupted" as proof a turn is ending, keeps
+            // showing itself as busy, and nothing ever arrives to contradict it. Saying NotActive lets
+            // the client unstick a stale "responding" state instead of waiting forever.
+            if (session.Info.Status != "Active")
+                return Core.Sessions.InterruptResult.NotActive;
+            session.InterruptRequested = true;
+            turnId = session.ActiveTurnId;
+            previousTurnEndedAt = session.Info.LastTurnEndedAt;
+        }
 
         // Same word Claude Code emits, because the frontend already understands it: an ack of
         // RECEIPT, not a turn-ended signal, so isStreaming deliberately stays true.
@@ -1473,50 +1480,59 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         // assistant's message into two blocks in the live view but not in the rebuilt one.
         StreamEvent?.Invoke(session.Info.Id, new CodexStreamEvent { Type = "status", Content = "interrupting" });
 
-        session.InterruptRequested = true;
         ClearRetry(session);
         RetireOwnerDraft(session);
-        _ = InterruptAndEscalateAsync(session, session.ActiveTurnId);
+        _ = InterruptAndEscalateAsync(session, turnId, previousTurnEndedAt);
         return Core.Sessions.InterruptResult.Interrupted;
+    }
+
+    /// <summary>
+    /// Records the running turn's id, which Codex gives in its reply to <c>turn/start</c> or in
+    /// <c>turn/started</c>, whichever comes first. A stop requested before that had no id to send, and
+    /// Codex refuses one without it, so it is sent here. Called under the session's TurnGate.
+    /// </summary>
+    private void NameActiveTurn(ManagedSession session, string? turnId)
+    {
+        var stopWaits = session.ActiveTurnId is null && turnId is not null && session.InterruptRequested;
+        session.ActiveTurnId = turnId;
+        RecordTurnId(session, turnId);
+        if (!stopWaits) return;
+        var previousTurnEndedAt = session.Info.LastTurnEndedAt;
+        // Off the connection's read loop, which holds the gate here.
+        _ = Task.Run(() => InterruptAndEscalateAsync(session, turnId, previousTurnEndedAt));
     }
 
     /// <summary>
     /// Sends <c>turn/interrupt</c> and, if the turn does not actually end, replaces the app-server.
     /// </summary>
-    private async Task InterruptAndEscalateAsync(ManagedSession session, string? turnId)
+    /// <param name="turnId">Null while Codex has not named the turn. <see cref="NameActiveTurn"/> sends the
+    /// request once it has; until then this only waits for that.</param>
+    /// <param name="previousTurnEndedAt">When the turn before this one ended. Tells an unnamed turn from
+    /// the next one.</param>
+    private async Task InterruptAndEscalateAsync(ManagedSession session, string? turnId, DateTimeOffset? previousTurnEndedAt)
     {
         var sessionId = session.Info.Id;
+        var rejected = turnId is not null && await TryInterruptTurnAsync(session, turnId, logRejection: true);
 
-        try
-        {
-            await session.Connection.SendRequestAsync("turn/interrupt", new
-            {
-                threadId = session.Info.ThreadId,
-                turnId,
-            }, timeoutSeconds: 15);
-        }
-        catch (Exception ex)
-        {
-            // Discarding this task is what hid the failure. The request can be rejected outright —
-            // a null or stale turnId is the ordinary case, since ActiveTurnId is only ever populated
-            // by a turn/start reply in this process — and the caller was still told "Interrupted".
-            // A rejection is not fatal here: the escalation below is what actually stops the turn.
-            _log($"[Codex] turn/interrupt rejected for {sessionId}: {ex.Message}", null);
-        }
-
-        var deadline = DateTimeOffset.UtcNow + InterruptGraceTimeout;
+        var deadline = DateTimeOffset.UtcNow + InterruptGrace;
         while (DateTimeOffset.UtcNow < deadline)
         {
             // turn/completed sets Idle. A different turnId means the turn we were asked to stop is
-            // already gone and a new one has started — never escalate into that.
-            if (session.Info.Status != "Active" || session.ActiveTurnId != turnId) return;
+            // already gone and a new one has started, or that an unnamed one now has its name and its
+            // own request — never escalate into that.
+            if (session.Info.Status != "Active" || session.ActiveTurnId != turnId
+                || session.Info.LastTurnEndedAt != previousTurnEndedAt) return;
             await Task.Delay(250);
+            // Codex names a turn shortly before it can stop it ("no active turn to interrupt"), so a
+            // refused request is repeated while that same turn still runs.
+            if (rejected && session.ActiveTurnId == turnId)
+                rejected = await TryInterruptTurnAsync(session, turnId!, logRejection: false);
         }
 
         if (!_sessions.TryGetValue(sessionId, out var current) || !ReferenceEquals(current, session))
             return;
 
-        _log($"[Codex] Interrupt not honoured after {InterruptGraceTimeout.TotalSeconds}s, replacing app-server for {sessionId}", null);
+        _log($"[Codex] Interrupt not honoured after {InterruptGrace.TotalSeconds}s, replacing app-server for {sessionId}", null);
 
         // "killed" is terminal but explicitly NOT safe-to-write-into: the client holds any queued
         // message until the "idle" below says the replacement is ready. Emitted raw for the same
@@ -1558,6 +1574,27 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
         }
 
         StreamEvent?.Invoke(sessionId, new CodexStreamEvent { Type = "status", Content = "idle" });
+    }
+
+    /// <summary>Asks Codex to stop one turn. True when Codex answered that it will not.</summary>
+    private async Task<bool> TryInterruptTurnAsync(ManagedSession session, string turnId, bool logRejection)
+    {
+        try
+        {
+            await session.Connection.SendRequestAsync("turn/interrupt", new
+            {
+                threadId = session.Info.ThreadId,
+                turnId,
+            }, timeoutSeconds: 15);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            // Discarding this task is what hid the failure while the caller was still told "Interrupted".
+            // Not fatal here: the escalation is what stops a turn that no request can.
+            if (logRejection) _log($"[Codex] turn/interrupt rejected for {session.Info.Id}: {ex.Message}", null);
+            return ex is CodexAppServerException;
+        }
     }
 
     private async Task<ManagedSession?> EnsureLiveAsync(string sessionId)
@@ -1629,9 +1666,8 @@ public sealed partial class CodexInteractiveService : IAsyncDisposable
                     {
                         session.HasCompletedFinalAnswer = false;
                         session.TurnSettled = false;
-                        session.ActiveTurnId = startedId;
+                        NameActiveTurn(session, startedId);
                         session.NextRequestFrom = DateTimeOffset.UtcNow;
-                        RecordTurnId(session, startedId);
                         session.Info.Status = "Active";
                         session.Info.LastActivity = DateTimeOffset.UtcNow;
                         Persist(session.Info);

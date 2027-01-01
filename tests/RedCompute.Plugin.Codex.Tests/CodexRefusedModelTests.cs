@@ -158,6 +158,78 @@ public sealed class CodexRefusedModelTests : IDisposable
         Assert.Single(f.Sent("turn/start"));
     }
 
+    // Codex names a turn in its reply to turn/start or in turn/started, whichever comes first, and refuses a
+    // turn/interrupt without that name. On 2027-01-01 a real stop 60 ms after the message met a reply that
+    // took 400 ms, and the turn ran to its end. Just after naming a turn, Codex still refuses to stop it.
+    [WindowsTheory("the fake codex app-server is a PowerShell script")]
+    [InlineData("model-fine", "ordinary", 1)]
+    [InlineData("model-fine", "started-first", 1)]
+    [InlineData("model-fine", "not-yet", 1)]
+    [InlineData("model-old", "ordinary", 2)] // The turn that repeats a refused one.
+    [InlineData("model-old", "started-first", 2)]
+    public async Task A_stop_before_the_turn_has_its_id_ends_that_turn_and_no_other(string model, string shape, int turn)
+    {
+        await using var f = await Fixture.Start(this, shape: shape, model: model);
+
+        var stopped = f.TurnAsync("hold long", "u1");
+        await f.Until(() => f.Sent("turn/start").Count == turn);
+        Assert.Equal(InterruptResult.Interrupted, f.Service.InterruptSession(f.Id));
+        f.Release(turn);
+        await stopped;
+
+        Assert.Equal(SessionTurnOutcomes.Interrupted, f.Session.LastTurnOutcome);
+        var requests = f.Interrupted();
+        Assert.Equal(shape == "not-yet" ? 2 : 1, requests.Count);
+        Assert.All(requests, id => Assert.Equal($"turn-{turn}", id));
+        Assert.Contains(f.Store.GetMessages(f.Id), m => m is { EventType: "status", Content: "interrupted" });
+
+        await f.TurnAsync("again", "u2");
+        Assert.Equal(SessionTurnOutcomes.Completed, f.Session.LastTurnOutcome);
+        Assert.Equal(requests.Count, f.Interrupted().Count);
+    }
+
+    [WindowsTheory("the fake codex app-server is a PowerShell script")]
+    [InlineData("ordinary")]
+    [InlineData("not-yet")]
+    public async Task A_stop_of_a_named_turn_ends_it_and_the_next_message_runs(string shape)
+    {
+        await using var f = await Fixture.Start(this, shape: shape, model: "model-fine");
+
+        var stopped = f.TurnAsync("long", "u1");
+        await f.Until(() => f.Service.GetExactSteeringTurn(f.Id) == "turn-1");
+        Assert.Equal(InterruptResult.Interrupted, f.Service.InterruptSession(f.Id));
+        await stopped;
+
+        Assert.Equal(SessionTurnOutcomes.Interrupted, f.Session.LastTurnOutcome);
+        await f.TurnAsync("again", "u2");
+        Assert.Equal(SessionTurnOutcomes.Completed, f.Session.LastTurnOutcome);
+        Assert.Equal(shape == "not-yet" ? ["turn-1", "turn-1"] : ["turn-1"], f.Interrupted());
+    }
+
+    // Input that was waiting starts the moment the stopped turn ends, and can itself be slow to get its id.
+    [WindowsFact("the fake codex app-server is a PowerShell script")]
+    public async Task A_stop_never_reaches_the_queued_message_that_follows_it()
+    {
+        await using var f = await Fixture.Start(this, model: "model-fine");
+        f.Service.InterruptGrace = TimeSpan.FromSeconds(1);
+        var states = new System.Collections.Concurrent.ConcurrentQueue<string?>();
+        f.Service.StreamEvent += (_, e) => { if (e.Type == "status") states.Enqueue(e.Content); };
+
+        var stopped = f.TurnAsync("hold long", "u1");
+        await f.Until(() => f.Sent("turn/start").Count == 1);
+        f.Service.InterruptSession(f.Id);
+        f.Release(1);
+        await stopped;
+        var queued = f.TurnAsync("hold", "u2");
+        await Task.Delay(TimeSpan.FromSeconds(2.5));
+        f.Release(2);
+        await queued;
+
+        Assert.Equal(SessionTurnOutcomes.Completed, f.Session.LastTurnOutcome);
+        Assert.Equal(["turn-1"], f.Interrupted());
+        Assert.DoesNotContain("killed", states);
+    }
+
     [Fact]
     public void A_model_a_person_picked_has_no_tier_and_none_is_filled_in()
     {
@@ -250,16 +322,27 @@ public sealed class CodexRefusedModelTests : IDisposable
         {
             var before = Session.LastTurnEndedAt;
             await Service.SendInputAsync(Id, [SessionInputPart.TextPart(text)], messageUid: uid);
+            await Until(() => Session.LastTurnEndedAt != before && Session.Status == "Idle");
+        }
+
+        public async Task Until(Func<bool> done)
+        {
             var patience = Stopwatch.StartNew();
-            while (Session.LastTurnEndedAt == before || Session.Status != "Idle")
+            while (!done())
             {
-                Assert.True(patience.Elapsed < TimeSpan.FromSeconds(30), $"Turn never settled: {Session.Status}");
+                Assert.True(patience.Elapsed < TimeSpan.FromSeconds(30), $"Still waiting: {Session.Status}");
                 await Task.Delay(20);
             }
         }
 
+        /// <summary>Lets the server answer turn/start for the message it was told to hold.</summary>
+        public void Release(int turn) => File.WriteAllText($"{_logPath}.release-{turn}", "");
+
+        public List<string?> Interrupted() => Sent("turn/interrupt").Select(p => p.GetProperty("turnId").GetString()).ToList();
+
         public List<JsonElement> Sent(string method)
         {
+            if (!File.Exists(_logPath)) return [];
             using var stream = new FileStream(_logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var reader = new StreamReader(stream);
             var sent = new List<JsonElement>();
@@ -291,10 +374,30 @@ public sealed class CodexRefusedModelTests : IDisposable
               elseif ($request.method -eq 'turn/start') { $turn++; $result = @{ turn = @{ id = "turn-$turn" } } }
               else { $result = @{} }
               $reply = @{ jsonrpc = '2.0'; id = $request.id; result = $result }
+              if ($request.method -eq 'turn/interrupt') {
+                if ($request.params.turnId -ne "turn-$turn") {
+                  Send @{ jsonrpc = '2.0'; id = $request.id; error = @{ code = -32600; message = 'Invalid request: invalid type: null, expected a string' } }
+                  continue
+                }
+                if ('{{shape}}' -eq 'not-yet' -and -not $refused) {
+                  $refused = $true
+                  Send @{ jsonrpc = '2.0'; id = $request.id; error = @{ code = -32600; message = 'no active turn to interrupt' } }
+                  continue
+                }
+                Send $reply
+                Send @{ jsonrpc = '2.0'; method = 'turn/completed'; params = @{ threadId = 'thread-1'; turn = @{ id = "turn-$turn"; status = 'interrupted' } } }
+                continue
+              }
+              $text = if ($request.method -eq 'turn/start') { $request.params.input[0].text } else { '' }
+              if ($text -like '*hold*' -and $request.params.model -notlike 'model-old*') {
+                while (-not (Test-Path -LiteralPath "{{logPath}}.release-$turn")) { Start-Sleep -Milliseconds 20 }
+              }
               $late = '{{shape}}' -eq 'early' -and $request.method -eq 'turn/start' -and $request.params.model -like 'model-old*'
-              if (-not $late) { Send $reply }
+              $named = '{{shape}}' -eq 'started-first' -and $request.method -eq 'turn/start'
+              if (-not $late -and -not $named) { Send $reply }
               if ($request.method -ne 'turn/start') { continue }
               Send @{ jsonrpc = '2.0'; method = 'turn/started'; params = @{ threadId = 'thread-1'; turn = @{ id = "turn-$turn" } } }
+              if ($named) { Send $reply }
               $user = @{ type = 'userMessage'; id = "user-$turn" }
               if ($request.params.model -like 'model-old*') {
                 if ('{{shape}}' -eq 'compaction') { Item 'item/started' @{ type = 'contextCompaction'; id = "compact-$turn" } }
@@ -310,6 +413,7 @@ public sealed class CodexRefusedModelTests : IDisposable
                 if ($late) { Send $reply }
               } else {
                 Item 'item/started' $user
+                if ($text -like '*long*') { continue }
                 Send @{ jsonrpc = '2.0'; method = 'turn/completed'; params = @{ threadId = 'thread-1'; turn = @{ id = "turn-$turn"; status = 'completed'; items = @(@{ type = 'agentMessage'; id = "answer-$turn"; phase = 'final_answer'; text = 'ok' }) } } }
               }
             }
