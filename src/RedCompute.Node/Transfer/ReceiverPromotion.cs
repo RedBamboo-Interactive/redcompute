@@ -42,6 +42,19 @@ public static class ReceiverPromotion
         if (!probe.IsRedLeaf) return new(false, "what answers on the receiver's port is not a RedLeaf");
         if (probe.SetupState is not { } setup || !Unclaimed.Contains(setup, StringComparer.Ordinal))
             return new(false, $"the receiver's setup state is '{probe.SetupState ?? "unknown"}', not an unclaimed one");
+        return FromFiles(layout);
+    }
+
+    /// <summary>
+    /// Whether an installed receiver may be reused (installed over, or switched back on) for a new transfer, from its files
+    /// alone: a stopped receiver answers nothing, so its setup state can't be asked. The same journal rules as a stop: a receiver
+    /// that accepted a writer grant or was promoted is the Leaf's server (perhaps switched off by a rollback) and is never
+    /// reused, and anything unreadable refuses too.
+    /// </summary>
+    public static ReceiverStopVerdict AssessReuse(ReceiverLayout layout) => FromFiles(layout);
+
+    private static ReceiverStopVerdict FromFiles(ReceiverLayout layout)
+    {
         try
         {
             var root = layout.DataRoot();

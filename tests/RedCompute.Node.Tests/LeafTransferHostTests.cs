@@ -700,6 +700,66 @@ public sealed class LeafTransferHostTests : AssetStoreRig
         Assert.Contains("left as it is", _home.Log.ToString());
     }
 
+    // ================================================================= a receiver switched off after it became the server
+
+    [Theory]
+    [InlineData("{\"state\":\"applied\",\"version\":1,\"cutover\":{\"accepted\":true}}")]
+    [InlineData("{\"state\":\"quiet\",\"version\":1}")]
+    [InlineData("{\"state\":\"ready\",\"cutover\":{\"accepted\":false,\"acceptedGrant\":{\"transfer\":\"x\"}}}")]
+    [InlineData("{ not json")]
+    public async Task A_stopped_receiver_that_became_the_server_is_never_switched_back_on(string journal)
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        await PrepareAsync(session);
+        await Disarm();
+        Assert.False(_runner.Running);
+        // What the rollback runbook leaves: the moved Leaf's data and its journal, the unit disabled.
+        WriteJournal(journal);
+        _armed = true; // a new transfer arms the node again
+        session = await RenegotiateAsync();
+
+        var refused = await Assert.ThrowsAsync<LinkRpcException>(() => session.CallAsync(LeafTransferProtocol.PrepareReceiverMethod, PrepareParams()));
+
+        Assert.Equal(LeafTransferErrors.ReceiverConflict, refused.Code);
+        Assert.Contains("new Linux user", refused.Message);
+        Assert.False(_runner.Running);
+        Assert.Equal([false], _runner.Toggles.ToArray());
+        Assert.Equal(1, _runner.Installs);
+    }
+
+    [Fact]
+    public async Task An_older_receiver_that_became_the_server_is_not_installed_over()
+    {
+        Allow();
+        _runner.Install(Layout, "1.0.0");
+        WriteJournal("{\"state\":\"applied\",\"version\":1,\"cutover\":{\"accepted\":true}}");
+        var session = await StartTransferAsync(serverOffers: true);
+
+        var refused = await Assert.ThrowsAsync<LinkRpcException>(() => session.CallAsync(LeafTransferProtocol.PrepareReceiverMethod, PrepareParams()));
+
+        Assert.Equal(LeafTransferErrors.ReceiverConflict, refused.Code);
+        Assert.Equal(0, _runner.Downloads);
+    }
+
+    [Fact]
+    public async Task A_stopped_receiver_still_holding_an_unpromoted_seed_is_switched_back_on()
+    {
+        Allow();
+        var session = await StartTransferAsync(serverOffers: true);
+        await PrepareAsync(session);
+        await Disarm();
+        // A lease that lapsed before the owner confirmed: a verified seed waits, no grant was accepted.
+        WriteJournal("{\"state\":\"ready\",\"version\":1,\"cutover\":{\"accepted\":false}}");
+        _armed = true;
+        session = await RenegotiateAsync();
+
+        await PrepareAsync(session);
+
+        Assert.True(_runner.Running);
+        Assert.Equal([false, true], _runner.Toggles.ToArray());
+    }
+
     [Fact]
     public async Task A_receiver_with_an_accepted_grant_record_a_claimed_setup_or_an_unreadable_journal_is_never_stopped()
     {

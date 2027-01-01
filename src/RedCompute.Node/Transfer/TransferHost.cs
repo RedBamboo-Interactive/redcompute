@@ -228,6 +228,16 @@ public sealed class TransferHost : IAsyncDisposable
             }
             if (layout.ForeignInstallation() is { } foreign) throw new LinkRpcException(LeafTransferErrors.ReceiverConflict, foreign);
             var installed = layout.InstalledVersion();
+            // A receiver already here may be a Leaf this machine took over in an earlier transfer and a rollback switched off.
+            // Installing over it or starting it again (enable --now) would run it beside the Leaf that went back: refuse.
+            if ((installed is not null || layout.Marker() is not null) && ReceiverPromotion.AssessReuse(layout) is { MayStop: false } held)
+            {
+                _log.Info($"The receiver RedLeaf here is not reused: {held.Reason}.");
+                throw new LinkRpcException(LeafTransferErrors.ReceiverConflict,
+                    "The RedLeaf already on this machine became the Leaf's server in an earlier transfer, or its state can't be read. " +
+                    "Leaf won't install over it or switch it back on, so two Leafs never run at once. To move here again, use a new " +
+                    $"Linux user, or move its data folder ({layout.DataRoot()}) aside first.");
+            }
             if (installed is not null && LeafTransferVersions.Compare(installed, request.Version) > 0)
                 throw new LinkRpcException(LeafTransferErrors.ReceiverNewer,
                     $"The receiver installed here is {installed}, newer than {request.Version}; it is never downgraded.");
