@@ -103,6 +103,93 @@ public sealed partial class OpenCodeFastIntegrationTests
         finally { await service.StopSession(info.Id); }
     }
 
+    [WindowsFact("Uses the OpenCode stand-in process and Windows session containment")]
+    public async Task Work_done_before_the_refusal_is_carried_on_and_recorded_once()
+    {
+        using var probe = new ProbeHarness("opencode-refused-late");
+        var (service, store) = RefusedService(probe, Error(-32603, Missing), before:
+            [new("part-0", "message-0", "text", "First half.", null, null, null, null, null, false, DateTimeOffset.UtcNow)]);
+        var info = await StartRefused(probe, service);
+        try
+        {
+            Assert.True(await service.SendInput(info.Id, [SessionInputPart.TextPart("PINEAPPLE")], messageUid: "user-1"));
+            await Settled(service, info.Id);
+
+            Assert.Equal(SessionTurnOutcomes.Completed, service.GetSessionInfo(info.Id)!.LastTurnOutcome);
+            Assert.Equal(["PINEAPPLE", RefusedModels.Continuation],
+                Calls(probe, "session/prompt").Select(call => call["params"]!["prompt"]![0]!["text"]!.GetValue<string>()));
+            Assert.Equal(["First half.", "42"], store.GetMessages(info.Id)
+                .Where(m => m is { Role: "assistant", EventType: "text" }).Select(m => m.Content));
+        }
+        finally { await service.StopSession(info.Id); }
+    }
+
+    [WindowsFact("Uses the OpenCode stand-in process and Windows session containment")]
+    public async Task Without_a_tier_the_turn_fails_and_says_what_to_do()
+    {
+        using var probe = new ProbeHarness("opencode-no-tier");
+        var (service, _) = RefusedService(probe, Error(-32603, Missing));
+        var info = await StartRefused(probe, service, tier: null);
+        try
+        {
+            Assert.True(await service.SendInput(info.Id, [SessionInputPart.TextPart("hello")], messageUid: "user-1"));
+            await Settled(service, info.Id);
+
+            var after = service.GetSessionInfo(info.Id)!;
+            Assert.Equal((SessionTurnOutcomes.Failed, "local/old"), (after.LastTurnOutcome, after.Model));
+            Assert.Contains("no recorded quality tier", after.LastTurnError);
+            Assert.Single(Calls(probe, "session/prompt"));
+        }
+        finally { await service.StopSession(info.Id); }
+    }
+
+    [WindowsFact("Uses the OpenCode stand-in process and Windows session containment")]
+    public async Task A_stop_while_the_model_changes_is_honoured()
+    {
+        using var probe = new ProbeHarness("opencode-refused-stop");
+        OpenCodeSessionService service = null!;
+        string id = "";
+        (service, _) = RefusedService(probe, Error(-32603, Missing), resolving: () => service.InterruptSession(id));
+        var info = await StartRefused(probe, service);
+        id = info.Id;
+        try
+        {
+            Assert.True(await service.SendInput(id, [SessionInputPart.TextPart("hello")], messageUid: "user-1"));
+            await Settled(service, id);
+
+            Assert.Equal(SessionTurnOutcomes.Interrupted, service.GetSessionInfo(id)!.LastTurnOutcome);
+            Assert.Single(Calls(probe, "session/prompt"));
+
+            // The stop was that turn's: the next message is answered.
+            Assert.True(await service.SendInput(id, [SessionInputPart.TextPart("again")], messageUid: "user-2"));
+            await Settled(service, id, SessionTurnOutcomes.Completed);
+        }
+        finally { await service.StopSession(id); }
+    }
+
+    [WindowsTheory("Uses the OpenCode stand-in process and Windows session containment")]
+    [InlineData(null, "no recorded quality tier")]
+    [InlineData("other", "quality tier 'other' has no model it declares")]
+    public async Task A_dropped_model_without_a_replacement_keeps_the_session_closed_and_says_why(string? tier, string reason)
+    {
+        using var probe = new ProbeHarness("opencode-withdrawn-no-tier");
+        var declared = new[] { "old", "new" };
+        var (service, store) = RefusedService(probe, null, declared: () => declared);
+        var info = await StartRefused(probe, service, "local-entity", tier);
+        try
+        {
+            Assert.True(await service.TryParkIdleSessionAsync(info.Id, SessionStopReasons.IdleTimeout));
+            declared = ["new"];
+            // No process is launched, so the stand-in has nothing to wait for.
+            Assert.Null(await service.ResumeSession(info.Id, Provenance()));
+            Assert.Contains("local/old", service.LastStartError);
+            Assert.Contains(reason, service.LastStartError);
+            Assert.Equal("local/old", store.FindSession(info.Id)!.Model);
+            Assert.DoesNotContain(store.GetMessages(info.Id), m => m.ToolName == RefusedModels.ChangeTool);
+        }
+        finally { await service.StopSession(info.Id); }
+    }
+
     private static JsonObject Error(int code, string message) => new()
     {
         ["error"] = new JsonObject
@@ -119,7 +206,8 @@ public sealed partial class OpenCodeFastIntegrationTests
         """)!;
 
     private static (OpenCodeSessionService, MemoryStore) RefusedService(ProbeHarness probe, JsonObject? firstPrompt,
-        string? tierModel = "new", Func<string[]>? declared = null)
+        string? tierModel = "new", Func<string[]>? declared = null,
+        IReadOnlyList<OpenCodeNativePart>? before = null, Action? resolving = null)
     {
         var path = probe.Install("opencode", new JsonObject
         {
@@ -143,7 +231,7 @@ public sealed partial class OpenCodeFastIntegrationTests
         });
         var store = new MemoryStore();
         return (new OpenCodeSessionService(new OpenCodeConfig { OpenCodePath = path },
-            new MemoryJobTracker(), store, (_, _) => { }, new AnswerAfterContinuation(probe),
+            new MemoryJobTracker(), store, (_, _) => { }, new AnswerAfterContinuation(probe, before ?? []),
             resolveSharedProfile: reference => declared is null || reference != "local-entity" ? null : new ProviderConfig
             {
                 Type = "OpenCode", Endpoint = "https://provider.example/v1", Model = "local/new",
@@ -160,24 +248,24 @@ public sealed partial class OpenCodeFastIntegrationTests
             })
         {
             ReadEnabledMcpServers = _ => Task.FromResult(Array.Empty<string>()),
-            QualityModes = new RefusedTier(tierModel),
+            QualityModes = new RefusedTier(tierModel, resolving),
         }, store);
     }
 
-    private static async Task<OpenCodeSessionInfo> StartRefused(ProbeHarness probe, OpenCodeSessionService service, string? entity = null)
+    private static async Task<OpenCodeSessionInfo> StartRefused(ProbeHarness probe, OpenCodeSessionService service, string? entity = null, string? tier = "deep")
     {
         OpenCodeSessionInfo? started = null;
         await probe.RunAsync(async () => started = await service.StartSession(probe.Root, "local/old", null, null, null,
-            null, null, null, null, "deep", entity, null, Provenance()));
+            null, null, null, null, tier, entity, null, Provenance()));
         Assert.True(started is not null, service.LastStartError);
-        Assert.Equal(("local/old", "deep"), (started!.Model, started.QualityTier));
+        Assert.Equal(("local/old", tier), (started!.Model, started.QualityTier));
         return started;
     }
 
-    private static async Task Settled(OpenCodeSessionService service, string id)
+    private static async Task Settled(OpenCodeSessionService service, string id, string? outcome = null)
     {
         var deadline = DateTime.UtcNow.AddSeconds(60);
-        while (service.GetSessionInfo(id) is not { Status: "Idle", LastTurnOutcome: not null })
+        while (service.GetSessionInfo(id) is not { Status: "Idle", LastTurnOutcome: { } ended } || (outcome ?? ended) != ended)
         {
             Assert.True(DateTime.UtcNow < deadline, "the turn did not end in 60 s");
             await Task.Delay(20);
@@ -195,20 +283,21 @@ public sealed partial class OpenCodeFastIntegrationTests
             .Where(call => call["method"]?.GetValue<string>() == method).ToList();
 
     /// <summary>OpenCode's own history: the answer exists once the conversation was carried on.</summary>
-    private sealed class AnswerAfterContinuation(ProbeHarness probe) : IOpenCodeNativeSessionReader
+    private sealed class AnswerAfterContinuation(ProbeHarness probe, IReadOnlyList<OpenCodeNativePart> before) : IOpenCodeNativeSessionReader
     {
         public OpenCodeNativeMessageVisibility GetMessageVisibility(string sessionId, string messageId)
             => OpenCodeNativeMessageVisibility.Visible;
         public IReadOnlyList<OpenCodeNativePart> GetCompletedAssistantParts(string sessionId)
-            => Calls(probe, "session/prompt").Count < 2 ? [] :
-            [new("part-1", "message-1", "text", "42", null, null, null, null, null, false, DateTimeOffset.UtcNow, IsTerminalMessage: true)];
+            => Calls(probe, "session/prompt").Count < 2 ? before :
+            [.. before, new("part-1", "message-1", "text", "42", null, null, null, null, null, false, DateTimeOffset.UtcNow, IsTerminalMessage: true)];
         public PromptCacheUsage? ReadPromptCache(string sessionId) => null;
     }
 
-    private sealed class RefusedTier(string? model) : IProviderQualityModeResolver
+    private sealed class RefusedTier(string? model, Action? resolving = null) : IProviderQualityModeResolver
     {
         public bool TryResolveRequested(string qualityTier, string? preferredProvider, out ProviderQualityMode? resolved)
         {
+            resolving?.Invoke();
             resolved = model is null || qualityTier != "deep" ? null : new("opencode", model, null, null, "deep");
             return resolved is not null;
         }

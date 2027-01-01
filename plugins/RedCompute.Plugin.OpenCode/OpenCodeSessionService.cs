@@ -84,6 +84,8 @@ public partial class OpenCodeSessionService
         public SemaphoreSlim AdmissionLock { get; } = new(1, 1);
         public bool IsLoadingHistory { get; set; }
         public bool InferenceStateUnknown { get; set; }
+        /// <summary>Someone stopped the running turn. Cleared when the next message is admitted.</summary>
+        public volatile bool StopAsked;
         public IReadOnlySet<string>? InferenceModelScope { get; init; }
         public ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> PendingRequests { get; } = new();
         // session/request_permission calls parked as permission cards, keyed by request id.
@@ -325,7 +327,12 @@ public partial class OpenCodeSessionService
             AccessLevelSource = record.AccessLevelSource,
         };
 
-        var withdrawn = ReplaceWithdrawnModel(info);
+        var withdrawn = ReplaceWithdrawnModel(info, out var closed);
+        if (closed is not null)
+        {
+            LastStartError = closed;
+            return null;
+        }
         var (session, error) = await SpawnAcpSession(
             info, record.ProjectPath, record.OpenCodeSessionId,
             scratchDirectory: record.ScratchDirectory,
@@ -643,6 +650,7 @@ public partial class OpenCodeSessionService
                 });
 
                 session.Info.MessageCount++;
+                session.StopAsked = false;
                 session.Info.Status = "Active";
                 PersistSessionRecord(session.Info);
                 SessionUpdated?.Invoke(session.Info);
@@ -826,6 +834,7 @@ public partial class OpenCodeSessionService
 
         try
         {
+            session.StopAsked = true;
             SendNotification(session, "session/cancel", new { sessionId = session.AcpSessionId })
                 .GetAwaiter().GetResult();
             CancelPendingPermissions(session, "cancelled", respond: true);

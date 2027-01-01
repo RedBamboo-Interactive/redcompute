@@ -82,10 +82,26 @@ public partial class OpenCodeSessionService
             SessionUpdated?.Invoke(info);
             RecordModelChange(session, refused);
 
-            lease = await AcquireForModelAsync(info.Model, session.Cts.Token);
-            var response = await WritePromptAsync(session, [new { type = "text", text = RefusedModels.Continuation }]);
-            _ = HandlePromptResponse(session, response, lease);
-            lease = null;
+            if (!session.StopAsked)
+            {
+                lease = await AcquireForModelAsync(info.Model, session.Cts.Token);
+                var response = await WritePromptAsync(session, [new { type = "text", text = RefusedModels.Continuation }]);
+                _ = HandlePromptResponse(session, response, lease);
+                lease = null;
+                // A stop that went out just before this prompt found nothing to cancel.
+                if (session.StopAsked)
+                {
+                    // The prompt is running and ends the turn itself, whether or not this gets through.
+                    try { await SendNotification(session, "session/cancel", new { sessionId = session.AcpSessionId }); }
+                    catch (Exception ex) { _log($"[OpenCode] Could not repeat the stop for {info.Id}: {ex.Message}", null); }
+                }
+                return true;
+            }
+            MarkTurnEnded(session, SessionTurnOutcomes.Interrupted);
+            info.Status = "Idle";
+            StreamEvent?.Invoke(info.Id, new OpenCodeStreamEvent { Type = "status", Content = "interrupted" });
+            PersistSessionRecord(info);
+            SessionUpdated?.Invoke(info);
             return true;
         }
         catch (Exception ex)
@@ -101,14 +117,24 @@ public partial class OpenCodeSessionService
     }
 
     /// <summary>Gives a session being reopened its tier's model when its Provider entity dropped the old one.</summary>
-    private string? ReplaceWithdrawnModel(OpenCodeSessionInfo info)
+    /// <param name="closed">Why the session stays closed, when there is no model to give it.</param>
+    private string? ReplaceWithdrawnModel(OpenCodeSessionInfo info, out string? closed)
     {
+        closed = null;
         if (info.ProviderEntity is not { } reference || info.Model is not { } refused
             || DeclaredInferenceModels(_resolveSharedProfile?.Invoke(reference)) is not { Count: > 0 } declared
             || declared.Contains(refused))
             return null;
-        string? error = "The selected model is not declared by this OpenCode provider.";
-        if (ReplacementFor(info, ref error) is not { } replacement || !declared.Contains(replacement.Model)) return null;
+        string? error = null;
+        if (ReplacementFor(info, ref error) is not { } replacement || !declared.Contains(replacement.Model))
+        {
+            // A closed session has no settings to choose a model in, so the advice differs from a running one's.
+            closed = $"The OpenCode provider '{reference}' no longer declares {refused}, and "
+                + (string.IsNullOrWhiteSpace(info.QualityTier) ? "the session has no recorded quality tier to choose another model from."
+                    : $"the session's quality tier '{info.QualityTier}' has no model it declares.")
+                + " Declare the model again, or start a new session.";
+            return null;
+        }
         info.Model = replacement.Model;
         info.Effort = replacement.Effort;
         info.InferenceSettingsPinned = true;

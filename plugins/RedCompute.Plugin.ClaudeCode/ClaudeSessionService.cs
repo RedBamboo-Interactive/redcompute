@@ -1546,8 +1546,16 @@ public partial class ClaudeSessionService
             AttachmentsJson = attachmentsJson,
             Completion = new(TaskCreationOptions.RunContinuationsAsynchronously),
         };
-        if (!session.PendingSteers.TryAdd(correlationId, pending))
-            return SessionInputDeliveryResult.Busy();
+        lock (session.SteerGate)
+        {
+            // The turn's continuation is about to be written. A message in front of it would run on the
+            // refused model and be continued a second time.
+            if (session.ChangingModel)
+                return SessionInputDeliveryResult.NotSteerable("model_changing",
+                    "The session is changing its model");
+            if (!session.PendingSteers.TryAdd(correlationId, pending))
+                return SessionInputDeliveryResult.Busy();
+        }
 
         try
         {
@@ -4537,7 +4545,7 @@ public partial class ClaudeSessionService
 
         var terminalError = ReadTerminalResultError(root, subtype);
         var modelRefused = session.ModelRefused;
-        session.ModelRefused = false;
+        session.ModelRefused = null;
         if (terminalError == null && subtype == "success")
         {
             // Persist the answer before Idle is published: the settlement callback reads the
@@ -4653,9 +4661,12 @@ public partial class ClaudeSessionService
                 return new ClaudeStreamEvent { Type = "status", Content = "interrupted" };
             }
 
-            if (modelRefused && ContinueAfterRefusedModel(session, ref error))
+            // Still Active: the message is being answered by the tier's current model. Or a background report
+            // was refused while a message, or a continuation, waits for its own turn: that one answers, or
+            // meets the refusal itself.
+            if (modelRefused is not null && wakeResult && session.UserInputUnconsumed
+                || modelRefused == true && ContinueAfterRefusedModel(session, ref error))
             {
-                // Still Active: the message is being answered by the tier's current model.
                 AccumulateCost(root, session);
                 ParseTokenUsage(root, session);
                 return null;
@@ -5335,8 +5346,13 @@ public partial class ClaudeSessionService
         // next turn mints a fresh one.
         public string? CurrentAssistantUid { get; set; }
         public string? InputMessageUid { get; set; }
-        // The latest main-loop assistant record said the model does not exist. Read thread only.
-        public bool ModelRefused { get; set; }
+        // The latest main-loop assistant record said a model does not exist: true for the session's, false for
+        // another, null when it said no such thing. Read thread only.
+        public bool? ModelRefused { get; set; }
+        /// <summary>Guards ChangingModel against a steer being registered at the same moment.</summary>
+        public object SteerGate { get; } = new();
+        /// <summary>From a refused model until its turn's continuation is written. No steer gets in between.</summary>
+        public volatile bool ChangingModel;
         public PromptCacheCounts? LatestPromptCacheRequest { get; set; }
         // The last total_cost_usd this CLI process reported. One ManagedSession is one process, so a
         // new process starts at zero, as the CLI's own total does. Read thread only.

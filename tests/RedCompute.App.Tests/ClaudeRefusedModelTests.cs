@@ -159,7 +159,7 @@ public sealed class ClaudeRefusedModelTests : IDisposable
         await StartAsync();
         Refuse();
         await WaitFor(() => Sent("user").Count == 2);
-        Refuse();
+        Refuse(text: Sentence.Replace("claude-old", "claude-new"));
 
         Assert.Equal(SessionTurnOutcomes.Failed, Info.LastTurnOutcome);
         Assert.Contains("has no other model", Info.LastTurnError);
@@ -167,11 +167,80 @@ public sealed class ClaudeRefusedModelTests : IDisposable
         Assert.Equal(2, Sent("user").Count);
     }
 
+    [Fact]
+    public async Task A_message_steered_in_while_the_model_changes_starts_no_second_answer()
+    {
+        await StartAsync();
+        Task<SessionInputDeliveryResult>? steer = null;
+        _beforeAcknowledgement = () => steer ??= _service.TrySteerInputAsync(_id, [SessionInputPart.TextPart("BANANA")]);
+        Refuse();
+        await WaitFor(() => Sent("user").Any(line => line.GetRawText().Contains("no longer available")));
+
+        // It stays queued for after this turn. Written now, it would be refused too and start a second continuation.
+        Assert.DoesNotContain(Sent("user"), line => line.GetRawText().Contains("BANANA"));
+        Assert.Equal(SessionInputDeliveryStatus.NotSteerable, (await steer!).Status);
+        Assert.Equal(2, Sent("user").Count);
+    }
+
+    [Fact]
+    public async Task A_background_report_refused_while_the_model_changes_starts_no_second_answer()
+    {
+        await StartAsync();
+        var reported = false;
+        _beforeAcknowledgement = () =>
+        {
+            if (reported) return;
+            reported = true;
+            RefuseBackgroundReport();
+        };
+        Refuse();
+        await WaitFor(() => Sent("user").Count >= 2);
+        // And one the CLI had already started on the old model when the change was confirmed.
+        RefuseBackgroundReport();
+        await Task.Delay(300);
+
+        Assert.Equal((ClaudeSessionStatus.Active, null), (Info.Status, Info.LastTurnOutcome));
+        Assert.Equal(2, Sent("user").Count);
+        Answer("42");
+        Assert.Equal((ClaudeSessionStatus.Idle, SessionTurnOutcomes.Completed), (Info.Status, Info.LastTurnOutcome));
+        Assert.Single(_store.Messages, m => m.ToolName == RefusedModels.ChangeTool);
+    }
+
+    [Fact]
+    public async Task A_background_report_refused_before_the_message_was_read_leaves_the_message_to_its_own_turn()
+    {
+        await StartAsync(read: false);
+        RefuseBackgroundReport();
+
+        Assert.Equal((ClaudeSessionStatus.Active, null), (Info.Status, Info.LastTurnOutcome));
+        Assert.Empty(Settings());
+
+        Read();
+        Refuse();
+        await WaitFor(() => Sent("user").Count == 2);
+        Answer("42");
+        Assert.Equal(SessionTurnOutcomes.Completed, Info.LastTurnOutcome);
+        Assert.Equal("claude-new", Info.Model);
+    }
+
+    [Fact]
+    public async Task A_refusal_of_another_model_is_not_the_sessions()
+    {
+        await StartAsync();
+        // A command can name a model of its own for its turn.
+        Refuse(text: Sentence.Replace("claude-old", "claude-command"));
+
+        Assert.Equal(SessionTurnOutcomes.Failed, Info.LastTurnOutcome);
+        Assert.Contains("claude-command", Info.LastTurnError);
+        Assert.Equal(("claude-old", "deep"), (Info.Model, Info.QualityTier));
+        Assert.Empty(Settings());
+    }
+
     // --- harness ---
 
     private ClaudeSessionInfo Info => _service.GetSession(_id).Info!;
 
-    private async Task StartAsync(string? tier = "deep", string? tierModel = "claude-new")
+    private async Task StartAsync(string? tier = "deep", string? tierModel = "claude-new", bool read = true)
     {
         var claudePath = Path.Combine(_root, "claude.exe");
         File.WriteAllText(claudePath, "");
@@ -197,7 +266,18 @@ public sealed class ClaudeRefusedModelTests : IDisposable
         Assert.NotNull(info);
         _id = info!.Id;
         Assert.True(await _service.SendInput(_id, [SessionInputPart.TextPart("PINEAPPLE")], messageUid: "user-1"));
-        Feed("""{"type":"user","message":{"role":"user","content":[{"type":"text","text":"PINEAPPLE"}]},"parent_tool_use_id":null,"isReplay":true}""");
+        if (read) Read();
+    }
+
+    /// <summary>The CLI takes the message into a turn.</summary>
+    private void Read()
+        => Feed("""{"type":"user","message":{"role":"user","content":[{"type":"text","text":"PINEAPPLE"}]},"parent_tool_use_id":null,"isReplay":true}""");
+
+    /// <summary>A turn the CLI started by itself after a background task, on the old model.</summary>
+    private void RefuseBackgroundReport()
+    {
+        Feed(Refusal("model_not_found", 404, Sentence));
+        Feed(Result(404, Sentence, new { kind = "task-notification" }));
     }
 
     /// <summary>The CLI's side: every control request is answered, as the real one does, on its output.</summary>
@@ -248,8 +328,9 @@ public sealed class ClaudeRefusedModelTests : IDisposable
         parent_tool_use_id = parent, error, is_api_error_message = true, api_error_status = status,
     });
 
-    private static string Result(int status, string text) => JsonSerializer.Serialize(new
+    private static string Result(int status, string text, object? origin = null) => JsonSerializer.Serialize(new
     {
+        origin,
         type = "result", subtype = "success", is_error = true, terminal_reason = "api_error",
         api_error_status = status, result = text, total_cost_usd = 0, num_turns = 1,
     });

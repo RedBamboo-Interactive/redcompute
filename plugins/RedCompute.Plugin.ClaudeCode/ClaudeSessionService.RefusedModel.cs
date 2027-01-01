@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using RedCompute.Core.Sessions;
 using RedCompute.PluginSdk;
 
@@ -15,14 +16,24 @@ public partial class ClaudeSessionService
     private const string ModelNotFound = "model_not_found";
 
     /// <summary>
-    /// Whether the main loop's latest assistant record is the provider's typed answer that the model does
-    /// not exist for this account. Never read from the message text. A subagent's model is not the session's.
+    /// Notes whether the main loop's latest assistant record is the provider's typed answer that a model does
+    /// not exist for this account, and whether that is the session's. Only the type says that it is a refusal.
+    /// The sentence names the model: a command can run its turn on one of its own, and a turn started before
+    /// the session moved names the old one. A subagent's model is not the session's.
     /// </summary>
-    private static void ObserveModelRefusal(ManagedSession session, JsonElement assistant)
+    private void ObserveModelRefusal(ManagedSession session, JsonElement assistant)
     {
-        if (ParentToolUseId(assistant) is null)
-            session.ModelRefused = ReadOptionalString(assistant, "error") == ModelNotFound;
+        if (ParentToolUseId(assistant) is not null) return;
+        session.ModelRefused = ReadOptionalString(assistant, "error") != ModelNotFound ? null
+            : (RefusedModelName().Match(assistant.GetRawText()) is not { Success: true } named
+                || !RunsDifferentModel(WithoutContextSuffix(session.Info.Model), WithoutContextSuffix(named.Groups[1].Value)));
     }
+
+    private static string? WithoutContextSuffix(string? model)
+        => model?.EndsWith("[1m]", StringComparison.Ordinal) == true ? model[..^4] : model;
+
+    [GeneratedRegex(@"selected model \(([^()\s]+)\)")]
+    private static partial Regex RefusedModelName();
 
     /// <summary>
     /// Handles the failed result of a turn whose model was refused. True when the session is moving to the
@@ -33,8 +44,7 @@ public partial class ClaudeSessionService
     private bool ContinueAfterRefusedModel(ManagedSession session, ref string error)
     {
         var info = session.Info;
-        // A message the CLI has not taken yet runs next, and meets the refusal itself.
-        if (session.UserInputUnconsumed || LaunchModel(info.Model, _config.Model) is not { } refused) return false;
+        if (LaunchModel(info.Model, _config.Model) is not { } refused) return false;
 
         string? explained = error;
         var moves = RefusedModels.TryReplace(_qualityModes, refused, info.QualityTier,
@@ -46,6 +56,14 @@ public partial class ClaudeSessionService
             _log($"[Claude] Session {info.Id} stays on refused model {refused}: {error}", null);
             return false;
         }
+        lock (session.SteerGate)
+        {
+            // Steered in just now: its turn is next and meets the refusal, with this message before it.
+            if (!session.PendingSteers.IsEmpty) return true;
+            session.ChangingModel = true;
+        }
+        // The continuation is a turn still to come, like a message the CLI has not taken.
+        session.UserInputUnconsumed = true;
         var failure = error;
         _ = DetachedWork.Start(() => MoveFromRefusedModelAsync(session, refused, replacement!, failure));
         return true;
@@ -99,6 +117,7 @@ public partial class ClaudeSessionService
             _log($"[Claude] Session {info.Id} could not continue after its model was refused: {ex.Message}", null);
             EndRefusedTurn(session, SessionTurnOutcomes.Failed, error);
         }
+        finally { session.ChangingModel = false; }
     }
 
     private async Task<bool> ApplyReplacementAsync(ManagedSession session, ProviderQualityMode replacement)
@@ -124,6 +143,7 @@ public partial class ClaudeSessionService
         if (session.Cts.IsCancellationRequested || session.RestartPending
             || !_sessions.TryGetValue(session.Info.Id, out var current) || !ReferenceEquals(current, session))
             return;
+        session.UserInputUnconsumed = false;
         session.InterruptPending = false;
         session.InterruptCompletion?.TrySetResult(true);
         session.InterruptCompletion = null;
