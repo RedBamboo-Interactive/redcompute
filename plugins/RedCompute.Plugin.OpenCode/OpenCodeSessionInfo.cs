@@ -44,6 +44,10 @@ public class OpenCodeSessionInfo
     public string? UserName { get; set; }
     public string? UserAvatarUrl { get; set; }
     public int? ProcessId { get; set; }
+    /// <summary>How the last turn ended (SessionTurnOutcomes), with its error when it failed. Not stored.</summary>
+    public string? LastTurnOutcome { get; set; }
+    public DateTimeOffset? LastTurnEndedAt { get; set; }
+    public string? LastTurnError { get; set; }
     public string? DeveloperInstructions { get; set; }
     /// <summary>
     /// Access level: ask (request_permission parks as a permission card) or full (allow_once, the

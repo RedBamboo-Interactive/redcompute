@@ -325,10 +325,11 @@ public partial class OpenCodeSessionService
             AccessLevelSource = record.AccessLevelSource,
         };
 
+        var withdrawn = ReplaceWithdrawnModel(info);
         var (session, error) = await SpawnAcpSession(
             info, record.ProjectPath, record.OpenCodeSessionId,
             scratchDirectory: record.ScratchDirectory,
-            developerInstructions: info.DeveloperInstructions);
+            developerInstructions: info.DeveloperInstructions, modelReplaced: withdrawn is not null);
         if (session == null)
         {
             LastStartError = error;
@@ -363,6 +364,7 @@ public partial class OpenCodeSessionService
         }
 
         PersistSessionRecord(info);
+        if (withdrawn is not null) RecordModelChange(session, withdrawn);
         _log($"[OpenCode] Session {sessionId} resumed for {info.ProjectName} (PID {session.Process.Id}, ACP session {session.AcpSessionId}, Job {info.JobId})", null);
         SessionUpdated?.Invoke(info);
 
@@ -372,20 +374,20 @@ public partial class OpenCodeSessionService
     private async Task<(ManagedSession? session, string? error)> SpawnAcpSession(
         OpenCodeSessionInfo info, string projectPath, string? existingSessionId,
         string? model = null, string? effort = null, int? thinkingBudget = null,
-        string? scratchDirectory = null, string? developerInstructions = null)
+        string? scratchDirectory = null, string? developerInstructions = null, bool modelReplaced = false)
     {
         // Start and resume both come through here. Before the launch gate.
         var scratch = await SessionScratch.ForSessionAsync(_scratchAllocator, _host, info.Id, scratchDirectory, _log);
         info.ScratchDirectory = scratch.Persisted;
         return await CliVersionManager.RunWhenInstallIdleAsync(spawned => SpawnAcpSessionCore(
             info, projectPath, existingSessionId, model, effort, thinkingBudget,
-            scratch.Launch, developerInstructions, spawned));
+            scratch.Launch, developerInstructions, modelReplaced, spawned));
     }
 
     private async Task<(ManagedSession? session, string? error)> SpawnAcpSessionCore(
         OpenCodeSessionInfo info, string projectPath, string? existingSessionId,
         string? model, string? effort, int? thinkingBudget,
-        string? scratchDirectory, string? developerInstructions, Action spawned)
+        string? scratchDirectory, string? developerInstructions, bool modelReplaced, Action spawned)
     {
         var opencodePath = ResolveOpenCodePath();
         if (opencodePath == null)
@@ -559,8 +561,10 @@ public partial class OpenCodeSessionService
             if (existingSessionId is not null && info.InferenceSettingsPinned && info.Model is { } recordedModel)
             {
                 session.InferenceStateUnknown = true;
-                var confirmed = await SelectInferenceOptionsAsync(session, recordedModel, info.Effort);
-                if (confirmed is null || confirmed.Effort != info.Effort)
+                var confirmed = modelReplaced
+                    ? await SelectReplacementAsync(session, recordedModel, info.Effort)
+                    : await SelectInferenceOptionsAsync(session, recordedModel, info.Effort);
+                if (confirmed is null || (confirmed.Effort != info.Effort && !modelReplaced))
                     throw new InvalidOperationException("OpenCode could not restore the saved inference settings.");
                 AcceptInferenceOptions(info, confirmed);
                 session.InferenceStateUnknown = false;
@@ -643,19 +647,7 @@ public partial class OpenCodeSessionService
                 PersistSessionRecord(session.Info);
                 SessionUpdated?.Invoke(session.Info);
 
-                var requestId = session.GetNextRequestId();
-                var tcs = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
-                session.PendingRequests[requestId] = tcs;
-
-                await WriteJsonLine(session, new
-                {
-                    jsonrpc = "2.0",
-                    id = requestId,
-                    method = "session/prompt",
-                    @params = new { sessionId = session.AcpSessionId, prompt = promptBlocks },
-                });
-
-                _ = HandlePromptResponse(session, tcs.Task, acceleratorLease);
+                _ = HandlePromptResponse(session, await WritePromptAsync(session, promptBlocks), acceleratorLease);
                 acceleratorLease = null;
 
                 return true;
@@ -675,6 +667,21 @@ public partial class OpenCodeSessionService
                 await acceleratorLease.DisposeAsync();
             session.AdmissionLock.Release();
         }
+    }
+
+    private async Task<Task<JsonElement>> WritePromptAsync(ManagedSession session, IReadOnlyList<object> prompt)
+    {
+        var requestId = session.GetNextRequestId();
+        var response = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.PendingRequests[requestId] = response;
+        await WriteJsonLine(session, new
+        {
+            jsonrpc = "2.0",
+            id = requestId,
+            method = "session/prompt",
+            @params = new { sessionId = session.AcpSessionId, prompt },
+        });
+        return response.Task;
     }
 
     internal static List<object> BuildPromptBlocks(IReadOnlyList<SessionInputPart> input)
@@ -723,6 +730,8 @@ public partial class OpenCodeSessionService
             else
                 await ReconcileCompletedTurn(session);
             RefreshPromptCache(session);
+            MarkTurnEnded(session, stopReason == "cancelled"
+                ? SessionTurnOutcomes.Interrupted : SessionTurnOutcomes.Completed);
             session.Info.Status = "Idle";
             TryFetchOpenCodeTitle(session);
             PersistSessionRecord(session.Info);
@@ -738,10 +747,22 @@ public partial class OpenCodeSessionService
         catch (Exception ex)
         {
             _log($"[OpenCode] Prompt response error for {session.Info.Id}: {ex.Message}", null);
+            string? error = ex.Message;
+            if (_sessions.ContainsKey(session.Info.Id)
+                && ex is OpenCodeAcpException refusal && refusal.RefusesModel(session.Info.Model)
+                && ReplacementFor(session.Info, ref error) is { } replacement)
+            {
+                // Another model can need another accelerator lease: this one's is given back first.
+                if (acceleratorLease is not null) await acceleratorLease.DisposeAsync();
+                acceleratorLease = null;
+                if (await ContinueOnReplacementAsync(session, replacement)) return;
+                error = $"{error} The session could not change to {replacement.Model}. Choose a model in the session's settings to continue.";
+            }
             if (_sessions.ContainsKey(session.Info.Id))
             {
+                MarkTurnEnded(session, SessionTurnOutcomes.Failed, error);
                 session.Info.Status = "Idle";
-                StreamEvent?.Invoke(session.Info.Id, new OpenCodeStreamEvent { Type = "error", Content = ex.Message });
+                StreamEvent?.Invoke(session.Info.Id, new OpenCodeStreamEvent { Type = "error", Content = error });
                 PersistSessionRecord(session.Info);
                 SessionUpdated?.Invoke(session.Info);
             }
@@ -1053,7 +1074,7 @@ public partial class OpenCodeSessionService
                             if (hasResult)
                                 tcs.TrySetResult(root.GetProperty("result").Clone());
                             else
-                                tcs.TrySetException(new Exception($"ACP error: {errorProp}"));
+                                tcs.TrySetException(new OpenCodeAcpException(errorProp));
                         }
                     }
                     else if (hasId && hasMethod)

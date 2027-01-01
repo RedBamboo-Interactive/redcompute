@@ -69,7 +69,7 @@ public class OpenCodeProvider : IPluginProvider, IPluginEventSource, IJobExtende
         IJobTracker jobTracker, Action<string, Guid?> log,
         IAcceleratorAdmissionCoordinator? acceleratorAdmission = null, IExecutionHost? host = null,
         INodeRegistry? nodes = null, Func<string, ProviderConfig?>? resolveSharedProfile = null,
-        ISessionScratchAllocator? scratchAllocator = null)
+        ISessionScratchAllocator? scratchAllocator = null, IProviderQualityModeResolver? qualityModes = null)
     {
         _capabilitySlug = capabilitySlug;
         _log = log;
@@ -96,7 +96,10 @@ public class OpenCodeProvider : IPluginProvider, IPluginEventSource, IJobExtende
         var openCodeConfig = BuildConfig(config);
         _opencode = new OpenCodeSessionService(openCodeConfig, jobTracker, _store, log,
             acceleratorAdmission: acceleratorAdmission, host: host, resolveSharedProfile: resolveSharedProfile,
-            scratchAllocator: scratchAllocator);
+            scratchAllocator: scratchAllocator)
+        {
+            QualityModes = qualityModes,
+        };
         _models = new OpenCodeModelCatalog(_opencode.ResolveOpenCodePath, log, new ProcessCliCommandRunner(host));
         WireEvents();
     }
@@ -377,6 +380,9 @@ public class OpenCodeProvider : IPluginProvider, IPluginEventSource, IJobExtende
         ContextWindow = s.ContextWindow,
         Effort = s.Effort,
         QualityTier = s.QualityTier,
+        LastTurnOutcome = s.LastTurnOutcome,
+        LastTurnEndedAt = s.LastTurnEndedAt,
+        LastTurnError = s.LastTurnError,
         JobId = s.JobId,
         Source = s.Source,
         UserId = s.UserId,

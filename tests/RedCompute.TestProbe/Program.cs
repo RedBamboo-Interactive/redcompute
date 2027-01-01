@@ -54,17 +54,25 @@ while (input.ReadLine() is { } received)
 foreach (var line in script.OnEof) output.WriteLine(line);
 return script.ExitCode;
 
-static bool TryRpc(string received, RpcScript rpc, StreamWriter output)
+bool TryRpc(string received, RpcScript rpc, StreamWriter output)
 {
     JsonNode? request;
     try { request = JsonNode.Parse(received.TrimStart('﻿')); }
     catch (JsonException) { return false; }
     if (request is not JsonObject obj || obj["method"] is not JsonValue methodValue) return false;
     var method = methodValue.GetValue<string>();
+    if (rpc.Log) File.AppendAllText(Path.Combine(dir, "captures", $"{name}-{pid}.rpc"), obj.ToJsonString() + "\n");
     if (obj["id"] is not { } id) return true; // a notification: nothing to answer
     if (rpc.Silent.Contains(method)) return true;
     if (rpc.BeforeResults.TryGetValue(method, out var updates))
         foreach (var update in updates) output.WriteLine(update!.ToJsonString());
+    if (rpc.Replies.TryGetValue(method, out var replies) && replies.TryDequeue(out var reply))
+    {
+        reply["jsonrpc"] = "2.0";
+        reply["id"] = id.DeepClone();
+        output.WriteLine(reply.ToJsonString());
+        return true;
+    }
     var result = rpc.Results.TryGetValue(method, out var scripted) ? scripted?.DeepClone() : new JsonObject();
     var response = new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id.DeepClone(), ["result"] = result };
     output.WriteLine(response.ToJsonString());
@@ -103,8 +111,10 @@ static string RawCommandLine()
     catch { return Environment.CommandLine; }
 }
 
+/// <param name="Replies">Whole answers (<c>{"result":…}</c> or <c>{"error":…}</c>) used once each, before Results.</param>
+/// <param name="Log">Appends every received call to captures/&lt;name&gt;-&lt;pid&gt;.rpc, one JSON object per line.</param>
 internal sealed record RpcScript(Dictionary<string, JsonNode?> Results, HashSet<string> Silent,
-    Dictionary<string, JsonArray> BeforeResults);
+    Dictionary<string, JsonArray> BeforeResults, Dictionary<string, Queue<JsonObject>> Replies, bool Log);
 
 internal sealed record Script(bool Hold, List<string> OnStart, List<string> ReplyOnce, List<string> OnEof,
     RpcScript? Rpc, int ExitCode)
@@ -125,7 +135,12 @@ internal sealed record Script(bool Hold, List<string> OnStart, List<string> Repl
             if (rpcNode["beforeResults"] is JsonObject updates)
                 foreach (var (method, messages) in updates)
                     if (messages is JsonArray array) before[method] = array;
-            rpc = new RpcScript(results, silent, before);
+            var replies = new Dictionary<string, Queue<JsonObject>>(StringComparer.Ordinal);
+            if (rpcNode["replies"] is JsonObject queued)
+                foreach (var (method, answers) in queued)
+                    if (answers is JsonArray array)
+                        replies[method] = new(array.Select(answer => answer!.DeepClone().AsObject()));
+            rpc = new RpcScript(results, silent, before, replies, rpcNode["log"]?.GetValue<bool>() ?? false);
         }
         return new(
             root["hold"]?.GetValue<bool>() ?? true,

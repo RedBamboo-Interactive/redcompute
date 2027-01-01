@@ -2784,8 +2784,7 @@ public partial class ClaudeSessionService
                     evt.ParentToolUseId, evt.BlockIndex!.Value, evt.Content, evt.MessageUid);
 
         StreamEvent?.Invoke(session.Info.Id, evt);
-        session.MessageHistory.Add(evt);
-        TrimHistory(session);
+        Remember(session, evt);
         if (!deferred)
             PersistMessage(session.Info.Id, "assistant", evt.Type, evt.Content,
                 evt.ToolName, evt.ToolInput?.ToString(), evt.ToolResult, evt.MessageId,
@@ -2965,6 +2964,7 @@ public partial class ClaudeSessionService
 
             case "assistant":
                 ClearRetry(session);
+                ObserveModelRefusal(session, root);
                 return ParseAssistantEvent(root);
 
             case "user":
@@ -3479,8 +3479,7 @@ public partial class ClaudeSessionService
             ParentToolUseId = task.ParentToolUseId,
         };
         StreamEvent?.Invoke(session.Info.Id, evt);
-        session.MessageHistory.Add(evt);
-        TrimHistory(session);
+        Remember(session, evt);
         PersistMessage(session.Info.Id, "system", "task", null, null, input, null, task.TaskId,
             messageUid: task.MessageUid, parentToolUseId: task.ParentToolUseId);
     }
@@ -4537,6 +4536,8 @@ public partial class ClaudeSessionService
         }
 
         var terminalError = ReadTerminalResultError(root, subtype);
+        var modelRefused = session.ModelRefused;
+        session.ModelRefused = false;
         if (terminalError == null && subtype == "success")
         {
             // Persist the answer before Idle is published: the settlement callback reads the
@@ -4650,6 +4651,14 @@ public partial class ClaudeSessionService
                 // turn and the process is idle and alive. Distinct from "killed",
                 // which the caller should treat as unsafe to write into.
                 return new ClaudeStreamEvent { Type = "status", Content = "interrupted" };
+            }
+
+            if (modelRefused && ContinueAfterRefusedModel(session, ref error))
+            {
+                // Still Active: the message is being answered by the tier's current model.
+                AccumulateCost(root, session);
+                ParseTokenUsage(root, session);
+                return null;
             }
 
             session.Info.Status = SessionStatus.Idle;
@@ -5121,10 +5130,15 @@ public partial class ClaudeSessionService
         catch { return false; }
     }
 
-    private static void TrimHistory(ManagedSession session)
+    private static void Remember(ManagedSession session, ClaudeStreamEvent added)
     {
-        if (session.MessageHistory.Count > 500)
-            session.MessageHistory.RemoveRange(0, session.MessageHistory.Count - 400);
+        // A move off a refused model publishes from its own task, beside the read thread.
+        lock (session.MessageHistory)
+        {
+            session.MessageHistory.Add(added);
+            if (session.MessageHistory.Count > 500)
+                session.MessageHistory.RemoveRange(0, session.MessageHistory.Count - 400);
+        }
     }
 
     private void PersistSessionRecord(ClaudeSessionInfo info)
@@ -5321,6 +5335,8 @@ public partial class ClaudeSessionService
         // next turn mints a fresh one.
         public string? CurrentAssistantUid { get; set; }
         public string? InputMessageUid { get; set; }
+        // The latest main-loop assistant record said the model does not exist. Read thread only.
+        public bool ModelRefused { get; set; }
         public PromptCacheCounts? LatestPromptCacheRequest { get; set; }
         // The last total_cost_usd this CLI process reported. One ManagedSession is one process, so a
         // new process starts at zero, as the CLI's own total does. Read thread only.

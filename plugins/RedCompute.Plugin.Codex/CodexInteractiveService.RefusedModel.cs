@@ -1,21 +1,16 @@
 using System.Text.Json;
 using RedCompute.Core.Sessions;
+using RedCompute.PluginSdk;
 
 namespace RedCompute.Plugin.Codex;
 
 /// <summary>
-/// A session keeps its model for life, and a provider can stop offering that model. On 2026-12-31 every
-/// turn of a session on gpt-5.6-sol failed with <c>modelNotFound</c>, ordinary turns and the compaction
-/// before one alike, and the person writing to it saw only silence.
+/// Applies <see cref="RefusedModels"/> to Codex, which answers <c>modelNotFound</c> for ordinary turns and
+/// for the compaction before one alike.
 /// </summary>
-/// <remarks>
-/// Only that explicit refusal moves a session, to the model its own quality tier resolves to now. The
-/// tier never changes, and no other failure, preference or newer model gets here.
-/// </remarks>
 public sealed partial class CodexInteractiveService
 {
-    /// <summary>The transcript's record of the move, a tool pair like ContextCompaction: activity, never reply text.</summary>
-    internal const string ModelChangeTool = "ModelChange";
+    internal const string ModelChangeTool = RefusedModels.ChangeTool;
 
     /// <summary>
     /// Handles a turn that failed because the provider refused its model. True when the same input is
@@ -29,19 +24,10 @@ public sealed partial class CodexInteractiveService
         // The person already chose another model while this turn ran: the next turn uses it.
         if (string.IsNullOrWhiteSpace(refused) || refused != info.Model) return false;
 
-        if (string.IsNullOrWhiteSpace(info.QualityTier))
+        if (!RefusedModels.TryReplace(_qualityModes, refused, info.QualityTier, info.ProviderEntity ?? "codex",
+                model => RunsDifferentModel(refused, model), ref error, out var mode))
         {
-            error = $"{error} This session has no recorded quality tier to choose another model from. Choose a model in the session's settings to continue.";
-            _log($"[Codex] Session {info.Id} stays on refused model {refused}: no recorded quality tier", null);
-            return false;
-        }
-
-        var provider = info.ProviderEntity ?? "codex";
-        if (!_qualityModes.TryResolveRequested(info.QualityTier, provider, out var mode) || mode is null
-            || !RunsDifferentModel(refused, mode.Model))
-        {
-            error = $"{error} The session's quality tier '{info.QualityTier}' has no other model for '{provider}'. Update the tier or choose a model in the session's settings to continue.";
-            _log($"[Codex] Session {info.Id} stays on refused model {refused}: tier '{info.QualityTier}' resolves to {mode?.Model ?? "no model"}", null);
+            _log($"[Codex] Session {info.Id} stays on refused model {refused}: {error}", null);
             return false;
         }
 
@@ -50,7 +36,7 @@ public sealed partial class CodexInteractiveService
         session.RepeatableInput = null;
         try
         {
-            TrySetInferenceSettings(info.Id, mode.Model, mode.Effort ?? info.Effort, info.QualityTier);
+            TrySetInferenceSettings(info.Id, mode!.Model, mode.Effort ?? info.Effort, info.QualityTier);
         }
         catch (Exception ex)
         {
@@ -68,12 +54,12 @@ public sealed partial class CodexInteractiveService
         Emit(session, new CodexStreamEvent
         {
             Type = "tool_use", ToolName = ModelChangeTool, MessageId = changeId,
-            ToolInput = new { from = refused, to = mode.Model, effort = info.Effort, qualityTier = info.QualityTier },
+            ToolInput = RefusedModels.ChangeInput(refused, mode.Model, info.Effort, info.QualityTier),
         });
         Emit(session, new CodexStreamEvent
         {
             Type = "tool_result", MessageId = changeId,
-            Content = $"The provider no longer offers {refused} for this account. The session continues on {mode.Model}, the current model of its '{info.QualityTier}' quality tier.",
+            Content = RefusedModels.ChangeResult(refused, mode.Model, info.QualityTier),
         });
 
         if (input is null)

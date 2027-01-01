@@ -86,42 +86,52 @@ public partial class ClaudeSessionService
                 && session.InferenceModels?.Any(candidate => candidate.Option.Id == model && candidate.SupportsAuto) != true)
                 return false;
 
-            var settings = InferenceFlagSettings(info.Model, model, effort);
-            // If a previous apply lost its acknowledgement, always name the model this time too.
-            if (session.InferenceStateUnknown)
-                settings["model"] = LaunchModel(model, _config.Model);
-            var response = await SendInferenceControlAsync(session, new { subtype = "apply_flag_settings", settings }, ct);
-            if (response.Error is not null)
-            {
-                session.InferenceStateUnknown |= response.Uncertain;
-                return false;
-            }
-
-            var previous = (info.Model, info.Effort, info.QualityTier, info.ContextTokens, info.ContextWindow, info.PromptCache);
-            var otherModel = changedModel && RunsDifferentModel(info.Model, model);
-            info.Model = model;
-            info.Effort = effort;
-            if (changedModel)
-            {
-                info.QualityTier = null;
-                info.ContextTokens = null;
-                info.ContextWindow = null;
-            }
-            // The prompt cache belongs to one model: the next request writes the whole context again.
-            if (otherModel)
-                info.PromptCache = PromptCacheInvalidations.Mark(info.PromptCache, PromptCacheInvalidations.ModelChanged);
-            try { PersistSessionRecord(info); }
-            catch
-            {
-                (info.Model, info.Effort, info.QualityTier, info.ContextTokens, info.ContextWindow, info.PromptCache) = previous;
-                session.InferenceStateUnknown = true;
-                throw;
-            }
-            session.InferenceStateUnknown = false;
-            SessionUpdated?.Invoke(info);
-            return true;
+            return await ApplyInferenceSettingsAsync(session, model, effort, qualityTier: null, ct);
         }
         finally { session.AccessGate.Release(); }
+    }
+
+    /// <summary>Changes the running CLI's model and effort, and records what it confirmed. Called under AccessGate.</summary>
+    /// <param name="qualityTier">The tier a changed model belongs to. Null when a person picked the model itself.</param>
+    private async Task<bool> ApplyInferenceSettingsAsync(
+        ManagedSession session, string? model, string? effort, string? qualityTier, CancellationToken ct)
+    {
+        var info = session.Info;
+        var changedModel = model != info.Model;
+        var settings = InferenceFlagSettings(info.Model, model, effort);
+        // If a previous apply lost its acknowledgement, always name the model this time too.
+        if (session.InferenceStateUnknown)
+            settings["model"] = LaunchModel(model, _config.Model);
+        var response = await SendInferenceControlAsync(session, new { subtype = "apply_flag_settings", settings }, ct);
+        if (response.Error is not null)
+        {
+            session.InferenceStateUnknown |= response.Uncertain;
+            return false;
+        }
+
+        var previous = (info.Model, info.Effort, info.QualityTier, info.ContextTokens, info.ContextWindow, info.PromptCache);
+        var otherModel = changedModel && RunsDifferentModel(info.Model, model);
+        info.Model = model;
+        info.Effort = effort;
+        if (changedModel)
+        {
+            info.QualityTier = qualityTier;
+            info.ContextTokens = null;
+            info.ContextWindow = null;
+        }
+        // The prompt cache belongs to one model: the next request writes the whole context again.
+        if (otherModel)
+            info.PromptCache = PromptCacheInvalidations.Mark(info.PromptCache, PromptCacheInvalidations.ModelChanged);
+        try { PersistSessionRecord(info); }
+        catch
+        {
+            (info.Model, info.Effort, info.QualityTier, info.ContextTokens, info.ContextWindow, info.PromptCache) = previous;
+            session.InferenceStateUnknown = true;
+            throw;
+        }
+        session.InferenceStateUnknown = false;
+        SessionUpdated?.Invoke(info);
+        return true;
     }
 
     private bool TrySetStoppedInferenceSettings(string sessionId, string? model, string? effort)

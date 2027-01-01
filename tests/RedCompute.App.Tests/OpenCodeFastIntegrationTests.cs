@@ -22,7 +22,7 @@ using Xunit;
 namespace RedCompute.App.Tests;
 
 [Collection("Unified session endpoint mapping")]
-public sealed class OpenCodeFastIntegrationTests
+public sealed partial class OpenCodeFastIntegrationTests
 {
     [Fact]
     public void Stateless_execution_auto_approves_noninteractive_permissions()
