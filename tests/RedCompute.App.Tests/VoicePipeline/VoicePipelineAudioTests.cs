@@ -79,6 +79,41 @@ public sealed class TurnDetectorTests
         Assert.Equal(0, d.ConsecutiveVoicedMs);
     }
 
+    /// <summary>A sentence as it arrives from across a room: two loud words, with weak ones before, between and after.</summary>
+    private static readonly (short Amp, int Ms)[] FarSentence =
+        [(20, 1500), (100, 300), (240, 300), (100, 300), (240, 300), (100, 400), (20, 1200)];
+
+    [Fact]
+    public void A_voice_from_across_a_quiet_room_is_kept_whole()
+    {
+        var turn = Run(Detector(), FarSentence); // weak words at about -50 dBFS, the room at -64
+        Assert.NotNull(turn);
+        Assert.InRange(turn!.VoicedMs, 1580, 1620);
+        Assert.InRange(turn.LevelDbfs, -48, -44);
+        Assert.InRange(turn.RoomDbfs, -65, -63);
+
+        var fixedThreshold = new TurnDetector { QuietThresholdDbfs = -45 };
+        Assert.InRange(Run(fixedThreshold, FarSentence)!.VoicedMs, 580, 620); // the weak words went unheard
+    }
+
+    [Fact]
+    public void Noise_never_makes_the_detector_more_sensitive()
+    {
+        // A room at -47 dBFS: below the threshold, and a turn still ends in it.
+        var d = Detector();
+        Assert.Null(Run(d, (146, 5000)));
+        Assert.Equal(0, d.VoicedMs);
+        Assert.NotNull(Run(d, (6000, 1000), (146, 1000)));
+    }
+
+    [Fact]
+    public void What_is_known_of_the_room_outlives_a_turn()
+    {
+        var d = Detector();
+        Assert.NotNull(Run(d, (20, 1000), (6000, 600), (20, 1000)));
+        Assert.NotNull(Run(d, (100, 400), (20, 1000))); // weak from its first frame
+    }
+
     [Fact]
     public void Level_is_measured_in_dbfs()
     {

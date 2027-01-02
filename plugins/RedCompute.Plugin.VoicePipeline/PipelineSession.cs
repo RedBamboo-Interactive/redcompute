@@ -412,7 +412,8 @@ internal sealed class PipelineSession
         public readonly VoiceProviderSpeaker? Speaker = speaker;
         public readonly TurnDetector Detector = new()
         {
-            ThresholdDbfs = settings.VadThresholdDbfs, HoldMs = settings.VadHoldMs, SilenceMs = settings.SilenceMs,
+            ThresholdDbfs = settings.VadThresholdDbfs, QuietThresholdDbfs = settings.VadQuietThresholdDbfs,
+            HoldMs = settings.VadHoldMs, SilenceMs = settings.SilenceMs,
             MinSpeechMs = settings.MinSpeechMs, MaxTurnMs = settings.MaxTurnMs,
         };
         public long Frames;
@@ -621,7 +622,9 @@ internal sealed class PipelineSession
         _turns.Writer.TryWrite(new TurnJob(utteranceId, turn, startMs, startMs + turn.DurationMs,
             track.LastVoicedAt, track.Prefix, track.PreviewedSamples, track.PreviewText, speech, track,
             track.SoloVersion, Interlocked.Increment(ref _turnSeq)));
-        Mark("turn_detected", utteranceId, atMs: committedAtMs);
+        // Numbers only, never the sound: how far the voice stood above the room, and how long it was.
+        Mark("turn_detected", utteranceId, atMs: committedAtMs, detail: string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"levelDbfs={turn.LevelDbfs:F0} roomDbfs={turn.RoomDbfs:F0} voicedMs={turn.VoicedMs} durationMs={turn.DurationMs}"));
         EndUtterance(track, discard: false);
     }
 

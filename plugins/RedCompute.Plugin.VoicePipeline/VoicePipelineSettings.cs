@@ -32,6 +32,8 @@ internal sealed record VoicePipelineSettings
 
     // Turn detection
     public double VadThresholdDbfs { get; init; } = -45;
+    /// <summary>How far the threshold may fall in a quiet room, so a voice from across it is kept whole.</summary>
+    public double VadQuietThresholdDbfs { get; init; } = -55;
     public int VadHoldMs { get; init; } = 120;
     public int SilenceMs { get; init; } = 700;
     public int MinSpeechMs { get; init; } = 300;
@@ -82,6 +84,7 @@ internal sealed record VoicePipelineSettings
             TurnEnabled = Bool(extra, "turnEnabled", false),
             TurnKeyId = Str(extra, "turnKeyId", ""),
             VadThresholdDbfs = Dbl(extra, "vadThresholdDbfs", d.VadThresholdDbfs),
+            VadQuietThresholdDbfs = Dbl(extra, "vadQuietThresholdDbfs", d.VadQuietThresholdDbfs),
             VadHoldMs = Int(extra, "vadHoldMs", d.VadHoldMs, 0, 1000),
             SilenceMs = Int(extra, "silenceMs", d.SilenceMs, 100, 5000),
             MinSpeechMs = Int(extra, "minSpeechMs", d.MinSpeechMs, 40, 5000),
