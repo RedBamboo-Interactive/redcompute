@@ -79,31 +79,112 @@ public sealed class TurnDetectorTests
         Assert.Equal(0, d.ConsecutiveVoicedMs);
     }
 
+    // Levels: 20 is a quiet room at -64 dBFS, 100 a faint sound at -50, 240 a voice just loud enough at -43, 6000 a voice nearby.
+
     /// <summary>A sentence as it arrives from across a room: two loud words, with weak ones before, between and after.</summary>
     private static readonly (short Amp, int Ms)[] FarSentence =
         [(20, 1500), (100, 300), (240, 300), (100, 300), (240, 300), (100, 400), (20, 1200)];
 
-    [Fact]
-    public void A_voice_from_across_a_quiet_room_is_kept_whole()
+    /// <summary>The detector as it was: faint sound is ignored.</summary>
+    private static TurnDetector Deaf() => new() { QuietThresholdDbfs = -45 };
+
+    /// <summary>A sentence nearby in a quiet room, then `after` over and over: how long until the turn ends.</summary>
+    private static (int WaitedMs, DetectedTurn Turn) EndsAfter(TurnDetector d, params (short Amp, int Ms)[] after)
     {
-        var turn = Run(Detector(), FarSentence); // weak words at about -50 dBFS, the room at -64
+        Assert.Null(Run(d, (20, 1500), (6000, 600)));
+        for (int waited = 0; waited < 60_000;)
+            foreach (var (amp, ms) in after)
+                for (int i = 0; i < ms / TurnDetector.FrameMs; i++)
+                {
+                    waited += TurnDetector.FrameMs;
+                    if (d.Feed(Frame(amp)) is { } turn) return (waited, turn);
+                }
+        throw new InvalidOperationException("The turn never ended.");
+    }
+
+    [Fact]
+    public void The_weak_words_around_a_loud_one_are_kept()
+    {
+        var turn = Run(Detector(), FarSentence);
         Assert.NotNull(turn);
-        Assert.InRange(turn!.VoicedMs, 1580, 1620);
-        Assert.InRange(turn.LevelDbfs, -48, -44);
+        Assert.InRange(turn!.DurationMs, 1980, 2020); // 1600 ms of sentence, 200 ms before and after
+        Assert.Equal(600, turn.VoicedMs);             // only the loud words count as voice
+        Assert.InRange(turn.LevelDbfs, -44, -42);
         Assert.InRange(turn.RoomDbfs, -65, -63);
 
-        var fixedThreshold = new TurnDetector { QuietThresholdDbfs = -45 };
-        Assert.InRange(Run(fixedThreshold, FarSentence)!.VoicedMs, 580, 620); // the weak words went unheard
+        Assert.InRange(Run(Deaf(), FarSentence)!.DurationMs, 1380, 1420); // the weak edges were cut off
+    }
+
+    [Fact]
+    public void A_faint_sound_alone_starts_nothing()
+    {
+        var d = Detector();
+        for (int i = 0; i < 75; i++) d.Feed(Frame(20));
+        for (int i = 0; i < 500; i++)
+        {
+            Assert.Null(d.Feed(Frame((short)(i % 50 < 35 ? 100 : 20)))); // ten seconds of it, with pauses like speech
+            Assert.False(d.InSpeech);
+            Assert.False(d.LastFrameVoiced);
+        }
+        Assert.Equal(0, d.Discarded);
+    }
+
+    [Fact]
+    public void Faint_sound_does_not_make_a_sentence_of_a_click()
+    {
+        var d = Detector();
+        Assert.Null(Run(d, (20, 1500), (100, 300), (6000, 60), (100, 600), (20, 1200)));
+        Assert.Equal(1, d.Discarded);
+    }
+
+    [Fact]
+    public void Faint_sound_long_before_the_voice_is_left_out()
+    {
+        var steady = Run(Detector(), (20, 1500), (100, 2000), (6000, 400), (20, 1200));
+        Assert.InRange(steady!.DurationMs, 1680, 1720); // 800 ms of it and the pre-roll, not two seconds
+
+        var apart = Run(Detector(), (20, 1500), (100, 300), (20, 300), (6000, 400), (20, 1200));
+        Assert.InRange(apart!.DurationMs, 880, 920);    // a pause in between: it was something else
+    }
+
+    [Fact]
+    public void A_quiet_television_holds_the_sentence_open_for_the_edge_and_no_longer()
+    {
+        var (before, _) = EndsAfter(Deaf(), (100, 1000));
+        var (now, turn) = EndsAfter(Detector(), (100, 1000));
+        Assert.Equal(TurnDetector.EdgeMs, now - before);
+        Assert.Equal(600, turn.VoicedMs);
+    }
+
+    [Fact]
+    public void A_louder_television_holds_the_sentence_open_until_the_longest_turn_at_most()
+    {
+        // Every loud word of the television is a voice to the detector, and its faint words now bridge to the next one.
+        // Known cost: this sentence used to end at the first gap. Nothing may hold it beyond the longest turn.
+        (short, int)[] television = [(100, 900), (20, 300), (240, 100)];
+        var (before, _) = EndsAfter(Deaf(), television);
+        Assert.Equal(800, before);
+        var (_, turn) = EndsAfter(Detector(maxTurnMs: 10_000), television);
+        Assert.Equal(10_000, turn.DurationMs);
+    }
+
+    [Fact]
+    public void A_television_that_never_pauses_becomes_the_room()
+    {
+        // After three seconds without a quiet moment its faint words no longer stand out, and the turn ends by itself.
+        var (waited, _) = EndsAfter(Detector(), (100, 1200), (240, 100));
+        Assert.InRange(waited, 800, 5000);
     }
 
     [Fact]
     public void Noise_never_makes_the_detector_more_sensitive()
     {
-        // A room at -47 dBFS: below the threshold, and a turn still ends in it.
+        // A room at -47 dBFS: below the threshold, and a turn still ends in it as it did.
         var d = Detector();
         Assert.Null(Run(d, (146, 5000)));
         Assert.Equal(0, d.VoicedMs);
-        Assert.NotNull(Run(d, (6000, 1000), (146, 1000)));
+        var turn = Run(d, (6000, 1000), (146, 1000));
+        Assert.InRange(turn!.DurationMs, 1480, 1520);
     }
 
     [Fact]
@@ -111,7 +192,24 @@ public sealed class TurnDetectorTests
     {
         var d = Detector();
         Assert.NotNull(Run(d, (20, 1000), (6000, 600), (20, 1000)));
-        Assert.NotNull(Run(d, (100, 400), (20, 1000))); // weak from its first frame
+        var next = Run(d, (100, 400), (240, 400), (20, 1200)); // weak from its first frame
+        Assert.InRange(next!.DurationMs, 1280, 1320);
+    }
+
+    [Fact]
+    public void A_phrase_cut_early_never_reaches_past_the_finished_turn()
+    {
+        var d = Detector();
+        int cut = 0;
+        DetectedTurn? turn = null;
+        foreach (var (amp, ms) in new (short, int)[] { (20, 1500), (6000, 400), (100, 1100), (20, 1200) })
+            for (int i = 0; i < ms / TurnDetector.FrameMs && turn is null; i++)
+            {
+                turn = d.Feed(Frame(amp));
+                cut = Math.Max(cut, d.QuietPrefixSamples);
+            }
+        Assert.NotNull(turn);
+        Assert.Equal(turn!.Pcm.Length, cut);
     }
 
     [Fact]

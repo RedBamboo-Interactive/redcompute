@@ -14,8 +14,9 @@ internal sealed record DetectedTurn(short[] Pcm, int VoicedMs, int DurationMs, l
 /// after <see cref="SilenceMs"/> of silence, or at <see cref="MaxTurnMs"/>. A turn with less than
 /// <see cref="MinSpeechMs"/> of voice (a click, a cough) is dropped. Frames are 20 ms at 16 kHz and time is counted in
 /// frames, so the detector is deterministic.
-/// The threshold follows the room downwards only: in a quiet room a voice from far away is still a voice, while noise
-/// never makes the detector more sensitive than <see cref="ThresholdDbfs"/>.
+/// Faint sound, which stands out from a quiet room without reaching <see cref="ThresholdDbfs"/>, never starts a turn and
+/// never counts as voice. It only keeps what belongs to a voice: the weak words just before it, and the ones after it,
+/// each for <see cref="EdgeMs"/> at most.
 /// </summary>
 internal sealed class TurnDetector
 {
@@ -24,7 +25,7 @@ internal sealed class TurnDetector
     public const int FrameSamples = SampleRate * FrameMs / 1000; // 320
 
     public double ThresholdDbfs { get; init; } = -45;
-    /// <summary>The lowest threshold, reached in a quiet room. At or above <see cref="ThresholdDbfs"/>, the threshold is fixed.</summary>
+    /// <summary>The lowest level of a faint sound, reached in a quiet room. At or above <see cref="ThresholdDbfs"/>, faint sound is ignored.</summary>
     public double QuietThresholdDbfs { get; init; } = -55;
     public int HoldMs { get; init; } = 120;
     public int SilenceMs { get; init; } = 700;
@@ -33,7 +34,11 @@ internal sealed class TurnDetector
     public int PreRollMs { get; init; } = 200;
     public int StartMs { get; init; } = 40;
 
-    // A voice stands this far above the room. The room is the level one frame in ten stays under, over three seconds:
+    /// <summary>How long faint sound is kept before a voice, and how long it holds the turn open after one.</summary>
+    public const int EdgeMs = 800;
+    private const int EdgeGapMs = 200; // a longer gap before the voice, and the faint sound was something else
+
+    // A faint sound stands this far above the room. The room is the level one frame in ten stays under, over three seconds:
     // the gaps between words are enough to measure it, so it holds while somebody speaks.
     private const double VoiceOverRoomDb = 10;
     private const int RoomFrames = 3000 / FrameMs, MinRoomFrames = 10;
@@ -41,10 +46,10 @@ internal sealed class TurnDetector
     private int _roomCount, _roomNext;
     private double _voicedPower;
 
-    private readonly List<short[]> _preRoll = new();
+    private readonly List<(short[] Pcm, bool Faint)> _preRoll = new();
     private readonly List<short[]> _turn = new();
     private bool _inSpeech;
-    private int _hold, _voicedFrames, _silenceFrames, _consecutiveVoiced;
+    private int _hold, _voicedFrames, _silenceFrames, _consecutiveVoiced, _sinceVoice;
     private long _frameIndex, _firstFrame, _lastActiveFrame;
 
     public bool InSpeech => _inSpeech;
@@ -57,6 +62,7 @@ internal sealed class TurnDetector
 
     // The same cut used by the final turn after enough quiet frames have arrived.
     private int TailFrames => Math.Max(1, PreRollMs / FrameMs);
+    private int EdgeFrames => QuietThresholdDbfs < ThresholdDbfs ? EdgeMs / FrameMs : 0;
     public int QuietPrefixSamples => _inSpeech && _voicedFrames * FrameMs >= MinSpeechMs && _silenceFrames >= TailFrames
         ? (_turn.Count - _silenceFrames + TailFrames) * FrameSamples
         : 0;
@@ -83,7 +89,8 @@ internal sealed class TurnDetector
     /// <summary>The level of the room without the voice, or null before there is enough sound to tell.</summary>
     public double? RoomDbfs { get; private set; }
 
-    private double Threshold(double level)
+    /// <summary>Adds one level to what is known of the room, and returns the level above which a sound stands out from it.</summary>
+    private double FaintThreshold(double level)
     {
         _room[_roomNext] = level;
         _roomNext = (_roomNext + 1) % RoomFrames;
@@ -103,7 +110,19 @@ internal sealed class TurnDetector
         _preRoll.Clear();
         _turn.Clear();
         _inSpeech = false;
-        _hold = _voicedFrames = _silenceFrames = _consecutiveVoiced = 0;
+        _hold = _voicedFrames = _silenceFrames = _consecutiveVoiced = _sinceVoice = 0;
+    }
+
+    /// <summary>The first kept frame of a turn: back over the faint sound that leads to the voice, then the pre-roll.</summary>
+    private int TurnStart(int firstVoiced)
+    {
+        int start = firstVoiced, gap = 0;
+        for (int i = firstVoiced - 1; i >= Math.Max(0, firstVoiced - EdgeFrames) && gap < EdgeGapMs / FrameMs; i--)
+        {
+            if (_preRoll[i].Faint) { start = i; gap = 0; }
+            else gap++;
+        }
+        return Math.Max(0, start - TailFrames);
     }
 
     /// <summary>Feeds one frame. Returns the turn this frame finished, if it did.</summary>
@@ -111,21 +130,25 @@ internal sealed class TurnDetector
     {
         _frameIndex++;
         double level = Dbfs(frame);
-        bool voiced = level > Threshold(level);
+        bool faint = level > FaintThreshold(level);
+        bool voiced = level > ThresholdDbfs;
         LastFrameVoiced = voiced;
         if (voiced) { _hold = Math.Max(1, HoldMs / FrameMs); _consecutiveVoiced++; }
         else { if (_hold > 0) _hold--; _consecutiveVoiced = 0; }
         bool active = voiced || _hold > 0;
+        _sinceVoice = active ? 0 : _sinceVoice + 1;
+        active |= faint && _sinceVoice <= EdgeFrames;
 
         if (!_inSpeech)
         {
-            _preRoll.Add(frame);
-            int keep = Math.Max(1, PreRollMs / FrameMs) + Math.Max(1, StartMs / FrameMs);
+            _preRoll.Add((frame, faint));
+            int startFrames = Math.Max(1, StartMs / FrameMs);
+            int keep = EdgeFrames + TailFrames + startFrames;
             while (_preRoll.Count > keep) _preRoll.RemoveAt(0);
             if (_consecutiveVoiced * FrameMs >= StartMs)
             {
                 _inSpeech = true;
-                _turn.AddRange(_preRoll);
+                for (int i = TurnStart(_preRoll.Count - startFrames); i < _preRoll.Count; i++) _turn.Add(_preRoll[i].Pcm);
                 _preRoll.Clear();
                 _voicedFrames = _consecutiveVoiced;
                 _voicedPower = _voicedFrames * Math.Pow(10, level / 10);

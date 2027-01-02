@@ -32,7 +32,7 @@ internal sealed record VoicePipelineSettings
 
     // Turn detection
     public double VadThresholdDbfs { get; init; } = -45;
-    /// <summary>How far the threshold may fall in a quiet room, so a voice from across it is kept whole.</summary>
+    /// <summary>How faint a sound may be in a quiet room and still be kept around a voice, so a sentence from across it stays whole.</summary>
     public double VadQuietThresholdDbfs { get; init; } = -55;
     public int VadHoldMs { get; init; } = 120;
     public int SilenceMs { get; init; } = 700;
